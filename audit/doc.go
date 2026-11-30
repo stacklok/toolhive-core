@@ -222,7 +222,7 @@ when:
     bounded token such as "not_found", never free text, an error message or
     a value the caller controls;
   - an anonymous actor has an outcome other than denied or error
-    ([ErrAnonymousOutcome], reason anonymous_invalid_outcome).
+    ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome).
 
 Component keys passed with [WithExtra] go to metadata.extra. At most 16 are
 kept, in sorted key order and within a 2 KiB budget, each key is at most 64

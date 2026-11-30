@@ -62,7 +62,7 @@ func TestChanges_SecretFieldNameOnly(t *testing.T) {
 	t.Run("fmt never prints values", func(t *testing.T) {
 		t.Parallel()
 		c := FieldChange("password_hint", secret, secret)
-		for _, verb := range []string{"%v", "%+v", "%s"} {
+		for _, verb := range []string{"%v", "%+v", "%s", "%#v"} {
 			assert.NotContains(t, fmt.Sprintf(verb, c), secret, verb)
 		}
 	})

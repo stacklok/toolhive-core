@@ -74,7 +74,9 @@ type Actor struct {
 	tokenFingerprint string
 }
 
-// ActorOption sets an optional field of an [Actor].
+// ActorOption sets an optional field of an [Actor]. Every ActorOption is
+// named WithActor..., which sets them apart from the builder's and the
+// handler middleware's options.
 type ActorOption func(*Actor)
 
 // WithActorIssuer sets the verified token issuer. The user and SCIM issuer
@@ -83,31 +85,31 @@ func WithActorIssuer(issuer string) ActorOption {
 	return func(a *Actor) { a.issuer = issuer }
 }
 
-// WithDisplayName sets a display name for the actor. It is informational
+// WithActorDisplayName sets a display name for the actor. It is informational
 // and must never be used to match an actor; use the user id for that.
-func WithDisplayName(name string) ActorOption {
+func WithActorDisplayName(name string) ActorOption {
 	return func(a *Actor) { a.displayName = name }
 }
 
-// WithClientID sets the OAuth client the caller's token was issued to.
-func WithClientID(clientID string) ActorOption {
+// WithActorClientID sets the OAuth client the caller's token was issued to.
+func WithActorClientID(clientID string) ActorOption {
 	return func(a *Actor) { a.clientID = clientID }
 }
 
-// WithClientInfo sets the name and version of the client software the caller
-// used, such as an MCP client.
-func WithClientInfo(name, version string) ActorOption {
+// WithActorClientInfo sets the name and version of the client software the
+// caller used, such as an MCP client.
+func WithActorClientInfo(name, version string) ActorOption {
 	return func(a *Actor) {
 		a.clientName = name
 		a.clientVersion = version
 	}
 }
 
-// WithTokenFingerprint sets a keyed fingerprint (for example HMAC-SHA-256
-// under a key the service holds) of the static bearer token the caller
-// presented. Pass a fingerprint, never the token: an unkeyed hash of a weak
+// WithActorTokenFingerprint sets a keyed fingerprint (for example
+// HMAC-SHA-256 under a key the service holds) of the static bearer token the
+// caller presented. Pass a fingerprint, never the token: an unkeyed hash of a weak
 // token can be reversed offline by anyone who can read the audit trail.
-func WithTokenFingerprint(fingerprint string) ActorOption {
+func WithActorTokenFingerprint(fingerprint string) ActorOption {
 	return func(a *Actor) { a.tokenFingerprint = fingerprint }
 }
 
@@ -133,9 +135,9 @@ func NewServiceAccountActor(id string, opts ...ActorOption) Actor {
 
 // NewSCIMIssuerActor returns a SCIM provisioning client. The issuer id is both
 // its user id and its issuer. tokenFingerprint is a keyed fingerprint of the
-// bearer token it presented; see [WithTokenFingerprint].
+// bearer token it presented; see [WithActorTokenFingerprint].
 func NewSCIMIssuerActor(issuerID, tokenFingerprint string, opts ...ActorOption) Actor {
-	base := []ActorOption{WithActorIssuer(issuerID), WithTokenFingerprint(tokenFingerprint)}
+	base := []ActorOption{WithActorIssuer(issuerID), WithActorTokenFingerprint(tokenFingerprint)}
 	return newActor(PrincipalKindSCIMIssuer, issuerID, append(base, opts...))
 }
 

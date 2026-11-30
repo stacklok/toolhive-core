@@ -43,9 +43,13 @@ const (
 	// audit id on a continuation event.
 	MetadataExtraKeyCause = "cause"
 	// MetadataExtraKeyChanges holds the [Change] list set with [WithChanges].
+	// Read it from the event's JSON form; a [Change] has no accessors.
 	MetadataExtraKeyChanges = "changes"
 	// MetadataExtraKeyTruncated lists each value the builder cut or dropped,
-	// with its field name, original length and SHA-256 digest.
+	// with its field name, original length and SHA-256 digest. The value is
+	// of an unexported type; read it from the event's JSON form, where each
+	// record is an object with the keys field, length, sha256, and, when set,
+	// dropped and count.
 	MetadataExtraKeyTruncated = "truncated"
 	// MetadataExtraKeyPart is the 1-based position of an event among the
 	// events one [EventBuilder.NewEvent] call returned, when it returned more
@@ -139,9 +143,9 @@ var (
 	// ErrInvalidReason means the reason is not a lower snake case token of at
 	// most [MaxReasonBytes] bytes.
 	ErrInvalidReason = errors.New("audit: reason is not a bounded lower snake case token")
-	// ErrAnonymousOutcome means an anonymous actor was given an outcome
-	// other than [OutcomeDenied] or [OutcomeError].
-	ErrAnonymousOutcome = errors.New("audit: anonymous actor outcome must be denied or error")
+	// ErrAnonymousInvalidOutcome means an anonymous actor was given an
+	// outcome other than [OutcomeDenied] or [OutcomeError].
+	ErrAnonymousInvalidOutcome = errors.New("audit: anonymous actor outcome must be denied or error")
 )
 
 var reasonPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
@@ -333,7 +337,7 @@ func WithExtra(extra map[string]any) EventOption {
 // [EventErrorsMetricName] counter, when ctx has no actor ([ErrNoActor]), the
 // outcome is not in the closed set ([ErrInvalidOutcome]), the reason is not a
 // bounded token ([ErrInvalidReason]), or an anonymous actor has an outcome
-// other than denied or error ([ErrAnonymousOutcome]).
+// other than denied or error ([ErrAnonymousInvalidOutcome]).
 func (b *EventBuilder) NewEvent(
 	ctx context.Context,
 	eventType string,
@@ -355,7 +359,7 @@ func (b *EventBuilder) NewEvent(
 	case in.reason != "" && !IsValidReason(in.reason):
 		return nil, b.refuse(ctx, eventErrorInvalidReason, ErrInvalidReason)
 	case actor.kind == PrincipalKindAnonymous && outcome != OutcomeDenied && outcome != OutcomeError:
-		return nil, b.refuse(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousOutcome)
+		return nil, b.refuse(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
 	}
 
 	p := b.newPlan(ctx, actor, eventType, target, outcome, &in)

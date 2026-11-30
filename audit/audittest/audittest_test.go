@@ -151,6 +151,32 @@ func TestConformance_EachRule(t *testing.T) {
 			extra(m)["note"] = "x " + escaped + " y"
 		}), want: audittest.CheckSecret},
 	}
+	// A secret in a field another check echoes is redacted from that
+	// check's message too.
+	echoed := []struct {
+		name  string
+		line  []byte
+		check string
+	}{
+		{name: "secret in the type", line: mutate(t, base, func(m map[string]any) { m["type"] = "Bad " + secret }),
+			check: audittest.CheckType},
+		{name: "secret in a quoted value", line: mutate(t, base, func(m map[string]any) { m["msg"] = escaped }),
+			check: audittest.CheckMessage},
+		{name: "secret in a foreign key", line: mutate(t, base, func(m map[string]any) { m[secret] = "x" }),
+			check: audittest.CheckEnvelopeKeys},
+	}
+	for _, tt := range echoed {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := checker.CheckLine(tt.line)
+			require.Error(t, err)
+			assert.Contains(t, checks(err), tt.check)
+			assert.NotContains(t, err.Error(), secret, "the message does not print the secret")
+			assert.NotContains(t, err.Error(), escaped, "the message does not print the secret")
+			assert.NotContains(t, err.Error(), `pa\"ss`, "the message does not print the secret quoted")
+			assert.Contains(t, err.Error(), "[redacted]")
+		})
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -245,8 +271,8 @@ func TestConformance_BuilderOutputConforms(t *testing.T) {
 	escaped := strings.Repeat("\x01", 400)
 	invalid := strings.Repeat("\xff", 400)
 	everyField := func(s string) audit.Actor {
-		return audit.NewUserActor(s, s, audit.WithDisplayName(s), audit.WithClientID(s),
-			audit.WithClientInfo(s, s), audit.WithTokenFingerprint(s))
+		return audit.NewUserActor(s, s, audit.WithActorDisplayName(s), audit.WithActorClientID(s),
+			audit.WithActorClientInfo(s, s), audit.WithActorTokenFingerprint(s))
 	}
 
 	tests := []struct {
@@ -257,7 +283,7 @@ func TestConformance_BuilderOutputConforms(t *testing.T) {
 		{name: "user", actor: audit.NewUserActor("u-1", "https://issuer.example.com"), outcome: audit.OutcomeSuccess},
 		{name: "service account", actor: audit.NewServiceAccountActor("sa-1"), outcome: audit.OutcomeFailure},
 		{name: "scim issuer", actor: audit.NewSCIMIssuerActor("scim-1", "fp",
-			audit.WithDisplayName(strings.Repeat("d", 400))), outcome: audit.OutcomeSuccess},
+			audit.WithActorDisplayName(strings.Repeat("d", 400))), outcome: audit.OutcomeSuccess},
 		{name: "system", actor: audit.NewSystemActor("jobs.cleanup"), outcome: audit.OutcomeSuccess},
 		{name: "anonymous denied", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeDenied},
 		{name: "anonymous error", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeError},

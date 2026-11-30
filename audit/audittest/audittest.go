@@ -124,6 +124,8 @@ func WithLegacyTypes(types ...string) Option {
 
 // WithSecrets lists secret values, such as a token or key the test used,
 // that must not appear anywhere in an audit line. Empty values are ignored.
+// No violation's detail prints a secret: a value that holds one is shown as
+// "[redacted]".
 func WithSecrets(values ...string) Option {
 	return func(c *Checker) {
 		for _, v := range values {
@@ -194,7 +196,7 @@ func (c *Checker) Violations(line []byte) []Violation {
 	line = bytes.TrimSuffix(line, []byte("\n"))
 	var out []Violation
 	fail := func(check, format string, args ...any) {
-		out = append(out, Violation{Check: check, Detail: fmt.Sprintf(format, args...)})
+		out = append(out, Violation{Check: check, Detail: c.redact(format, args)})
 	}
 
 	if size := len(line) + 1; size > audit.MaxLineBytes {
@@ -312,6 +314,30 @@ func (c *Checker) checkSecrets(line []byte, fail failFunc) {
 			fail(CheckSecret, "secret value #%d appears in the line", i+1)
 		}
 	}
+}
+
+// redact formats a violation's detail with every argument that holds a
+// secret replaced, so a failure message never prints one, quoted or not.
+func (c *Checker) redact(format string, args []any) string {
+	if len(c.secrets) == 0 {
+		return fmt.Sprintf(format, args...)
+	}
+	safe := make([]any, len(args))
+	for i, arg := range args {
+		safe[i] = arg
+		s := fmt.Sprint(arg)
+		for _, secret := range c.secrets {
+			if strings.Contains(s, secret) {
+				safe[i] = "[redacted]"
+				break
+			}
+		}
+	}
+	detail := fmt.Sprintf(format, safe...)
+	for _, secret := range c.secrets {
+		detail = strings.ReplaceAll(detail, secret, "[redacted]")
+	}
+	return detail
 }
 
 func collectStrings(v any, out []string) []string {

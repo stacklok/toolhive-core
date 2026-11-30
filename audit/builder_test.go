@@ -131,9 +131,9 @@ func TestNewEvent_SubjectsPerPrincipalKind(t *testing.T) {
 	t.Parallel()
 
 	optional := []ActorOption{
-		WithDisplayName("Alice"),
-		WithClientID("cli"),
-		WithClientInfo("example-client", "1.2.3"),
+		WithActorDisplayName("Alice"),
+		WithActorClientID("cli"),
+		WithActorClientInfo("example-client", "1.2.3"),
 	}
 	tests := []struct {
 		name  string
@@ -169,7 +169,7 @@ func TestNewEvent_SubjectsPerPrincipalKind(t *testing.T) {
 		},
 		{
 			name:  "anonymous keeps what the caller presented",
-			actor: NewAnonymousActor(WithActorIssuer(testSCIMIssuer), WithTokenFingerprint("fp-x")),
+			actor: NewAnonymousActor(WithActorIssuer(testSCIMIssuer), WithActorTokenFingerprint("fp-x")),
 			want:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindAnonymous), SubjectKeyIssuer: testSCIMIssuer, "token_fingerprint": "fp-x"},
 		},
 		{
@@ -254,7 +254,7 @@ func TestNewEvent_AnonymousOnlyDenied(t *testing.T) {
 				assert.Empty(t, counts())
 				return
 			}
-			require.ErrorIs(t, err, ErrAnonymousOutcome)
+			require.ErrorIs(t, err, ErrAnonymousInvalidOutcome)
 			assert.Nil(t, events)
 			assert.Equal(t, map[string]int64{eventErrorAnonymousInvalidOutcome: 1}, counts())
 		})
@@ -388,7 +388,7 @@ func TestNewEvent_ActorStringCapped(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			b, _ := newTestBuilder(t)
-			ctx := ContextWithActor(context.Background(), NewUserActor(tt.value, testIssuer, WithDisplayName(tt.value)))
+			ctx := ContextWithActor(context.Background(), NewUserActor(tt.value, testIssuer, WithActorDisplayName(tt.value)))
 			ctx = ContextWithRequestID(ctx, "req-1")
 			e := mustBuild(ctx, t, b)[0]
 			for _, key := range []string{SubjectKeyUserID, SubjectKeyUser} {

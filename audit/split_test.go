@@ -297,7 +297,7 @@ func TestNewEvent_NeverCutFieldsKept(t *testing.T) {
 		return map[string]string{testTenantKey: testTenant}
 	}))
 	ctx := ContextWithActor(context.Background(),
-		NewUserActor(testUserID, testIssuer, WithDisplayName("Alice"), WithClientID("cli")))
+		NewUserActor(testUserID, testIssuer, WithActorDisplayName("Alice"), WithActorClientID("cli")))
 	ctx = ContextWithRequestID(ctx, "req-77")
 	target := Target{Type: testTargetType, ID: testTargetID, Name: strings.Repeat("n", 20000)}
 	events, err := b.NewEvent(ctx, testType, target, OutcomeFailure,
@@ -647,8 +647,8 @@ func everySourceAtItsCap(t *testing.T, char string) {
 		return m
 	}
 	b, _ := newTestBuilder(t, WithSubjectEnricher(func(context.Context) map[string]string { return keyed(100) }))
-	actor := NewUserActor(actorString, actorString, WithDisplayName(actorString), WithClientID(actorString),
-		WithClientInfo(actorString, actorString), WithTokenFingerprint(actorString))
+	actor := NewUserActor(actorString, actorString, WithActorDisplayName(actorString), WithActorClientID(actorString),
+		WithActorClientInfo(actorString, actorString), WithActorTokenFingerprint(actorString))
 	ctx := ContextWithRequestID(ContextWithActor(context.Background(), actor), "req-1")
 	target := Target{Type: testTargetType, ID: actorString, Name: long}
 

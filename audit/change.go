@@ -18,7 +18,9 @@ const (
 //
 // Build a Change with [FieldChange], [SecretFieldChange] or [MembersChange].
 // A secret field has no slot for a value, so a call site cannot record a
-// secret value by mistake.
+// secret value by mistake. A Change has no accessors; inspect it, like the
+// rest of an event, through the event's JSON form, for example with the
+// audittest checker.
 type Change struct {
 	kind    changeKind
 	field   string
@@ -83,6 +85,12 @@ func (c Change) MarshalJSON() ([]byte, error) {
 // fmt never prints a field value.
 func (c Change) String() string {
 	return "audit.Change{field:" + c.field + "}"
+}
+
+// GoString renders the change like String, so the %#v verb, which does not
+// use String, does not print a field value either.
+func (c Change) GoString() string {
+	return c.String()
 }
 
 func nonNil(s []string) []string {
