@@ -406,8 +406,16 @@ func TestNewEvent_ActorStringCapped(t *testing.T) {
 			e := mustBuild(ctx, t, b)[0]
 			for _, key := range []string{SubjectKeyUserID, SubjectKeyUser} {
 				got := e.Subjects[key]
-				assert.LessOrEqual(t, encodedLen(got), MaxActorStringBytes)
-				assert.Greater(t, encodedLen(got), MaxActorStringBytes-6, "a value is cut to its cap, no further")
+				// Measure with encoding/json, not the helper the cut uses.
+				encoded := len(jsonString(got)) - len(`""`)
+				assert.LessOrEqual(t, encoded, MaxActorStringBytes)
+				if utf8.ValidString(tt.value) {
+					assert.Greater(t, encoded, MaxActorStringBytes-6, "a value is cut to its cap, no further")
+				} else {
+					// Each invalid byte is counted at its worst case, the six
+					// bytes of an escaped replacement character.
+					assert.Len(t, got, MaxActorStringBytes/6)
+				}
 				assert.True(t, strings.HasPrefix(tt.value, got))
 				if utf8.ValidString(tt.value) {
 					assert.True(t, utf8.ValidString(got), "cut is not at a rune boundary")
@@ -793,4 +801,37 @@ func TestNewEvent_PerSourceBudgets(t *testing.T) {
 			assert.ElementsMatch(t, wantDropped, dropped)
 		})
 	}
+}
+
+func TestNewEvent_BudgetDropSummary(t *testing.T) {
+	t.Parallel()
+
+	// Fourteen keys of 253 bytes each, within the 16-key cap: the 2 KiB
+	// component budget keeps eight, and drops six by budget alone. The
+	// first four are recorded individually and one summary stands for the
+	// other two.
+	extra := make(map[string]any, 14)
+	for i := 0; i < 14; i++ {
+		extra[fmt.Sprintf("k%02d", i)] = strings.Repeat("v", 250)
+	}
+	b, _ := newTestBuilder(t)
+	e := mustBuild(userCtx(), t, b, WithExtra(extra))[0]
+
+	var individual []string
+	var summary *truncation
+	for _, tr := range truncations(e) {
+		switch {
+		case tr.Field == "metadata.extra":
+			summary = &tr
+		case strings.HasPrefix(tr.Field, "metadata.extra.") && tr.Dropped:
+			individual = append(individual, tr.Field)
+		}
+	}
+	assert.ElementsMatch(t, []string{"metadata.extra.k08", "metadata.extra.k09", "metadata.extra.k10",
+		"metadata.extra.k11"}, individual)
+	require.NotNil(t, summary)
+	assert.True(t, summary.Dropped)
+	assert.Equal(t, 2, summary.Count)
+	assert.Equal(t, len("k12\nk13"), summary.Length)
+	assert.Equal(t, digest("k12\nk13"), summary.SHA256)
 }

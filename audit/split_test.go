@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -707,19 +709,22 @@ func TestNewEvent_CutsKeepRuneBoundaries(t *testing.T) {
 			require.NoError(t, err)
 			for i, line := range render(t, events) {
 				assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
-				assert.True(t, utf8.Valid(line), "line %d holds a cut rune", i)
+				// The inputs hold no replacement character, so one in the
+				// line means a cut split a rune and the encoder replaced it.
+				assert.NotContains(t, string(line), "\uFFFD", "line %d holds a cut rune", i)
+				assert.NotContains(t, string(line), `\ufffd`, "line %d holds a cut rune", i)
 			}
 			first := events[0]
 			if first.Data != nil {
 				var s string
 				require.NoError(t, json.Unmarshal(*first.Data, &s))
-				assert.True(t, utf8.ValidString(s))
+				assert.NotContains(t, s, "\uFFFD", "the cut payload holds a cut rune")
 			}
 			assert.True(t, utf8.ValidString(first.Target[TargetKeyName]))
 			for _, e := range events {
 				changes, _ := e.Metadata.Extra[MetadataExtraKeyChanges].([]Change)
 				for _, c := range changes {
-					for _, v := range append([]string{c.before, c.after}, append(c.added, c.removed...)...) {
+					for _, v := range slices.Concat([]string{c.before, c.after}, c.added, c.removed) {
 						assert.True(t, utf8.ValidString(v), "a change value holds a cut rune")
 					}
 				}
@@ -738,6 +743,11 @@ func TestLineSize_CoversTheRenderedLine(t *testing.T) {
 		WithChanges(MembersChange("members", ids("m", 600, 36), nil)))
 	lines := render(t, events)
 	for i, e := range events {
-		assert.GreaterOrEqual(t, lineSize(e), len(lines[i]), "event %d", i)
+		size := lineSize(e)
+		assert.Less(t, size, math.MaxInt, "event %d renders", i)
+		assert.GreaterOrEqual(t, size, len(lines[i]), "event %d", i)
+		// The measure differs from the line only in the record time, so it
+		// over-estimates by a few bytes, never by enough to waste space.
+		assert.Less(t, size-len(lines[i]), 64, "event %d", i)
 	}
 }

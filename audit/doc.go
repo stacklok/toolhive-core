@@ -43,8 +43,8 @@ and enforces the rules that follow.
 
 When an actor acted on behalf of another actor (RFC 8693 `act` claim), attach
 a [DelegationChain] to the event via [AuditEvent.WithDelegationChain], or,
-with the [EventBuilder], via the [WithDelegation] event option. The
-chain is additive to the flat [AuditEvent.Subjects] map; Subjects remains the
+with the [EventBuilder], via the [WithDelegation] event option. The chain is
+additive to the flat [AuditEvent.Subjects] map; Subjects remains the
 backward-compatible identity map and is not modified by setting a chain.
 
 Parse raw `act` claims with [ParseDelegationChain], which applies a defensive

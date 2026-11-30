@@ -18,9 +18,9 @@ const (
 //
 // Build a Change with [FieldChange], [SecretFieldChange] or [MembersChange].
 // A secret field has no slot for a value, so a call site cannot record a
-// secret value by mistake. A Change has no accessors; inspect it, like the
-// rest of an event, through the event's JSON form, for example with the
-// audittest checker.
+// secret value by mistake. A Change has no accessors; a test inspects it
+// by decoding the logged line and reading metadata.extra.changes, for
+// example with encoding/json.
 type Change struct {
 	kind    changeKind
 	field   string

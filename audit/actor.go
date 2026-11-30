@@ -107,8 +107,9 @@ func WithActorClientInfo(name, version string) ActorOption {
 
 // WithActorTokenFingerprint sets a keyed fingerprint (for example
 // HMAC-SHA-256 under a key the service holds) of the static bearer token the
-// caller presented. Pass a fingerprint, never the token: an unkeyed hash of a weak
-// token can be reversed offline by anyone who can read the audit trail.
+// caller presented. Pass a fingerprint, never the token: an unkeyed hash of
+// a weak token can be reversed offline by anyone who can read the audit
+// trail.
 func WithActorTokenFingerprint(fingerprint string) ActorOption {
 	return func(a *Actor) { a.tokenFingerprint = fingerprint }
 }

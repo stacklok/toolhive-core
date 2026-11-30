@@ -222,9 +222,10 @@ func WithSourceName(name string) BuilderOption {
 }
 
 // EventBuilder builds audit events that carry the actor from the request
-// context and keep each line within [MaxLineBytes], save for the one
-// best-effort case its doc describes. Create one per component
-// with [NewEventBuilder]; it is safe for concurrent use.
+// context and keep each line within [MaxLineBytes], save for one best-effort
+// event when fields the builder never cuts are too large (see
+// [EventBuilder.NewEvent]). Create one per component with [NewEventBuilder];
+// it is safe for concurrent use.
 type EventBuilder struct {
 	component string
 	enricher  SubjectEnricher
@@ -337,6 +338,12 @@ func WithExtra(extra map[string]any) EventOption {
 // ctx. It returns one event, or, when the event's lists do not fit in one
 // line of [MaxLineBytes], the first event followed by continuation events.
 // Log each returned event with [AuditEvent.LogTo] at [LevelAudit].
+//
+// When the fields every event repeats, which the builder never cuts (such
+// as the type or the request id), leave no room for a list entry in a
+// continuation, NewEvent returns a single best-effort event with every
+// entry. That event can exceed [MaxLineBytes]; the package doc's Size Limit
+// section describes the case.
 //
 // It returns an error and no event, and increments the
 // [EventErrorsMetricName] counter, when ctx has no actor ([ErrNoActor]), the
