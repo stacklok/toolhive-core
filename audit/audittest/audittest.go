@@ -35,8 +35,8 @@ failure points at the rule that was broken. The checks are:
   - [CheckSchemaVersion]: metadata.extra.schema_version is the integer
     [audit.SchemaVersion].
   - [CheckSize], [CheckActorLength]: the line, newline included, is at most
-    [audit.MaxLineBytes], and no subjects value is longer than
-    [audit.MaxActorStringBytes].
+    [audit.MaxLineBytes], and no subjects value takes more than
+    [audit.MaxActorStringBytes] once JSON-encoded.
   - [CheckRequestID]: a request-scoped event has metadata.extra.request_id.
     An event whose actor is a system actor, and a refusal summary (an event
     with metadata.extra.suppressed), are not request scoped.
@@ -125,7 +125,9 @@ func WithLegacyTypes(types ...string) Option {
 // WithSecrets lists secret values, such as a token or key the test used,
 // that must not appear anywhere in an audit line. Empty values are ignored.
 // No violation's detail prints a secret: a value that holds one is shown as
-// "[redacted]".
+// "[redacted]". A [CheckSecret] violation names a secret by its number,
+// counting from 1 over the non-empty values in the order given, across
+// every WithSecrets option.
 func WithSecrets(values ...string) Option {
 	return func(c *Checker) {
 		for _, v := range values {
@@ -268,8 +270,9 @@ func (c *Checker) checkEvent(rec map[string]any, fail failFunc) {
 // checkActor checks the actor in subjects and returns its principal kind.
 func checkActor(subjects map[string]any, outcome string, fail failFunc) audit.PrincipalKind {
 	for k, v := range subjects {
-		if s, _ := v.(string); len(s) > audit.MaxActorStringBytes {
-			fail(CheckActorLength, "subjects.%s is %d bytes, over %d", k, len(s), audit.MaxActorStringBytes)
+		s, _ := v.(string)
+		if n := encodedLen(s); n > audit.MaxActorStringBytes {
+			fail(CheckActorLength, "subjects.%s is %d bytes JSON-encoded, over %d", k, n, audit.MaxActorStringBytes)
 		}
 	}
 	kindValue, _ := subjects[audit.SubjectKeyPrincipalKind].(string)
@@ -318,6 +321,8 @@ func (c *Checker) checkSecrets(line []byte, fail failFunc) {
 
 // redact formats a violation's detail with every argument that holds a
 // secret replaced, so a failure message never prints one, quoted or not.
+// The message's own text is left alone, so a secret that happens to match
+// part of it does not garble the detail.
 func (c *Checker) redact(format string, args []any) string {
 	if len(c.secrets) == 0 {
 		return fmt.Sprintf(format, args...)
@@ -333,11 +338,18 @@ func (c *Checker) redact(format string, args []any) string {
 			}
 		}
 	}
-	detail := fmt.Sprintf(format, safe...)
-	for _, secret := range c.secrets {
-		detail = strings.ReplaceAll(detail, secret, "[redacted]")
-	}
-	return detail
+	return fmt.Sprintf(format, safe...)
+}
+
+// encodedLen returns the bytes s takes inside a JSON string as the audit
+// handler middleware writes it, without the quotes. Like slog's JSON
+// handler, it does not escape <, > and &.
+func encodedLen(s string) int {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s) // a string always encodes
+	return buf.Len() - len("\"\"\n")
 }
 
 func collectStrings(v any, out []string) []string {

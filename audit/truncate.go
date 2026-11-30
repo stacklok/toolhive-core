@@ -93,7 +93,14 @@ func capString(s string, n int) string {
 // of control characters or invalid UTF-8 from taking six times its cap on
 // the line.
 func capValue(field, value string, records *[]truncation) string {
-	cut := capEncoded(value, MaxActorStringBytes)
+	return capRecorded(field, value, MaxActorStringBytes, records)
+}
+
+// capRecorded returns value cut at a rune boundary so that its JSON encoding
+// takes at most limit bytes, appending a truncation record for field when it
+// was cut.
+func capRecorded(field, value string, limit int, records *[]truncation) string {
+	cut := capEncoded(value, limit)
 	if len(cut) < len(value) {
 		*records = append(*records, newTruncation(field, value, false))
 	}
@@ -221,16 +228,8 @@ func capEncoded(s string, n int) string {
 	return s
 }
 
-// capFieldValue cuts value to an encoding of at most maxFieldValueBytes,
-// appending a truncation record for field when it was cut.
-func capFieldValue(field, value string, records *[]truncation) string {
-	cut := capEncoded(value, maxFieldValueBytes)
-	if len(cut) < len(value) {
-		*records = append(*records, newTruncation(field, value, false))
-	}
-	return cut
-}
-
+// sortTruncations orders truncation records by field name, so an event's
+// records do not depend on map iteration order.
 func sortTruncations(records []truncation) {
 	slices.SortFunc(records, func(a, b truncation) int { return strings.Compare(a.Field, b.Field) })
 }

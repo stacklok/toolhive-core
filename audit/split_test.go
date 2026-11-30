@@ -418,7 +418,9 @@ func TestNewEvent_OversizedNeverCutFieldsDoNotMultiplyEvents(t *testing.T) {
 		t.Parallel()
 		b, _ := newTestBuilder(t)
 		huge := strings.Repeat("v", 200000)
-		events, err := b.NewEvent(userCtx(), strings.Repeat("t", 13000), testTarget, OutcomeSuccess,
+		// The type leaves room for an empty continuation but not for the
+		// change, even with its value cut to minFieldValueBytes.
+		events, err := b.NewEvent(userCtx(), strings.Repeat("t", 15600), testTarget, OutcomeSuccess,
 			WithChanges(FieldChange("d", "x", huge)))
 		require.NoError(t, err)
 		require.Len(t, events, 1)
@@ -428,7 +430,7 @@ func TestNewEvent_OversizedNeverCutFieldsDoNotMultiplyEvents(t *testing.T) {
 		tr, ok := findTruncation(events[0], "changes.d.after")
 		require.True(t, ok)
 		assert.Equal(t, digest(huge), tr.SHA256)
-		assert.Less(t, len(render(t, events)[0]), 20000)
+		assert.Less(t, len(render(t, events)[0]), 15600+maxFieldValueBytes+1500, "the value is cut to 4 KiB, not kept whole")
 	})
 
 	// Never-cut fields just under the target. At 15,000 bytes a
@@ -607,6 +609,11 @@ func everySourceAtItsCap(t *testing.T, char string) {
 	}{
 		{name: "membership list", changes: []Change{MembersChange("members", ids("m", 500, 36), nil)}},
 		{name: "one huge value", changes: []Change{FieldChange("d", "x", strings.Repeat("v", 200000))}},
+		{name: "two huge values", changes: []Change{FieldChange("d", strings.Repeat("b", 200000), strings.Repeat("a", 200000))}},
+		{name: "two huge values and a membership list", changes: []Change{
+			FieldChange("d", strings.Repeat("b", 200000), strings.Repeat("a", 200000)),
+			MembersChange("members", ids("m", 500, 36), nil),
+		}},
 		{name: "many field changes", changes: func() []Change {
 			out := make([]Change, 100)
 			for i := range out {

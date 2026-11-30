@@ -317,7 +317,7 @@ func (p *plan) build() []*AuditEvent {
 		// with every entry kept and each value over 4 KiB cut.
 		cut := make([]item, len(p.items))
 		for i, it := range p.items {
-			cut[i] = p.cutItem(it)
+			cut[i] = p.cutItem(it, maxFieldValueBytes)
 		}
 		return []*AuditEvent{p.event(firstID, p.cause, true, cut, 0, 0)}
 	case len(groups) == 1:
@@ -474,9 +474,10 @@ func jsonLen(v any) int {
 // continuation events as needed, each within targetLineBytes. An entry that
 // does not fit beside the first event's head moves, whole, to a
 // continuation when one can hold it. An entry that does not fit in an empty
-// event of either kind has its values over maxFieldValueBytes cut. pack
-// reports false when an entry does not fit even then in an empty
-// continuation, because the fields every event repeats leave no room.
+// event of either kind has its values over maxFieldValueBytes cut, and, in
+// a continuation, cut further when that is not enough. pack reports false
+// when an entry does not fit even then in an empty continuation, because
+// the fields every event repeats leave no room.
 func (p *plan) pack(firstID string) ([][]item, bool) {
 	var groups [][]item
 	first := true
@@ -499,7 +500,7 @@ func (p *plan) pack(firstID string) ([][]item, bool) {
 		// An entry that fits whole in a continuation moves there rather
 		// than being cut beside the first event's head.
 		if len(state.items) == 0 && (!first || !p.fitsContinuation(firstID, it)) {
-			if state.tryAdd(p, p.cutItem(it), measure) {
+			if p.addCut(state, it, measure, first) {
 				continue
 			}
 			if !first {
@@ -521,23 +522,46 @@ func (p *plan) fitsContinuation(firstID string, it item) bool {
 	return lineSize(e) <= targetLineBytes
 }
 
+// addCut adds it, with its long values cut, to the empty event state
+// holds. Values are cut to maxFieldValueBytes; in a continuation, when the
+// entry still does not fit, they are cut to half that, and so on down to
+// minFieldValueBytes, so that an entry of two long values fits beside every
+// source at its cap. It reports whether the entry was added.
+func (p *plan) addCut(state *packState, it item, measure func([]item) int, first bool) bool {
+	for limit := maxFieldValueBytes; limit >= minFieldValueBytes; limit /= 2 {
+		if state.tryAdd(p, p.cutItem(it, limit), measure) {
+			return true
+		}
+		if first {
+			return false
+		}
+	}
+	return false
+}
+
 // cutItem cuts each value of a list entry whose JSON encoding is over
-// maxFieldValueBytes to that size. Shorter values, secret changes and
-// delegation hops are never cut.
-func (p *plan) cutItem(it item) item {
+// maxFieldValueBytes to an encoding of at most limit. Shorter values,
+// secret changes and delegation hops are never cut.
+func (p *plan) cutItem(it item, limit int) item {
 	it.records = append([]truncation(nil), it.records...)
+	cut := func(field, value string) string {
+		if encodedLen(value) <= maxFieldValueBytes {
+			return value
+		}
+		return capRecorded(field, value, limit, &it.records)
+	}
 	switch it.kind {
 	case itemChange:
 		if it.ch.kind != changeKindValue {
 			return it
 		}
 		field := "changes." + it.ch.field + "."
-		it.ch.before = capFieldValue(field+"before", it.ch.before, &it.records)
-		it.ch.after = capFieldValue(field+"after", it.ch.after, &it.records)
+		it.ch.before = cut(field+"before", it.ch.before)
+		it.ch.after = cut(field+"after", it.ch.after)
 	case itemAdded:
-		it.id = capFieldValue("changes."+p.changeFields[it.change]+".added", it.id, &it.records)
+		it.id = cut("changes."+p.changeFields[it.change]+".added", it.id)
 	case itemRemoved:
-		it.id = capFieldValue("changes."+p.changeFields[it.change]+".removed", it.id, &it.records)
+		it.id = cut("changes."+p.changeFields[it.change]+".removed", it.id)
 	case itemHop:
 		// Hop strings are already capped at MaxActorStringBytes.
 	}

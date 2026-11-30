@@ -278,9 +278,12 @@ packs to 16,000 bytes, which leaves headroom for the record time.
   - Any other overflow is cut, in order: the payload set with [WithPayload],
     which becomes a JSON string of its leading bytes; then the target name;
     then each change value or member id whose encoding is over 4 KiB, cut to
-    4 KiB, when its entry does not fit in an event on its own. An entry that
-    fits only in a continuation moves there whole. Sizes are measured in
-    encoded bytes, so characters JSON escapes count in full.
+    4 KiB, when its entry does not fit in an event on its own. If the entry
+    still does not fit in a continuation, as when both values of a change
+    are long and every source is at its cap, those values are cut to 2 KiB,
+    then 1 KiB, and so on down to 256 bytes. An entry that fits only in a
+    continuation moves there whole. Sizes are measured in encoded bytes, so
+    characters JSON escapes count in full.
   - The builder never cuts the audit id, the time, the type, the outcome, the
     reason, the request id, the actor (beyond its cap), the cause, the
     component or the target type. These are set by the component, not the

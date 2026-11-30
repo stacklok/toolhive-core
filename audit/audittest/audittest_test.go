@@ -165,6 +165,13 @@ func TestConformance_EachRule(t *testing.T) {
 		{name: "secret in a foreign key", line: mutate(t, base, func(m map[string]any) { m[secret] = "x" }),
 			check: audittest.CheckEnvelopeKeys},
 	}
+	t.Run("a secret matching message text leaves the text alone", func(t *testing.T) {
+		t.Parallel()
+		short := audittest.NewChecker(audittest.WithSecrets("want"))
+		line := mutate(t, base, func(m map[string]any) { m["msg"] = "x" })
+		require.Equal(t, []audittest.Violation{{Check: audittest.CheckMessage, Detail: `msg is "x", want "audit_event"`}},
+			short.Violations(line))
+	})
 	for _, tt := range echoed {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -229,6 +236,10 @@ func TestConformance_LimitsAtTheBoundary(t *testing.T) {
 		{name: "actor string of 256 bytes", line: withUser(strings.Repeat("a", audit.MaxActorStringBytes))},
 		{name: "actor string of 128 two-byte runes", line: withUser(strings.Repeat("é", audit.MaxActorStringBytes/2))},
 		{name: "actor string of 129 two-byte runes", line: withUser(strings.Repeat("é", audit.MaxActorStringBytes/2+1)),
+			want: []string{audittest.CheckActorLength}},
+		// A control character takes 6 bytes once encoded (\u0001).
+		{name: "actor string of 42 control characters", line: withUser(strings.Repeat("\x01", 42))},
+		{name: "actor string of 43 control characters", line: withUser(strings.Repeat("\x01", 43)),
 			want: []string{audittest.CheckActorLength}},
 	}
 	for _, tt := range tests {

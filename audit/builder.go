@@ -101,16 +101,20 @@ const (
 	maxExtraKeyBytes = 64
 
 	// Byte budgets for the keys and values each source adds. Together with
-	// the caps above they keep the fields every event repeats well under
-	// targetLineBytes, so list entries always have room. Keys past a budget,
-	// in sorted order, are dropped.
+	// the caps above they keep the fields every event repeats to about 10 KB
+	// at worst, so a continuation has room for list entries: an entry with
+	// long values is cut until it fits (see maxFieldValueBytes). Keys past a
+	// budget, in sorted order, are dropped.
 	enricherBudgetBytes    = 2048
 	sourceExtraBudgetBytes = 512
 	componentBudgetBytes   = 2048
 
 	// maxFieldValueBytes is the size above which a single change value or
-	// member id is cut when it does not fit in an event on its own.
+	// member id is cut when it does not fit in an event on its own. It is
+	// cut to this size, or, when its entry still does not fit in a
+	// continuation, to half of it, and so on down to minFieldValueBytes.
 	maxFieldValueBytes = 4096
+	minFieldValueBytes = 256
 
 	// targetLineBytes is the size the builder packs events to. It leaves
 	// headroom under MaxLineBytes for the record time and level, which are
