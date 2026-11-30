@@ -197,6 +197,48 @@ func TestConformance_EachRule(t *testing.T) {
 	}
 }
 
+// sized returns base with its target name padded so the line is exactly n
+// bytes before its newline.
+func sized(t *testing.T, base []byte, n int) []byte {
+	t.Helper()
+	empty := mutate(t, base, func(m map[string]any) { m["target"].(map[string]any)["name"] = "" })
+	pad := n - (len(empty) - 1)
+	require.GreaterOrEqual(t, pad, 0)
+	line := mutate(t, base, func(m map[string]any) { m["target"].(map[string]any)["name"] = strings.Repeat("n", pad) })
+	require.Len(t, line, n+1)
+	return line
+}
+
+func TestConformance_LimitsAtTheBoundary(t *testing.T) {
+	t.Parallel()
+
+	checker := audittest.NewChecker()
+	base := conformingLine(t)
+	withUser := func(user string) []byte {
+		return mutate(t, base, func(m map[string]any) { subjects(m)["user"] = user })
+	}
+
+	tests := []struct {
+		name string
+		line []byte
+		want []string
+	}{
+		{name: "line of the limit with its newline", line: sized(t, base, audit.MaxLineBytes-1)},
+		{name: "line one byte over the limit with its newline", line: sized(t, base, audit.MaxLineBytes),
+			want: []string{audittest.CheckSize}},
+		{name: "actor string of 256 bytes", line: withUser(strings.Repeat("a", audit.MaxActorStringBytes))},
+		{name: "actor string of 128 two-byte runes", line: withUser(strings.Repeat("é", audit.MaxActorStringBytes/2))},
+		{name: "actor string of 129 two-byte runes", line: withUser(strings.Repeat("é", audit.MaxActorStringBytes/2+1)),
+			want: []string{audittest.CheckActorLength}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, checks(checker.CheckLine(tt.line)))
+		})
+	}
+}
+
 func TestConformance_RequestIDRequiredForRequestScoped(t *testing.T) {
 	t.Parallel()
 
@@ -248,6 +290,7 @@ func TestConformance_RejectsForeignKeys(t *testing.T) {
 			t.Parallel()
 			line := mutate(t, base, func(m map[string]any) { m[tt.key] = "x" })
 			err := checker.CheckLine(line)
+			require.Error(t, err)
 			assert.Equal(t, []string{audittest.CheckEnvelopeKeys}, checks(err))
 			assert.Contains(t, err.Error(), tt.key)
 		})

@@ -21,9 +21,12 @@ Each audit event records:
   - Target: optional target of the operation
   - Data: optional extra payload for forensic analysis
 
-# Builder Pattern
+# Fluent Setters
 
-Events support a fluent builder pattern for optional fields:
+Events built with [NewAuditEvent] support fluent setters for optional fields.
+A component that audits its own actions should use the [EventBuilder]
+instead (see Event Builder below), which takes the actor from the context
+and enforces the rules that follow.
 
 	event := audit.NewAuditEvent(
 		"mcp_tool_call",
@@ -39,7 +42,8 @@ Events support a fluent builder pattern for optional fields:
 # Delegation Chains
 
 When an actor acted on behalf of another actor (RFC 8693 `act` claim), attach
-a [DelegationChain] to the event via [AuditEvent.WithDelegationChain]. The
+a [DelegationChain] to the event via [AuditEvent.WithDelegationChain], or,
+with the [EventBuilder], via the [WithDelegation] event option. The
 chain is additive to the flat [AuditEvent.Subjects] map; Subjects remains the
 backward-compatible identity map and is not modified by setting a chain.
 
@@ -165,8 +169,8 @@ subjects keys, plus any optional field set with an [ActorOption]:
 
 A [SubjectEnricher], set with [WithSubjectEnricher], adds component keys to
 the subjects. It can never set an actor key: any it returns is dropped, so an
-enricher cannot give an anonymous event a user id. At most 16 enricher keys
-are kept, in sorted key order; see Size Limit for the other bounds.
+enricher cannot give an anonymous event a user id. Its keys are bounded as
+Size Limit describes.
 
 The component generates a request id when a request arrives and stores it
 with [ContextWithRequestID]; the builder copies it to
@@ -224,11 +228,13 @@ when:
   - an anonymous actor has an outcome other than denied or error
     ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome).
 
-Component keys passed with [WithExtra] go to metadata.extra. At most 16 are
-kept, in sorted key order and within a 2 KiB budget, each key is at most 64
-bytes, each value is capped at [MaxActorStringBytes], and a key the builder
-writes itself, such as "reason" or "request_id", is
-dropped, so a component cannot forge one.
+Component keys passed with [WithExtra] go to metadata.extra, bounded as
+Size Limit describes. A key the builder writes itself, such as "reason" or
+"request_id", is dropped, so a component cannot forge one.
+
+[WithDelegation] attaches the actor's delegation chain (see Delegation
+Chains). Its hops are a list, split across continuation events like the
+change list when they do not fit.
 
 # Change Detail
 
@@ -248,14 +254,17 @@ builder therefore keeps each line, measured with the audit handler
 middleware's own renderer and newline included, within [MaxLineBytes]. It
 packs to 16,000 bytes, which leaves headroom for the record time.
 
-  - Each actor string, enricher value and component value is capped at
-    [MaxActorStringBytes], because actor strings come from token claims with
-    no length limit. The target id, the source value, each source extra
-    value, each change field name and each delegation hop's issuer and
-    subject are capped the same way. At most 16 enricher, component and
-    source extra keys are kept, each at most 64 bytes long, and within a
-    byte budget per source (2 KiB for the enricher and the component keys,
-    512 bytes for the source extra), so these inputs at their caps still
+  - Each actor string, enricher value and component value is cut so that
+    its JSON encoding takes at most [MaxActorStringBytes], because actor
+    strings come from token claims with no length limit. The target id, the
+    source value, each source extra value, each change field name and each
+    delegation hop's issuer and subject are capped the same way.
+  - Each of the three sources of extra keys (the subject enricher, the
+    source extra and the component keys passed with [WithExtra]) keeps at
+    most 16 keys, in sorted key order. A key longer than 64 bytes is
+    dropped, and so is each key past the source's byte budget, counted over
+    its encoded keys and values: 2 KiB for the enricher and the component
+    keys, 512 bytes for the source extra. These inputs at their caps still
     leave room for list entries.
   - The change list, the member ids and the delegation chain are split, never
     cut, so an auditor can still find when a given member was added. When they
@@ -269,8 +278,9 @@ packs to 16,000 bytes, which leaves headroom for the record time.
   - Any other overflow is cut, in order: the payload set with [WithPayload],
     which becomes a JSON string of its leading bytes; then the target name;
     then each change value or member id whose encoding is over 4 KiB, cut to
-    4 KiB, when its entry does not fit in an event on its own. Sizes are
-    measured in encoded bytes, so characters JSON escapes count in full.
+    4 KiB, when its entry does not fit in an event on its own. An entry that
+    fits only in a continuation moves there whole. Sizes are measured in
+    encoded bytes, so characters JSON escapes count in full.
   - The builder never cuts the audit id, the time, the type, the outcome, the
     reason, the request id, the actor (beyond its cap), the cause, the
     component or the target type. These are set by the component, not the
@@ -281,11 +291,16 @@ packs to 16,000 bytes, which leaves headroom for the record time.
     with each value over 4 KiB still cut, and cuts nothing that would not
     help.
 
-Every cut or dropped value is listed in metadata.extra.truncated with its
-field name, original length and SHA-256 digest. A digest lets an auditor
-match a value they already hold; it does not recover the value. At most 4
-dropped keys of one source are listed individually; one summary record, whose
-field is the source, counts the rest and digests their sorted names.
+Each value cut by these rules, and each key dropped for its length, its
+count, its source's budget or a value that cannot be encoded, is listed in
+metadata.extra.truncated with its field name, original length and SHA-256
+digest. A digest lets an auditor match a value they already hold; it does
+not recover the value. At most 4 dropped keys of one source are listed
+individually; one summary record, whose field is the source, counts the
+rest and digests their sorted names. Two kinds of key are dropped without a
+record, because they are expected rather than lost: an empty key, and a key
+the source may not set, such as an actor key an enricher returns or a
+metadata.extra key the builder writes.
 
 # Conformance Helper
 

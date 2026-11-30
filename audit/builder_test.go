@@ -25,19 +25,20 @@ import (
 )
 
 const (
-	testComponent  = "example-service"
-	testType       = "widgets.widget.update"
-	testIssuer     = "https://issuer.example.com"
-	testUserID     = "u-1"
-	testTargetID   = "w-1"
-	testTenant     = "t-1"
-	testSCIMIssuer = "scim-1"
-	testTargetType = "widget"
-	testTenantKey  = "tenant"
-	keyNote        = "note"
-	keyTags        = "tags"
-	valueFast      = "fast"
-	keyMode        = "mode"
+	testComponent      = "example-service"
+	testType           = "widgets.widget.update"
+	testIssuer         = "https://issuer.example.com"
+	testUserID         = "u-1"
+	testTargetID       = "w-1"
+	testTenant         = "t-1"
+	testSCIMIssuer     = "scim-1"
+	testTargetType     = "widget"
+	testServiceAccount = "sa-1"
+	testTenantKey      = "tenant"
+	keyNote            = "note"
+	keyTags            = "tags"
+	valueFast          = "fast"
+	keyMode            = "mode"
 )
 
 var testTarget = Target{Type: testTargetType, ID: testTargetID, Name: "Blue widget"}
@@ -147,8 +148,8 @@ func TestNewEvent_SubjectsPerPrincipalKind(t *testing.T) {
 		},
 		{
 			name:  "service account",
-			actor: NewServiceAccountActor("sa-1"),
-			want:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindServiceAccount), SubjectKeyUserID: "sa-1"},
+			actor: NewServiceAccountActor(testServiceAccount),
+			want:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindServiceAccount), SubjectKeyUserID: testServiceAccount},
 		},
 		{
 			name:  "scim issuer",
@@ -182,8 +183,8 @@ func TestNewEvent_SubjectsPerPrincipalKind(t *testing.T) {
 		},
 		{
 			name:  "service account with issuer option",
-			actor: NewServiceAccountActor("sa-1", WithActorIssuer(testIssuer)),
-			want:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindServiceAccount), SubjectKeyUserID: "sa-1", SubjectKeyIssuer: testIssuer},
+			actor: NewServiceAccountActor(testServiceAccount, WithActorIssuer(testIssuer)),
+			want:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindServiceAccount), SubjectKeyUserID: testServiceAccount, SubjectKeyIssuer: testIssuer},
 		},
 	}
 	for _, tt := range tests {
@@ -264,9 +265,12 @@ func TestNewEvent_AnonymousOnlyDenied(t *testing.T) {
 func TestNewEvent_EnricherNeverSetsContractKeys(t *testing.T) {
 	t.Parallel()
 
+	// The contract keys are listed here, not taken from the package, so
+	// removing one from the package's set fails this test.
+	contractKeys := strings.Fields("user_id principal_kind user issuer client_id client_name client_version token_fingerprint")
 	enricher := func(context.Context) map[string]string {
 		m := map[string]string{testTenantKey: testTenant, "": "empty key"}
-		for k := range contractSubjectKeys {
+		for _, k := range contractKeys {
 			m[k] = "from-enricher"
 		}
 		return m
@@ -282,6 +286,15 @@ func TestNewEvent_EnricherNeverSetsContractKeys(t *testing.T) {
 			actor:   NewUserActor(testUserID, testIssuer),
 			outcome: OutcomeSuccess,
 			want:    map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindUser), SubjectKeyUserID: testUserID, SubjectKeyIssuer: testIssuer, testTenantKey: testTenant},
+		},
+		{
+			// A service account sets none of the optional keys, so each one
+			// the enricher returns would show if it were not dropped.
+			name:    "service account gets no optional key",
+			actor:   NewServiceAccountActor(testServiceAccount),
+			outcome: OutcomeSuccess,
+			want: map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindServiceAccount), SubjectKeyUserID: testServiceAccount,
+				testTenantKey: testTenant},
 		},
 		{
 			name:    "anonymous gets no user_id",
@@ -560,13 +573,15 @@ func TestNewEvent_EnvelopeFields(t *testing.T) {
 	before := time.Now()
 	first := mustBuild(userCtx(), t, b)[0]
 	second := mustBuild(userCtx(), t, b)[0]
+	after := time.Now()
 
 	for _, e := range []*AuditEvent{first, second} {
 		assert.Equal(t, SchemaVersion, e.Metadata.Extra[MetadataExtraKeySchemaVersion])
 		_, err := uuid.Parse(e.Metadata.AuditID)
 		require.NoError(t, err)
 		assert.Equal(t, time.UTC, e.LoggedAt.Location())
-		assert.False(t, e.LoggedAt.Before(before.Add(-time.Second)))
+		assert.False(t, e.LoggedAt.Before(before), "loggedAt is not before the call")
+		assert.False(t, e.LoggedAt.After(after), "loggedAt is not after the call")
 		assert.Equal(t, testComponent, e.Component)
 		assert.Equal(t, testType, e.Type)
 		assert.Equal(t, OutcomeSuccess, e.Outcome)
@@ -671,6 +686,111 @@ func TestIsValidOutcome(t *testing.T) {
 		t.Run(tt.outcome, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, IsValidOutcome(tt.outcome))
+		})
+	}
+}
+
+func TestNewEvent_PerSourceBudgets(t *testing.T) {
+	t.Parallel()
+
+	// Each key costs its encoded key and value: 3 + 250 = 253 bytes. Keys are
+	// taken in sorted order; once a key would pass the budget it is dropped,
+	// but a later, smaller key that still fits is kept.
+	value := strings.Repeat("v", 250)
+	input := map[string]string{"z": "x"}
+	for i := 0; i < 10; i++ {
+		input[fmt.Sprintf("k%02d", i)] = value
+	}
+	anyInput := make(map[string]any, len(input))
+	for k, v := range input {
+		anyInput[k] = v
+	}
+	keys := func(prefix string, n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("%sk%02d", prefix, i)
+		}
+		return out
+	}
+
+	tests := []struct {
+		name        string
+		builderOpts []BuilderOption
+		eventOpts   []EventOption
+		kept        func(e *AuditEvent) map[string]string
+		prefix      string
+		wantKept    int // keys k00.. kept, by the budget
+	}{
+		{
+			name: "enricher, 2 KiB",
+			builderOpts: []BuilderOption{WithSubjectEnricher(func(context.Context) map[string]string {
+				return input
+			})},
+			kept: func(e *AuditEvent) map[string]string {
+				out := map[string]string{}
+				for k, v := range e.Subjects {
+					if _, actorKey := contractSubjectKeys[k]; !actorKey {
+						out[k] = v
+					}
+				}
+				return out
+			},
+			prefix:   "subjects.",
+			wantKept: 8, // 8 * 253 = 2024
+		},
+		{
+			name:      "source extra, 512 bytes",
+			eventOpts: []EventOption{WithSource(EventSource{Type: SourceTypeNetwork, Value: testSourceIP, Extra: anyInput})},
+			kept: func(e *AuditEvent) map[string]string {
+				out := map[string]string{}
+				for k, v := range e.Source.Extra {
+					out[k] = v.(string)
+				}
+				return out
+			},
+			prefix:   "source.extra.",
+			wantKept: 2, // 2 * 253 = 506
+		},
+		{
+			name:      "component extra, 2 KiB",
+			eventOpts: []EventOption{WithExtra(anyInput)},
+			kept: func(e *AuditEvent) map[string]string {
+				out := map[string]string{}
+				for k, v := range e.Metadata.Extra {
+					if _, builderKey := reservedExtraKeys[k]; !builderKey {
+						out[k] = v.(string)
+					}
+				}
+				return out
+			},
+			prefix:   "metadata.extra.",
+			wantKept: 8,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b, _ := newTestBuilder(t, tt.builderOpts...)
+			e := mustBuild(userCtx(), t, b, tt.eventOpts...)[0]
+
+			want := map[string]string{"z": "x"}
+			for _, k := range keys("", tt.wantKept) {
+				want[k] = value
+			}
+			assert.Equal(t, want, tt.kept(e))
+
+			var dropped []string
+			for _, tr := range truncations(e) {
+				if tr.Dropped && strings.HasPrefix(tr.Field, strings.TrimSuffix(tt.prefix, ".")) {
+					dropped = append(dropped, tr.Field)
+				}
+			}
+			wantDropped := keys(tt.prefix, 10)[tt.wantKept:]
+			if len(wantDropped) > maxDropRecords {
+				// Past the first records, one summary stands for the rest.
+				wantDropped = append(wantDropped[:maxDropRecords:maxDropRecords], strings.TrimSuffix(tt.prefix, "."))
+			}
+			assert.ElementsMatch(t, wantDropped, dropped)
 		})
 	}
 }

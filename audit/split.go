@@ -8,11 +8,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
-	"slices"
 	"strconv"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -128,27 +125,7 @@ func (b *EventBuilder) newPlan(
 	p.extra, p.first = boundedExtra("metadata.extra", reservedExtraKeys, componentBudgetBytes, in.extra)
 	sortTruncations(p.first)
 
-	p.changeFields = make([]string, len(in.changes))
-	for i, c := range in.changes {
-		// A field name is capped like an actor string. Its record travels
-		// with the change, or with the first member id of a membership
-		// change.
-		var records []truncation
-		c.field = capValue("changes.field", c.field, &records)
-		p.changeFields[i] = c.field
-		if c.kind != changeKindMembers || len(c.added)+len(c.removed) == 0 {
-			p.items = append(p.items, item{kind: itemChange, change: i, ch: c, records: records})
-			continue
-		}
-		for _, id := range c.added {
-			p.items = append(p.items, item{kind: itemAdded, change: i, id: id, records: records})
-			records = nil
-		}
-		for _, id := range c.removed {
-			p.items = append(p.items, item{kind: itemRemoved, change: i, id: id, records: records})
-			records = nil
-		}
-	}
+	p.changeFields, p.items = changeItems(in.changes)
 	if !in.chain.IsZero() {
 		p.chain = &DelegationChain{
 			Truncated:       in.chain.Truncated,
@@ -156,15 +133,51 @@ func (b *EventBuilder) newPlan(
 			Malformed:       in.chain.Malformed,
 			MalformedReason: in.chain.MalformedReason,
 		}
-		for i, hop := range in.chain.Chain {
-			it := item{kind: itemHop, hop: hop}
-			field := "delegation.chain[" + strconv.Itoa(i) + "]."
-			it.hop.Issuer = capValue(field+"iss", hop.Issuer, &it.records)
-			it.hop.Subject = capValue(field+"sub", hop.Subject, &it.records)
-			p.items = append(p.items, it)
-		}
+		p.items = append(p.items, hopItems(in.chain.Chain)...)
 	}
 	return p
+}
+
+// changeItems returns each change's field name, capped like an actor string,
+// and the list entries the changes expand to: one per value or secret
+// change, and one per member id of a membership change. A field name's cut
+// record travels with its change, or with the first member id of a
+// membership change.
+func changeItems(changes []Change) ([]string, []item) {
+	fields := make([]string, len(changes))
+	var items []item
+	for i, c := range changes {
+		var records []truncation
+		c.field = capValue("changes.field", c.field, &records)
+		fields[i] = c.field
+		if c.kind != changeKindMembers || len(c.added)+len(c.removed) == 0 {
+			items = append(items, item{kind: itemChange, change: i, ch: c, records: records})
+			continue
+		}
+		for _, id := range c.added {
+			items = append(items, item{kind: itemAdded, change: i, id: id, records: records})
+			records = nil
+		}
+		for _, id := range c.removed {
+			items = append(items, item{kind: itemRemoved, change: i, id: id, records: records})
+			records = nil
+		}
+	}
+	return fields, items
+}
+
+// hopItems returns one list entry per delegation hop, with the hop's issuer
+// and subject capped like actor strings.
+func hopItems(hops []DelegatedActor) []item {
+	items := make([]item, len(hops))
+	for i, hop := range hops {
+		it := item{kind: itemHop, hop: hop}
+		field := "delegation.chain[" + strconv.Itoa(i) + "]."
+		it.hop.Issuer = capValue(field+"iss", hop.Issuer, &it.records)
+		it.hop.Subject = capValue(field+"sub", hop.Subject, &it.records)
+		items[i] = it
+	}
+	return items
 }
 
 // event assembles one event. first selects the first event, which alone
@@ -375,47 +388,6 @@ func jsonString(s string) json.RawMessage {
 	return enc
 }
 
-// runeEncodedLen returns an upper bound on the bytes a rune takes inside a
-// JSON string.
-func runeEncodedLen(r rune, size int) int {
-	switch {
-	case r == utf8.RuneError && size == 1:
-		return 6 // invalid byte, rendered as \ufffd
-	case r == '"' || r == '\\' || r == '\n' || r == '\r' || r == '\t':
-		return 2
-	case r < 0x20, r == '<', r == '>', r == '&', r == '\u2028', r == '\u2029':
-		return 6
-	default:
-		return size
-	}
-}
-
-// encodedLen returns an upper bound on the bytes s takes inside a JSON string.
-func encodedLen(s string) int {
-	n := 0
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		n += runeEncodedLen(r, size)
-		i += size
-	}
-	return n
-}
-
-// capEncoded returns the longest prefix of s, cut at a rune boundary, whose
-// JSON string encoding takes at most n bytes.
-func capEncoded(s string, n int) string {
-	used := 0
-	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		used += runeEncodedLen(r, size)
-		if used > n {
-			return s[:i]
-		}
-		i += size
-	}
-	return s
-}
-
 // packState tracks what the event being filled already holds, so the size
 // an item adds can be estimated without rendering the event.
 type packState struct {
@@ -570,18 +542,4 @@ func (p *plan) cutItem(it item) item {
 		// Hop strings are already capped at MaxActorStringBytes.
 	}
 	return it
-}
-
-// capFieldValue cuts value to an encoding of at most maxFieldValueBytes,
-// appending a truncation record for field when it was cut.
-func capFieldValue(field, value string, records *[]truncation) string {
-	cut := capEncoded(value, maxFieldValueBytes)
-	if len(cut) < len(value) {
-		*records = append(*records, newTruncation(field, value, false))
-	}
-	return cut
-}
-
-func sortTruncations(records []truncation) {
-	slices.SortFunc(records, func(a, b truncation) int { return strings.Compare(a.Field, b.Field) })
 }

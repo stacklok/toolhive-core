@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testRemovedID = "u-3"
+
 func TestChanges_SecretFieldNameOnly(t *testing.T) {
 	t.Parallel()
 
@@ -49,12 +51,19 @@ func TestChanges_SecretFieldNameOnly(t *testing.T) {
 
 	t.Run("secret value appears nowhere in the line", func(t *testing.T) {
 		t.Parallel()
-		// The caller holds the secret, but the secret change has no slot
-		// for it: only the field name reaches the event.
+		// The caller holds the old and new secret. Recorded as a plain field
+		// change they reach the line, which shows the check can see them.
+		// Recorded as a secret change, which has no slot for a value, only
+		// the field name does.
+		oldSecret, newSecret := secret, secret+"-rotated"
 		b, _ := newTestBuilder(t)
-		events := mustBuild(userCtx(), t, b, WithChanges(SecretFieldChange("api_key")))
-		line := render(t, events)[0]
-		assert.False(t, bytes.Contains(line, []byte(secret)))
+
+		plain := render(t, mustBuild(userCtx(), t, b, WithChanges(FieldChange("api_key", oldSecret, newSecret))))[0]
+		require.True(t, bytes.Contains(plain, []byte(oldSecret)), "the check detects a secret in the line")
+
+		line := render(t, mustBuild(userCtx(), t, b, WithChanges(SecretFieldChange("api_key"))))[0]
+		assert.False(t, bytes.Contains(line, []byte(oldSecret)))
+		assert.False(t, bytes.Contains(line, []byte(newSecret)))
 		changes := decode(t, line)["metadata"].(map[string]any)["extra"].(map[string]any)["changes"]
 		assert.Equal(t, []any{map[string]any{"field": "api_key", "secret": true}}, changes)
 	})
@@ -80,13 +89,18 @@ func TestChanges_MembersAddedRemoved(t *testing.T) {
 		{
 			name:    "added and removed",
 			added:   []string{testUserID, "u-2"},
-			removed: []string{"u-3"},
+			removed: []string{testRemovedID},
 			want:    `{"field":"members","added":["u-1","u-2"],"removed":["u-3"]}`,
 		},
 		{
 			name:  "only added",
 			added: []string{testUserID},
 			want:  `{"field":"members","added":["u-1"],"removed":[]}`,
+		},
+		{
+			name:    "only removed",
+			removed: []string{testRemovedID},
+			want:    `{"field":"members","added":[],"removed":["u-3"]}`,
 		},
 		{
 			name: "no members",
@@ -108,11 +122,11 @@ func TestChanges_MembersAddedRemoved(t *testing.T) {
 
 	t.Run("input slices are copied", func(t *testing.T) {
 		t.Parallel()
-		added := []string{testUserID}
-		c := MembersChange("members", added, nil)
-		added[0] = "changed"
+		added, removed := []string{testUserID}, []string{testRemovedID}
+		c := MembersChange("members", added, removed)
+		added[0], removed[0] = "changed", "changed"
 		enc, err := json.Marshal(c)
 		require.NoError(t, err)
-		assert.Contains(t, string(enc), testUserID)
+		assert.JSONEq(t, `{"field":"members","added":["u-1"],"removed":["u-3"]}`, string(enc))
 	})
 }

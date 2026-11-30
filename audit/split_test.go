@@ -40,15 +40,16 @@ func collectEntries(t *testing.T, lines [][]byte) listEntries {
 		changes, _ := extra["changes"].([]any)
 		for _, c := range changes {
 			cm := c.(map[string]any)
-			added, isMembers := cm["added"].([]any)
-			if !isMembers {
+			added, hasAdded := cm["added"].([]any)
+			removed, hasRemoved := cm["removed"].([]any)
+			if !hasAdded && !hasRemoved {
 				out.fields = append(out.fields, cm["field"].(string))
 				continue
 			}
 			for _, id := range added {
 				out.added = append(out.added, id.(string))
 			}
-			for _, id := range cm["removed"].([]any) {
+			for _, id := range removed {
 				out.removed = append(out.removed, id.(string))
 			}
 		}
@@ -397,31 +398,6 @@ func TestNewEvent_OversizedHeadWithoutListsIsBestEffort(t *testing.T) {
 	assert.Greater(t, len(render(t, events)[0]), MaxLineBytes, "the event is over the limit, best effort")
 }
 
-func TestCapString(t *testing.T) {
-	t.Parallel()
-
-	const abc = "abc"
-
-	tests := []struct {
-		name string
-		in   string
-		n    int
-		want string
-	}{
-		{name: "short", in: abc, n: 5, want: abc},
-		{name: "exact", in: abc, n: 3, want: abc},
-		{name: "cut", in: "abcdef", n: 3, want: abc},
-		{name: "rune boundary", in: "aé", n: 2, want: "a"},
-		{name: "negative", in: abc, n: -1, want: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tt.want, capString(tt.in, tt.n))
-		})
-	}
-}
-
 func TestNewEvent_OversizedNeverCutFieldsDoNotMultiplyEvents(t *testing.T) {
 	t.Parallel()
 
@@ -585,33 +561,6 @@ func TestNewEvent_CallerStringsCapped(t *testing.T) {
 	}
 	assert.Equal(t, 2, fieldRecords)
 	assert.LessOrEqual(t, len(render(t, events)[0]), MaxLineBytes)
-}
-
-func TestCapEncoded(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name string
-		in   string
-		n    int
-		want string
-	}{
-		{name: "plain", in: "xyzw", n: 3, want: "xyz"},
-		{name: "fits", in: "xy", n: 2, want: "xy"},
-		{name: "escaped quote", in: `a"b`, n: 2, want: "a"},
-		{name: "html escaped", in: "<<", n: 6, want: "<"},
-		{name: "control character", in: "\x01a", n: 5, want: ""},
-		{name: "newline", in: "\na", n: 3, want: "\na"},
-		{name: "multibyte", in: "éé", n: 3, want: "é"},
-		{name: "invalid byte", in: "\xffa", n: 6, want: "\xff"},
-		{name: "line separator", in: "\u2028", n: 3, want: ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			assert.Equal(t, tt.want, capEncoded(tt.in, tt.n))
-		})
-	}
 }
 
 func TestNewEvent_EverySourceAtItsCapFitsTheLimit(t *testing.T) {
