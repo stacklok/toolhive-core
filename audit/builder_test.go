@@ -379,6 +379,10 @@ func TestNewEvent_ActorStringCapped(t *testing.T) {
 		{name: "ascii", value: strings.Repeat("a", 400)},
 		{name: "multibyte rune at the boundary", value: strings.Repeat("a", 255) + strings.Repeat("é", 50)},
 		{name: "four byte runes", value: strings.Repeat("😀", 100)},
+		// JSON escapes these, so the cap counts each in its encoded size.
+		{name: "control characters", value: strings.Repeat("\x01", 400)},
+		{name: "invalid utf-8", value: strings.Repeat("\xff", 400)},
+		{name: "html characters", value: strings.Repeat("<", 400)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -389,9 +393,12 @@ func TestNewEvent_ActorStringCapped(t *testing.T) {
 			e := mustBuild(ctx, t, b)[0]
 			for _, key := range []string{SubjectKeyUserID, SubjectKeyUser} {
 				got := e.Subjects[key]
-				assert.LessOrEqual(t, len(got), MaxActorStringBytes)
+				assert.LessOrEqual(t, encodedLen(got), MaxActorStringBytes)
+				assert.Greater(t, encodedLen(got), MaxActorStringBytes-6, "a value is cut to its cap, no further")
 				assert.True(t, strings.HasPrefix(tt.value, got))
-				assert.True(t, utf8.ValidString(got), "cut is not at a rune boundary")
+				if utf8.ValidString(tt.value) {
+					assert.True(t, utf8.ValidString(got), "cut is not at a rune boundary")
+				}
 				tr, ok := findTruncation(e, "subjects."+key)
 				require.True(t, ok)
 				assert.Equal(t, len(tt.value), tr.Length)
@@ -482,9 +489,10 @@ func TestNewEvent_ComponentExtraBounded(t *testing.T) {
 			want:  map[string]any{keyTags: []string{"a", "b"}},
 		},
 		{
-			name:    "large composite replaced by its cut encoding",
-			extra:   map[string]any{keyTags: []string{long}},
-			want:    map[string]any{keyTags: `["` + long[:MaxActorStringBytes-2]},
+			name:  "large composite replaced by its cut encoding",
+			extra: map[string]any{keyTags: []string{long}},
+			// The quote is escaped in the line, so it counts two bytes.
+			want:    map[string]any{keyTags: `["` + long[:MaxActorStringBytes-3]},
 			wantCut: []string{"metadata.extra.tags"},
 		},
 		{

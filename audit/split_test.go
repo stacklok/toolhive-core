@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,7 +132,7 @@ func TestNewEvent_SplitsListsIntoContinuations(t *testing.T) {
 			lines := render(t, events)
 			seen := map[string]bool{}
 			for i, line := range lines {
-				assert.LessOrEqual(t, len(line), MaxLineBytes, "line %d", i)
+				assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
 				if i < len(lines)-1 {
 					assert.Greater(t, len(line), targetLineBytes-1000, "line %d is packed close to the target", i)
 				}
@@ -244,7 +245,7 @@ func TestNewEvent_CutOrderAndTruncatedRecord(t *testing.T) {
 			require.NoError(t, err)
 			require.Len(t, events, tt.wantEvents)
 			for i, line := range render(t, events) {
-				assert.LessOrEqual(t, len(line), MaxLineBytes, "line %d", i)
+				assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
 			}
 
 			first := events[0]
@@ -387,9 +388,13 @@ func TestNewEvent_OversizedHeadWithoutListsIsBestEffort(t *testing.T) {
 	// A type the builder never cuts can exceed the limit on its own; the
 	// builder still returns one event rather than failing the action.
 	b, _ := newTestBuilder(t)
-	events, err := b.NewEvent(userCtx(), strings.Repeat("t", 20000), testTarget, OutcomeSuccess)
+	eventType := strings.Repeat("t", 20000)
+	events, err := b.NewEvent(userCtx(), eventType, testTarget, OutcomeSuccess)
 	require.NoError(t, err)
 	require.Len(t, events, 1)
+	assert.Equal(t, eventType, events[0].Type, "the type is never cut")
+	assert.Equal(t, testTarget.Name, events[0].Target[TargetKeyName], "a futile cut leaves the target name")
+	assert.Greater(t, len(render(t, events)[0]), MaxLineBytes, "the event is over the limit, best effort")
 }
 
 func TestCapString(t *testing.T) {
@@ -450,17 +455,36 @@ func TestNewEvent_OversizedNeverCutFieldsDoNotMultiplyEvents(t *testing.T) {
 		assert.Less(t, len(render(t, events)[0]), 20000)
 	})
 
-	// Never-cut fields in the band just under the target: an empty
-	// continuation fits, but no continuation can hold an entry.
-	for _, size := range []int{15000, 15350, 15450, 15700} {
-		t.Run(fmt.Sprintf("event type of %d bytes", size), func(t *testing.T) {
+	// Never-cut fields just under the target. At 15,000 bytes a
+	// continuation still holds several entries, so the list is split. Above
+	// that, an empty continuation fits but no continuation can hold an
+	// entry, so one best-effort event is returned.
+	for _, tt := range []struct {
+		size  int
+		split bool
+	}{
+		{size: 15000, split: true},
+		{size: 15350},
+		{size: 15450},
+		{size: 15700},
+	} {
+		t.Run(fmt.Sprintf("event type of %d bytes", tt.size), func(t *testing.T) {
 			t.Parallel()
 			b, _ := newTestBuilder(t)
-			events, err := b.NewEvent(userCtx(), strings.Repeat("t", size), testTarget, OutcomeSuccess,
+			events, err := b.NewEvent(userCtx(), strings.Repeat("t", tt.size), testTarget, OutcomeSuccess,
 				WithChanges(MembersChange("members", ids("m", 200, 36), nil)))
 			require.NoError(t, err)
-			assert.LessOrEqual(t, len(events), 200/2, "events are not multiplied per entry")
-			got := collectEntries(t, render(t, events))
+			lines := render(t, events)
+			if tt.split {
+				assert.Greater(t, len(events), 1)
+				assert.LessOrEqual(t, len(events), 200/2, "events are not multiplied per entry")
+				for i, line := range lines {
+					assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
+				}
+			} else {
+				assert.Len(t, events, 1, "splitting cannot help, so one best-effort event is returned")
+			}
+			got := collectEntries(t, lines)
 			assert.Len(t, got.added, 200)
 			for _, id := range got.added {
 				assert.Len(t, id, 36, "no member id is cut")
@@ -607,7 +631,7 @@ func TestNewEvent_EverySourceAtItsCapFitsTheLimit(t *testing.T) {
 func everySourceAtItsCap(t *testing.T, char string) {
 	t.Helper()
 	long := strings.Repeat(char, 400)
-	actorString := strings.Repeat("a", 400)
+	actorString := long
 	keyed := func(n int) map[string]string {
 		m := make(map[string]string, n)
 		for i := 0; i < n; i++ {
@@ -652,8 +676,112 @@ func everySourceAtItsCap(t *testing.T, char string) {
 				WithChanges(tt.changes...))
 			require.NoError(t, err)
 			for i, line := range render(t, events) {
-				assert.LessOrEqual(t, len(line), MaxLineBytes, "line %d of %d", i+1, len(events))
+				assert.LessOrEqual(t, len(line), targetLineBytes, "line %d of %d", i+1, len(events))
 			}
 		})
+	}
+}
+
+func TestNewEvent_EntryMovesWholeToContinuation(t *testing.T) {
+	t.Parallel()
+
+	// The payload fills much of the first event, which still fits without
+	// list entries, so nothing in the head is cut. The change does not fit
+	// beside it whole, though it would once cut to 4 KiB. It fits whole in a
+	// continuation on its own, so it moves there uncut.
+	b, _ := newTestBuilder(t)
+	payload := `"` + strings.Repeat("p", 9000) + `"`
+	value := strings.Repeat("v", 9000)
+	events := mustBuild(userCtx(), t, b,
+		WithPayload(json.RawMessage(payload)),
+		WithChanges(FieldChange("description", "old", value)))
+	require.Len(t, events, 2)
+	assert.JSONEq(t, payload, string(*events[0].Data), "the payload is not cut")
+	assert.NotContains(t, events[0].Metadata.Extra, MetadataExtraKeyChanges)
+	changes := events[1].Metadata.Extra[MetadataExtraKeyChanges].([]Change)
+	require.Len(t, changes, 1)
+	assert.Equal(t, value, changes[0].after, "the value is not cut")
+	for _, e := range events {
+		assert.Empty(t, truncations(e))
+	}
+	for i, line := range render(t, events) {
+		assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
+	}
+}
+
+func TestNewEvent_CutsKeepRuneBoundaries(t *testing.T) {
+	t.Parallel()
+
+	// "a" first puts each multi-byte rune across an odd byte offset, so a cut
+	// at a fixed byte count would land inside one.
+	twoByte := "a" + strings.Repeat("é", 12000)
+	fourByte := "a" + strings.Repeat("😀", 6000)
+
+	tests := []struct {
+		name   string
+		target Target
+		opts   []EventOption
+	}{
+		{
+			name:   "payload",
+			target: testTarget,
+			opts:   []EventOption{WithPayload(jsonString(twoByte))},
+		},
+		{
+			name:   "target name",
+			target: Target{Type: testTargetType, ID: testTargetID, Name: fourByte},
+			opts:   []EventOption{WithPayload(jsonString(fourByte))},
+		},
+		{
+			name:   "change values",
+			target: testTarget,
+			opts:   []EventOption{WithChanges(FieldChange("description", twoByte, fourByte))},
+		},
+		{
+			name:   "member id",
+			target: testTarget,
+			opts:   []EventOption{WithChanges(MembersChange("members", []string{fourByte}, []string{twoByte}))},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b, _ := newTestBuilder(t)
+			events, err := b.NewEvent(userCtx(), testType, tt.target, OutcomeSuccess, tt.opts...)
+			require.NoError(t, err)
+			for i, line := range render(t, events) {
+				assert.LessOrEqual(t, len(line), targetLineBytes, "line %d", i)
+				assert.True(t, utf8.Valid(line), "line %d holds a cut rune", i)
+			}
+			first := events[0]
+			if first.Data != nil {
+				var s string
+				require.NoError(t, json.Unmarshal(*first.Data, &s))
+				assert.True(t, utf8.ValidString(s))
+			}
+			assert.True(t, utf8.ValidString(first.Target[TargetKeyName]))
+			for _, e := range events {
+				changes, _ := e.Metadata.Extra[MetadataExtraKeyChanges].([]Change)
+				for _, c := range changes {
+					for _, v := range append([]string{c.before, c.after}, append(c.added, c.removed...)...) {
+						assert.True(t, utf8.ValidString(v), "a change value holds a cut rune")
+					}
+				}
+			}
+			assert.NotEmpty(t, truncations(first), "something was cut")
+		})
+	}
+}
+
+func TestLineSize_CoversTheRenderedLine(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	events := mustBuild(userCtx(), t, b,
+		WithReason("bulk_update"),
+		WithChanges(MembersChange("members", ids("m", 600, 36), nil)))
+	lines := render(t, events)
+	for i, e := range events {
+		assert.GreaterOrEqual(t, lineSize(e), len(lines[i]), "event %d", i)
 	}
 }

@@ -231,23 +231,56 @@ func TestConformance_RejectsForeignKeys(t *testing.T) {
 func TestConformance_BuilderOutputConforms(t *testing.T) {
 	t.Parallel()
 
-	ctx := audit.ContextWithActor(context.Background(),
-		audit.NewSCIMIssuerActor("scim-1", "fp", audit.WithDisplayName(strings.Repeat("d", 400))))
-	ctx = audit.ContextWithRequestID(ctx, "req-1")
 	added := make([]string, 3000)
 	for i := range added {
 		added[i] = strings.Repeat("m", 30) + string(rune('a'+i%26))
 	}
-	const secret = "the-old-bearer-token"
-	out := logged(ctx, t, "provisioning.user.update", audit.OutcomeSuccess,
-		audit.WithChanges(audit.SecretFieldChange("token"), audit.MembersChange("groups", added, nil)),
-		audit.WithPayload(json.RawMessage(`"`+strings.Repeat("p", 20000)+`"`)),
-	)
-	require.Greater(t, bytes.Count(out, []byte("\n")), 1, "the output has continuation events")
+	hops := make([]audit.DelegatedActor, 200)
+	for i := range hops {
+		hops[i] = audit.DelegatedActor{Issuer: "https://issuer.example.com", Subject: fmt.Sprintf("agent-%03d", i)}
+	}
+	// JSON escapes control characters and renders invalid UTF-8 as U+FFFD,
+	// so these actor strings grow on the line; the builder must still keep
+	// them within the actor length check and every line within the limit.
+	escaped := strings.Repeat("\x01", 400)
+	invalid := strings.Repeat("\xff", 400)
+	everyField := func(s string) audit.Actor {
+		return audit.NewUserActor(s, s, audit.WithDisplayName(s), audit.WithClientID(s),
+			audit.WithClientInfo(s, s), audit.WithTokenFingerprint(s))
+	}
 
-	checker := audittest.NewChecker(audittest.WithSecrets(secret))
-	require.NoError(t, checker.CheckOutput(out))
-	checker.AssertConforms(t, out)
+	tests := []struct {
+		name    string
+		actor   audit.Actor
+		outcome string
+	}{
+		{name: "user", actor: audit.NewUserActor("u-1", "https://issuer.example.com"), outcome: audit.OutcomeSuccess},
+		{name: "service account", actor: audit.NewServiceAccountActor("sa-1"), outcome: audit.OutcomeFailure},
+		{name: "scim issuer", actor: audit.NewSCIMIssuerActor("scim-1", "fp",
+			audit.WithDisplayName(strings.Repeat("d", 400))), outcome: audit.OutcomeSuccess},
+		{name: "system", actor: audit.NewSystemActor("jobs.cleanup"), outcome: audit.OutcomeSuccess},
+		{name: "anonymous denied", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeDenied},
+		{name: "anonymous error", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeError},
+		{name: "control characters in every actor field", actor: everyField(escaped), outcome: audit.OutcomeSuccess},
+		{name: "invalid utf-8 in every actor field", actor: everyField(invalid), outcome: audit.OutcomeSuccess},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := audit.ContextWithRequestID(audit.ContextWithActor(context.Background(), tt.actor), "req-1")
+			out := logged(ctx, t, "provisioning.user.update", tt.outcome,
+				audit.WithChanges(audit.SecretFieldChange("token"), audit.MembersChange("groups", added, nil)),
+				audit.WithDelegation(&audit.DelegationChain{Chain: hops}),
+				audit.WithPayload(json.RawMessage(`"`+strings.Repeat("p", 20000)+`"`)),
+			)
+			require.Greater(t, bytes.Count(out, []byte("\n")), 1, "the output has continuation events")
+			assert.Contains(t, string(out), `"delegation"`)
+
+			checker := audittest.NewChecker()
+			require.NoError(t, checker.CheckOutput(out))
+			checker.AssertConforms(t, out)
+		})
+	}
 }
 
 func TestConformance_OutputErrors(t *testing.T) {

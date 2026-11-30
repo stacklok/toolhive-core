@@ -500,8 +500,10 @@ func jsonLen(v any) int {
 
 // pack distributes the list entries over the first event and as many
 // continuation events as needed, each within targetLineBytes. An entry that
-// does not fit in an empty event has its values over maxFieldValueBytes cut.
-// pack reports false when an entry does not fit even then in an empty
+// does not fit beside the first event's head moves, whole, to a
+// continuation when one can hold it. An entry that does not fit in an empty
+// event of either kind has its values over maxFieldValueBytes cut. pack
+// reports false when an entry does not fit even then in an empty
 // continuation, because the fields every event repeats leave no room.
 func (p *plan) pack(firstID string) ([][]item, bool) {
 	var groups [][]item
@@ -522,7 +524,9 @@ func (p *plan) pack(firstID string) ([][]item, bool) {
 		if state.tryAdd(p, it, measure) {
 			continue
 		}
-		if len(state.items) == 0 {
+		// An entry that fits whole in a continuation moves there rather
+		// than being cut beside the first event's head.
+		if len(state.items) == 0 && (!first || !p.fitsContinuation(firstID, it)) {
 			if state.tryAdd(p, p.cutItem(it), measure) {
 				continue
 			}
@@ -536,6 +540,13 @@ func (p *plan) pack(firstID string) ([][]item, bool) {
 		i-- // place the entry in the new continuation
 	}
 	return append(groups, state.items), true
+}
+
+// fitsContinuation reports whether it fits, uncut, in an otherwise empty
+// continuation event.
+func (p *plan) fitsContinuation(firstID string, it item) bool {
+	e := p.event(firstID, firstID, false, []item{it}, partPlaceholder, partPlaceholder)
+	return lineSize(e) <= targetLineBytes
 }
 
 // cutItem cuts each value of a list entry whose JSON encoding is over

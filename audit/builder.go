@@ -438,10 +438,13 @@ func capString(s string, n int) string {
 	return s[:n]
 }
 
-// capValue returns value capped at MaxActorStringBytes, appending a
-// truncation record for field when it was cut.
+// capValue returns value cut at a rune boundary so its JSON encoding takes
+// at most MaxActorStringBytes, appending a truncation record for field when
+// it was cut. Measuring the encoding, not the raw bytes, keeps a value of
+// control characters or invalid UTF-8 from taking six times its cap on the
+// line.
 func capValue(field, value string, records *[]truncation) string {
-	cut := capString(value, MaxActorStringBytes)
+	cut := capEncoded(value, MaxActorStringBytes)
 	if len(cut) < len(value) {
 		*records = append(*records, newTruncation(field, value, false))
 	}
@@ -526,13 +529,13 @@ func boundValue(v any, enc string) (any, int, bool) {
 	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
 		return v, len(enc), false
 	case string:
-		cut := capString(tv, MaxActorStringBytes)
+		cut := capEncoded(tv, MaxActorStringBytes)
 		return cut, encodedLen(cut), len(cut) < len(tv)
 	default:
 		if len(enc) <= MaxActorStringBytes {
 			return v, len(enc), false
 		}
-		cut := capString(enc, MaxActorStringBytes)
+		cut := capEncoded(enc, MaxActorStringBytes)
 		return cut, encodedLen(cut), true
 	}
 }
