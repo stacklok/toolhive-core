@@ -35,15 +35,16 @@ failure points at the rule that was broken. The checks are:
   - [CheckSchemaVersion]: metadata.extra.schema_version is the integer
     [audit.SchemaVersion].
   - [CheckSize], [CheckActorLength]: the line, newline included, is at most
-    [audit.MaxLineBytes], and no subjects value takes more than
-    [audit.MaxActorStringBytes] once JSON-encoded.
+    [audit.MaxLineBytes], and every subjects value is a string that takes
+    at most [audit.MaxActorStringBytes] once JSON-encoded.
   - [CheckRequestID]: a request-scoped event has metadata.extra.request_id.
-    An event whose actor is a system actor, and a refusal summary (an event
-    with metadata.extra.suppressed), are not request scoped.
+    An event whose actor is a system actor, and a refusal summary (a denied
+    event whose metadata.extra.suppressed is a positive whole count), are
+    not request scoped.
   - [CheckPrincipalKind], [CheckUserID], [CheckAnonymousOutcome]: subjects
-    has a known principal_kind; it has user_id for every kind except
-    anonymous, and an anonymous event has none; an anonymous event's outcome
-    is denied or error.
+    has a known principal_kind; it has a string user_id for every kind
+    except anonymous, and an anonymous event has no user_id of any type; an
+    anonymous event's outcome is denied or error.
   - [CheckSecret]: no value the test marks as secret appears anywhere in the
     line.
 
@@ -58,6 +59,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"testing"
@@ -160,7 +162,7 @@ func (c *Checker) AssertConforms(tb testing.TB, output []byte) {
 	tb.Helper()
 	lines := splitLines(output)
 	if len(lines) == 0 {
-		tb.Error("audit conformance: no audit lines in output")
+		tb.Error(errNoLines.Error())
 		return
 	}
 	for i, line := range lines {
@@ -170,11 +172,20 @@ func (c *Checker) AssertConforms(tb testing.TB, output []byte) {
 	}
 }
 
+// errNoLines is returned for output that holds no audit line.
+var errNoLines = errors.New("audit conformance: no audit lines in output")
+
 // CheckOutput checks every line of output and returns the violations
-// joined, or nil when every line conforms.
+// joined, or nil when every line conforms. Like [Checker.AssertConforms],
+// it fails when output holds no audit line, so a test cannot pass by
+// logging nothing.
 func (c *Checker) CheckOutput(output []byte) error {
+	lines := splitLines(output)
+	if len(lines) == 0 {
+		return errNoLines
+	}
 	var errs []error
-	for i, line := range splitLines(output) {
+	for i, line := range lines {
 		for _, v := range c.Violations(line) {
 			errs = append(errs, fmt.Errorf("audit line %d: %w", i+1, v))
 		}
@@ -260,24 +271,36 @@ func (c *Checker) checkEvent(rec map[string]any, fail failFunc) {
 	subjects, _ := rec["subjects"].(map[string]any)
 	kind := checkActor(subjects, outcome, fail)
 
-	_, summary := extra[audit.MetadataExtraKeySuppressed]
-	requestScoped := kind != audit.PrincipalKindSystem && !summary
+	requestScoped := kind != audit.PrincipalKindSystem && !isRefusalSummary(extra, outcome)
 	if id, _ := extra[audit.MetadataExtraKeyRequestID].(string); requestScoped && id == "" {
 		fail(CheckRequestID, "request-scoped event has no metadata.extra.request_id")
 	}
 }
 
+// isRefusalSummary reports whether an event is a refusal summary: its
+// metadata.extra.suppressed is a positive whole count and its outcome is
+// denied. Any other suppressed value does not exempt the event.
+func isRefusalSummary(extra map[string]any, outcome string) bool {
+	n, ok := extra[audit.MetadataExtraKeySuppressed].(float64)
+	return ok && n >= 1 && n == math.Trunc(n) && outcome == audit.OutcomeDenied
+}
+
 // checkActor checks the actor in subjects and returns its principal kind.
 func checkActor(subjects map[string]any, outcome string, fail failFunc) audit.PrincipalKind {
 	for k, v := range subjects {
-		s, _ := v.(string)
+		s, isString := v.(string)
+		if !isString {
+			fail(CheckActorLength, "subjects.%s is %s, not a string", k, jsonKind(v))
+			continue
+		}
 		if n := encodedLen(s); n > audit.MaxActorStringBytes {
 			fail(CheckActorLength, "subjects.%s is %d bytes JSON-encoded, over %d", k, n, audit.MaxActorStringBytes)
 		}
 	}
 	kindValue, _ := subjects[audit.SubjectKeyPrincipalKind].(string)
 	kind := audit.PrincipalKind(kindValue)
-	userID, hasUserID := subjects[audit.SubjectKeyUserID].(string)
+	userIDValue, hasUserID := subjects[audit.SubjectKeyUserID]
+	userID, _ := userIDValue.(string)
 	switch kind {
 	case audit.PrincipalKindAnonymous:
 		if hasUserID {
@@ -289,7 +312,7 @@ func checkActor(subjects map[string]any, outcome string, fail failFunc) audit.Pr
 	case audit.PrincipalKindUser, audit.PrincipalKindServiceAccount,
 		audit.PrincipalKindSCIMIssuer, audit.PrincipalKindSystem:
 		if userID == "" {
-			fail(CheckUserID, "%s event has no user_id", kind)
+			fail(CheckUserID, "%s event has no string user_id", kind)
 		}
 	default:
 		fail(CheckPrincipalKind, "subjects.principal_kind is %q, not a known principal kind", kindValue)
@@ -350,6 +373,24 @@ func encodedLen(s string) int {
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(s) // a string always encodes
 	return buf.Len() - len("\"\"\n")
+}
+
+// jsonKind names the JSON type of a decoded value.
+func jsonKind(v any) string {
+	switch v.(type) {
+	case nil:
+		return "null"
+	case bool:
+		return "a boolean"
+	case float64:
+		return "a number"
+	case map[string]any:
+		return "an object"
+	case []any:
+		return "an array"
+	default:
+		return "a string"
+	}
 }
 
 func collectStrings(v any, out []string) []string {

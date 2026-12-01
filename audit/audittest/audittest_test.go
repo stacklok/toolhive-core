@@ -128,6 +128,17 @@ func TestConformance_EachRule(t *testing.T) {
 		}), want: audittest.CheckActorLength},
 		{name: "request id", line: mutate(t, base, func(m map[string]any) { delete(extra(m), "request_id") }),
 			want: audittest.CheckRequestID},
+		{name: "request id with a null suppressed count", line: mutate(t, base, func(m map[string]any) {
+			delete(extra(m), "request_id")
+			extra(m)["suppressed"] = nil
+		}), want: audittest.CheckRequestID},
+		{name: "request id with a suppressed count on a success", line: mutate(t, base, func(m map[string]any) {
+			delete(extra(m), "request_id")
+			extra(m)["suppressed"] = 3
+		}), want: audittest.CheckRequestID},
+		{name: "actor value not a string", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["client_id"] = 42
+		}), want: audittest.CheckActorLength},
 		{name: "principal kind missing", line: mutate(t, base, func(m map[string]any) {
 			delete(subjects(m), "principal_kind")
 		}), want: audittest.CheckPrincipalKind},
@@ -137,11 +148,11 @@ func TestConformance_EachRule(t *testing.T) {
 		{name: "user id missing", line: mutate(t, base, func(m map[string]any) { delete(subjects(m), "user_id") }),
 			want: audittest.CheckUserID},
 		{name: "anonymous with user id", line: mutate(t, base, func(m map[string]any) {
-			subjects(m)["principal_kind"] = "anonymous"
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
 			m["outcome"] = "denied"
 		}), want: audittest.CheckUserID},
 		{name: "anonymous outcome", line: mutate(t, base, func(m map[string]any) {
-			subjects(m)["principal_kind"] = "anonymous"
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
 			delete(subjects(m), "user_id")
 		}), want: audittest.CheckAnonymousOutcome},
 		{name: "secret in a value", line: mutate(t, base, func(m map[string]any) {
@@ -246,6 +257,33 @@ func TestConformance_LimitsAtTheBoundary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, checks(checker.CheckLine(tt.line)))
+		})
+	}
+}
+
+func TestConformance_NonStringUserID(t *testing.T) {
+	t.Parallel()
+
+	// A user_id of another type is not a string actor value, and counts as
+	// present for an anonymous event and as missing for any other kind.
+	checker := audittest.NewChecker()
+	base := conformingLine(t)
+	tests := []struct {
+		name string
+		line []byte
+	}{
+		{name: "anonymous", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
+			subjects(m)["user_id"] = 42
+			m["outcome"] = "denied"
+		})},
+		{name: "user", line: mutate(t, base, func(m map[string]any) { subjects(m)["user_id"] = 42 })},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.ElementsMatch(t, []string{audittest.CheckActorLength, audittest.CheckUserID},
+				checks(checker.CheckLine(tt.line)))
 		})
 	}
 }
@@ -383,6 +421,10 @@ func TestConformance_OutputErrors(t *testing.T) {
 	rec = &recorder{}
 	checker.AssertConforms(rec, nil)
 	assert.Equal(t, []string{"audit conformance: no audit lines in output"}, rec.errors)
+
+	err = checker.CheckOutput([]byte("\n"))
+	require.Error(t, err, "output with no audit line fails, as with AssertConforms")
+	assert.Equal(t, "audit conformance: no audit lines in output", err.Error())
 }
 
 // recorder captures the errors AssertConforms reports.

@@ -41,10 +41,10 @@ const (
 	// Read it from the event's JSON form; a [Change] has no accessors.
 	MetadataExtraKeyChanges = "changes"
 	// MetadataExtraKeyTruncated lists each value the builder cut or dropped,
-	// with its field name, original length and SHA-256 digest. The value is
-	// of an unexported type; read it from the event's JSON form, where each
-	// record is an object with the keys field, length, sha256, and, when set,
-	// dropped and count.
+	// with its field name and original length, and, for a cut value, the
+	// SHA-256 digest of the full value. The value is of an unexported type;
+	// read it from the event's JSON form, where each record is an object with
+	// the keys field and length, and, when set, sha256, dropped and count.
 	MetadataExtraKeyTruncated = "truncated"
 	// MetadataExtraKeyPart is the 1-based position of an event among the
 	// events one [EventBuilder.NewEvent] call returned, when it returned more
@@ -53,6 +53,12 @@ const (
 	// MetadataExtraKeyParts is the number of events one
 	// [EventBuilder.NewEvent] call returned, when it returned more than one.
 	MetadataExtraKeyParts = "parts"
+	// MetadataExtraKeyHopOffset is the index, in the caller's delegation
+	// chain, of the first hop an event carries, on each event that carries
+	// hops when a call returned more than one event. A continuation's chain
+	// starts part way along the caller's chain, so its chain[0] is the
+	// current actor only when this is 0.
+	MetadataExtraKeyHopOffset = "hop_offset"
 	// MetadataExtraKeySuppressed holds the number of refusals a refusal
 	// summary event stands for. The builder never sets it; it is reserved so
 	// a component key cannot claim it.
@@ -69,6 +75,7 @@ var reservedExtraKeys = map[string]struct{}{
 	MetadataExtraKeyTruncated:     {},
 	MetadataExtraKeyPart:          {},
 	MetadataExtraKeyParts:         {},
+	MetadataExtraKeyHopOffset:     {},
 	MetadataExtraKeySuppressed:    {},
 }
 
@@ -83,10 +90,10 @@ const (
 	MaxLineBytes = 16384
 
 	// MaxActorStringBytes caps the JSON encoding of each actor string, each
-	// subject enricher value, each component metadata.extra value, the target
-	// id, the source value, each source extra value, each change field name
-	// and each delegation hop's issuer and subject. Actor strings come from
-	// token claims with no length limit.
+	// subject enricher value, each component metadata.extra string, the
+	// target id, the source type and value, each source extra string, each
+	// change field name and each delegation hop's issuer and subject. Actor
+	// strings come from token claims with no length limit.
 	MaxActorStringBytes = 256
 
 	// MaxReasonBytes caps the reason token.
@@ -303,8 +310,10 @@ func WithDelegation(chain *DelegationChain) EventOption {
 
 // WithPayload attaches a captured request or response payload as the event's
 // data. Record a payload only when the operator has turned payload capture
-// on. It is the first value cut when an event is too large, and is then
-// replaced by a JSON string holding its leading bytes.
+// on. The builder copies it, and keeps a payload that is not valid JSON,
+// such as a form-encoded body, as a JSON string. It is the first value cut
+// when an event is too large, and is then replaced by a JSON string holding
+// its leading bytes.
 func WithPayload(payload json.RawMessage) EventOption {
 	return func(in *eventInput) { in.payload = payload }
 }

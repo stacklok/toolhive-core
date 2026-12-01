@@ -505,16 +505,20 @@ func TestNewEvent_ComponentExtraBounded(t *testing.T) {
 			wantCut: []string{"metadata.extra.note"},
 		},
 		{
-			name:  "small composite kept",
+			name:  "small composite kept as its encoding",
 			extra: map[string]any{keyTags: []string{"a", "b"}},
-			want:  map[string]any{keyTags: []string{"a", "b"}},
+			want:  map[string]any{keyTags: json.RawMessage(`["a","b"]`)},
 		},
 		{
-			name:  "large composite replaced by its cut encoding",
-			extra: map[string]any{keyTags: []string{long}},
-			// The quote is escaped in the line, so it counts two bytes.
-			want:    map[string]any{keyTags: `["` + long[:MaxActorStringBytes-3]},
-			wantCut: []string{"metadata.extra.tags"},
+			name:  "composite over 256 bytes kept whole within the budget",
+			extra: map[string]any{keyTags: map[string]string{"provenance": long}},
+			want:  map[string]any{keyTags: json.RawMessage(`{"provenance":"` + long + `"}`)},
+		},
+		{
+			name:        "composite over the budget dropped, not cut",
+			extra:       map[string]any{keyTags: []string{strings.Repeat("y", componentBudgetBytes)}, keyMode: valueFast},
+			want:        map[string]any{keyMode: valueFast},
+			wantDropped: []string{"metadata.extra.tags"},
 		},
 		{
 			name:        "unencodable value dropped",
@@ -563,6 +567,7 @@ func TestNewEvent_ComponentExtraBounded(t *testing.T) {
 				tr, ok := findTruncation(e, f)
 				require.True(t, ok, f)
 				assert.True(t, tr.Dropped)
+				assert.Empty(t, tr.SHA256, "a dropped value is not digested")
 			}
 			for _, f := range tt.wantCut {
 				tr, ok := findTruncation(e, f)
@@ -572,6 +577,15 @@ func TestNewEvent_ComponentExtraBounded(t *testing.T) {
 			render(t, []*AuditEvent{e})
 		})
 	}
+
+	t.Run("a composite changed after NewEvent does not change the event", func(t *testing.T) {
+		t.Parallel()
+		b, _ := newTestBuilder(t)
+		tags := map[string]string{"a": "1"}
+		e := mustBuild(userCtx(), t, b, WithExtra(map[string]any{keyTags: tags}))[0]
+		tags["a"] = "edited"
+		assert.Equal(t, json.RawMessage(`{"a":"1"}`), e.Metadata.Extra[keyTags])
+	})
 }
 
 func TestNewEvent_EnvelopeFields(t *testing.T) {

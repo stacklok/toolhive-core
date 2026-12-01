@@ -254,11 +254,14 @@ builder therefore keeps each line, measured with the audit handler
 middleware's own renderer and newline included, within [MaxLineBytes]. It
 packs to 16,000 bytes, which leaves headroom for the record time.
 
-  - Each actor string, enricher value and component value is cut so that
-    its JSON encoding takes at most [MaxActorStringBytes], because actor
-    strings come from token claims with no length limit. The target id, the
-    source value, each source extra value, each change field name and each
-    delegation hop's issuer and subject are capped the same way.
+  - Each actor string, enricher value and component string value is cut so
+    that its JSON encoding takes at most [MaxActorStringBytes], because
+    actor strings come from token claims with no length limit. The target
+    id, the source type and value, each source extra string, each change
+    field name and each delegation hop's issuer and subject are capped the
+    same way. A composite value, such as a map, is never cut, since a cut
+    encoding is no longer the value: it is kept whole if it fits its
+    source's budget, and dropped otherwise.
   - Each of the three sources of extra keys (the subject enricher, the
     source extra and the component keys passed with [WithExtra]) keeps at
     most 16 keys, in sorted key order. A key longer than 64 bytes is
@@ -273,17 +276,20 @@ packs to 16,000 bytes, which leaves headroom for the record time.
     and repeats the type, outcome, reason, request id, actor and the target's
     type and id. Every event of the set carries metadata.extra.part and
     metadata.extra.parts, and each list entry appears in exactly one of them.
-    The first event keeps the caller's cause, the component keys, the payload
+    Each event of the set that carries delegation hops also carries
+    metadata.extra.hop_offset, the index of its first hop in the full chain,
+    so only the event with offset 0 has the current actor as chain[0]. The
+    first event keeps the caller's cause, the component keys, the payload
     and the target name.
   - Any other overflow is cut, in order: the payload set with [WithPayload],
     which becomes a JSON string of its leading bytes; then the target name;
     then each change value or member id whose encoding is over 4 KiB, cut to
     4 KiB, when its entry does not fit in an event on its own. If the entry
     still does not fit in a continuation, as when both values of a change
-    are long and every source is at its cap, those values are cut to 2 KiB,
-    then 1 KiB, and so on down to 256 bytes. An entry that fits only in a
-    continuation moves there whole. Sizes are measured in encoded bytes, so
-    characters JSON escapes count in full.
+    are long and every source is at its cap, its values over 2 KiB are cut
+    to 2 KiB, then those over 1 KiB to 1 KiB, and so on down to 256 bytes.
+    An entry that fits only in a continuation moves there whole. Sizes are
+    measured in encoded bytes, so characters JSON escapes count in full.
   - The builder never cuts the audit id, the time, the type, the outcome, the
     reason, the request id, the actor (beyond its cap), the cause, the
     component or the target type. These are set by the component, not the
@@ -294,11 +300,14 @@ packs to 16,000 bytes, which leaves headroom for the record time.
     with each value over 4 KiB still cut, and cuts nothing that would not
     help.
 
-Each value cut by these rules, and each key dropped for its length, its
-count, its source's budget or a value that cannot be encoded, is listed in
-metadata.extra.truncated with its field name, original length and SHA-256
-digest. A digest lets an auditor match a value they already hold; it does
-not recover the value. At most 4 dropped keys of one source are listed
+Each value cut by these rules is listed in metadata.extra.truncated with
+its field name, original length and the SHA-256 digest of the full value. A
+digest lets an auditor match a value they already hold; it does not recover
+the value. Each key dropped for its length, its count, its source's budget
+or a value that cannot be encoded is listed with its field name and the
+length of its value, and no digest: the value appears nowhere else in the
+trail, and an unsalted digest of a short value, such as a token, can be
+reversed by guessing. At most 4 dropped keys of one source are listed
 individually; one summary record, whose field is the source, counts the
 rest and digests their sorted names. Two kinds of key are dropped without a
 record, because they are expected rather than lost: an empty key, and a key

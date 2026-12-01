@@ -18,14 +18,19 @@ import (
 
 // truncation records one value the builder cut or dropped.
 //
+// A record of a cut value carries the SHA-256 digest of the full value. A
+// record of a dropped value has no digest, because the value appears nowhere
+// else in the trail and an unsalted digest of a short value, such as a token
+// or an email address, can be reversed offline by guessing.
+//
 // A summary record, which stands for keys dropped past the first
 // maxDropRecords of one source, has the source as its field, the number of
 // keys it stands for in Count, and the length and digest of their sorted
-// names joined by newlines.
+// names joined by newlines. It digests the key names, not their values.
 type truncation struct {
 	Field   string `json:"field"`
 	Length  int    `json:"length"`
-	SHA256  string `json:"sha256"`
+	SHA256  string `json:"sha256,omitempty"`
 	Dropped bool   `json:"dropped,omitempty"`
 	Count   int    `json:"count,omitempty"`
 }
@@ -45,7 +50,7 @@ type dropRecorder struct {
 
 func (d *dropRecorder) drop(key, value string) {
 	if d.n < maxDropRecords {
-		*d.records = append(*d.records, newTruncation(d.prefix+"."+capString(key, maxExtraKeyBytes), value, true))
+		*d.records = append(*d.records, newDrop(d.prefix+"."+capString(key, maxExtraKeyBytes), value))
 		d.n++
 		return
 	}
@@ -61,6 +66,11 @@ func (d *dropRecorder) flush() {
 	summary := newTruncation(d.prefix, strings.Join(d.rest, "\n"), true)
 	summary.Count = len(d.rest)
 	*d.records = append(*d.records, summary)
+}
+
+// newDrop returns the record of a dropped value: its field and length only.
+func newDrop(field, full string) truncation {
+	return truncation{Field: capString(field, MaxActorStringBytes), Length: len(full), Dropped: true}
 }
 
 func newTruncation(field, full string, dropped bool) truncation {
@@ -111,8 +121,9 @@ func capRecorded(field, value string, limit int, records *[]truncation) string {
 // metadata.extra. Reserved keys are dropped silently. Keys are then taken in
 // sorted order: a key longer than maxExtraKeyBytes, a value that cannot be
 // encoded, a key past the first maxExtraKeys, or a key whose bytes would take
-// the source past budget is dropped. Each kept value is capped at
-// MaxActorStringBytes.
+// the source past budget is dropped. Each kept string value is capped at
+// MaxActorStringBytes; a composite value is kept whole, as a snapshot of its
+// JSON encoding, or dropped when it does not fit the budget.
 func boundedExtra(
 	prefix string, reserved map[string]struct{}, budget int, extra map[string]any,
 ) (map[string]any, []truncation) {
@@ -153,11 +164,13 @@ func boundedExtra(
 	return out, records
 }
 
-// boundValue returns v with its encoding capped at MaxActorStringBytes, the
-// bytes it takes once encoded (JSON escapes counted in full), and whether it
-// was cut. enc is v's encoding from encodeExtraValue. A composite value whose
-// encoding fits is kept as is; one that does not is replaced by its cut
-// encoding.
+// boundValue returns v as it is written, the bytes it takes once encoded
+// (JSON escapes counted in full), and whether it was cut. enc is v's encoding
+// from encodeExtraValue. A string is capped so that its encoding takes at
+// most MaxActorStringBytes. A composite value, such as a map or slice, is
+// never cut, since a cut encoding is no longer the value: it is kept whole,
+// as a copy of its encoding so a later change by the caller cannot alter
+// the logged event, and the budget decides whether it fits.
 func boundValue(v any, enc string) (any, int, bool) {
 	switch tv := v.(type) {
 	case nil, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
@@ -166,11 +179,7 @@ func boundValue(v any, enc string) (any, int, bool) {
 		cut := capEncoded(tv, MaxActorStringBytes)
 		return cut, encodedLen(cut), len(cut) < len(tv)
 	default:
-		if len(enc) <= MaxActorStringBytes {
-			return v, len(enc), false
-		}
-		cut := capEncoded(enc, MaxActorStringBytes)
-		return cut, encodedLen(cut), true
+		return json.RawMessage(enc), len(enc), false
 	}
 }
 

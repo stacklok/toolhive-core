@@ -56,8 +56,10 @@ type item struct {
 	ch Change
 	// id is the member id, for itemAdded and itemRemoved.
 	id string
-	// hop is the delegation hop, for itemHop.
-	hop DelegatedActor
+	// hop is the delegation hop, for itemHop, and hopIndex its index in the
+	// caller's chain.
+	hop      DelegatedActor
+	hopIndex int
 	// records lists the cuts made to this item.
 	records []truncation
 }
@@ -109,7 +111,7 @@ func (b *EventBuilder) newPlan(
 		targetType: target.Type,
 		targetName: target.Name,
 		cause:      in.cause,
-		payload:    in.payload,
+		payload:    snapshotPayload(in.payload),
 	}
 	if in.source != nil {
 		p.source = *in.source
@@ -117,6 +119,7 @@ func (b *EventBuilder) newPlan(
 	p.requestID, _ = RequestIDFromContext(ctx)
 	p.subjects, p.common = b.subjects(ctx, actor)
 	p.targetID = capValue("target.id", target.ID, &p.common)
+	p.source.Type = capValue("source.type", p.source.Type, &p.common)
 	p.source.Value = capValue("source.value", p.source.Value, &p.common)
 	var sourceRecords []truncation
 	p.source.Extra, sourceRecords = boundedExtra("source.extra", nil, sourceExtraBudgetBytes, p.source.Extra)
@@ -136,6 +139,20 @@ func (b *EventBuilder) newPlan(
 		p.items = append(p.items, hopItems(in.chain.Chain)...)
 	}
 	return p
+}
+
+// snapshotPayload returns a copy of payload, so a later change to the
+// caller's buffer cannot alter the event after it was measured. A payload
+// that is not valid JSON, such as a form-encoded body, is kept as a JSON
+// string; written raw it would make the line fail to encode and be lost.
+func snapshotPayload(payload json.RawMessage) json.RawMessage {
+	if payload == nil {
+		return nil
+	}
+	if !json.Valid(payload) {
+		return jsonString(string(payload))
+	}
+	return append(json.RawMessage(nil), payload...)
 }
 
 // changeItems returns each change's field name, capped like an actor string,
@@ -171,7 +188,7 @@ func changeItems(changes []Change) ([]string, []item) {
 func hopItems(hops []DelegatedActor) []item {
 	items := make([]item, len(hops))
 	for i, hop := range hops {
-		it := item{kind: itemHop, hop: hop}
+		it := item{kind: itemHop, hop: hop, hopIndex: i}
 		field := "delegation.chain[" + strconv.Itoa(i) + "]."
 		it.hop.Issuer = capValue(field+"iss", hop.Issuer, &it.records)
 		it.hop.Subject = capValue(field+"sub", hop.Subject, &it.records)
@@ -199,9 +216,12 @@ func (p *plan) event(auditID, cause string, first bool, items []item, part, part
 		records = append(records, p.first...)
 	}
 
-	changes, hops := p.lists(items)
+	changes, hops, hopOffset := p.lists(items)
 	if len(changes) > 0 {
 		extra[MetadataExtraKeyChanges] = changes
+	}
+	if len(hops) > 0 && parts > 0 {
+		extra[MetadataExtraKeyHopOffset] = hopOffset
 	}
 	for _, it := range items {
 		records = append(records, it.records...)
@@ -259,10 +279,12 @@ func (p *plan) baseExtra(first bool, cause string, part, parts int) map[string]a
 }
 
 // lists rebuilds the change list and delegation hops from items, keeping
-// their order and grouping member ids under their membership change.
-func (p *plan) lists(items []item) ([]Change, []DelegatedActor) {
+// their order and grouping member ids under their membership change. It
+// also returns the index in the caller's chain of the first hop.
+func (p *plan) lists(items []item) ([]Change, []DelegatedActor, int) {
 	var changes []Change
 	var hops []DelegatedActor
+	hopOffset := 0
 	members := make(map[int]int)
 	for _, it := range items {
 		switch it.kind {
@@ -281,10 +303,13 @@ func (p *plan) lists(items []item) ([]Change, []DelegatedActor) {
 				changes[pos].removed = append(changes[pos].removed, it.id)
 			}
 		case itemHop:
+			if len(hops) == 0 {
+				hopOffset = it.hopIndex
+			}
 			hops = append(hops, it.hop)
 		}
 	}
-	return changes, hops
+	return changes, hops, hopOffset
 }
 
 // build returns the events for the plan: one event when everything fits in
@@ -335,9 +360,10 @@ func (p *plan) build() []*AuditEvent {
 }
 
 // fitHead cuts the payload, then the target name, until the first event
-// without list entries fits in targetLineBytes. It cuts nothing when even
-// an empty payload and target name would not fit, since the overflow then
-// comes from fields the builder never cuts.
+// without list entries fits in targetLineBytes, or, when the fields the
+// builder never cuts leave less room than that, until both are empty. It
+// cuts nothing when even an empty payload and target name would leave the
+// line over MaxLineBytes, since cutting them would not help.
 func (p *plan) fitHead(firstID string, placeholder int) {
 	size := func() int {
 		return lineSize(p.event(firstID, p.cause, true, nil, placeholder, placeholder))
@@ -346,14 +372,21 @@ func (p *plan) fitHead(firstID string, placeholder int) {
 	if s <= targetLineBytes {
 		return
 	}
-	payload, name := p.payload, p.targetName
+	// Measure the floor with both values emptied and their records added,
+	// as cutting them would leave the event.
+	payload, name, records := p.payload, p.targetName, p.first
+	p.first = append([]truncation(nil), records...)
 	if payload != nil {
+		p.first = append(p.first, newTruncation("data", string(payload), false))
 		p.payload = jsonString("")
+	}
+	if name != "" {
+		p.first = append(p.first, newTruncation("target.name", name, false))
 	}
 	p.targetName = ""
 	floor := size()
-	p.payload, p.targetName = payload, name
-	if floor > targetLineBytes {
+	p.payload, p.targetName, p.first = payload, name, records
+	if floor > MaxLineBytes {
 		return
 	}
 
@@ -422,7 +455,8 @@ func (s *packState) estimate(p *plan, it item) int {
 	case itemHop:
 		n = jsonLen(it.hop) + 1
 		if !s.hasHops {
-			n += jsonLen(p.chain) + wrapperSlack
+			// The chain's flags, its wrapper, and metadata.extra.hop_offset.
+			n += jsonLen(p.chain) + 2*wrapperSlack
 		}
 	}
 	for _, r := range it.records {
@@ -523,10 +557,11 @@ func (p *plan) fitsContinuation(firstID string, it item) bool {
 }
 
 // addCut adds it, with its long values cut, to the empty event state
-// holds. Values are cut to maxFieldValueBytes; in a continuation, when the
-// entry still does not fit, they are cut to half that, and so on down to
-// minFieldValueBytes, so that an entry of two long values fits beside every
-// source at its cap. It reports whether the entry was added.
+// holds. Values over maxFieldValueBytes are cut to it; in a continuation,
+// when the entry still does not fit, values over half that are cut to half
+// that, and so on down to minFieldValueBytes, so that an entry of two long
+// values fits beside every source at its cap. It reports whether the entry
+// was added.
 func (p *plan) addCut(state *packState, it item, measure func([]item) int, first bool) bool {
 	for limit := maxFieldValueBytes; limit >= minFieldValueBytes; limit /= 2 {
 		if state.tryAdd(p, p.cutItem(it, limit), measure) {
@@ -539,15 +574,12 @@ func (p *plan) addCut(state *packState, it item, measure func([]item) int, first
 	return false
 }
 
-// cutItem cuts each value of a list entry whose JSON encoding is over
-// maxFieldValueBytes to an encoding of at most limit. Shorter values,
-// secret changes and delegation hops are never cut.
+// cutItem cuts each value of a list entry whose JSON encoding is over limit
+// to an encoding of at most limit. Shorter values, secret changes and
+// delegation hops are never cut.
 func (p *plan) cutItem(it item, limit int) item {
 	it.records = append([]truncation(nil), it.records...)
 	cut := func(field, value string) string {
-		if encodedLen(value) <= maxFieldValueBytes {
-			return value
-		}
 		return capRecorded(field, value, limit, &it.records)
 	}
 	switch it.kind {

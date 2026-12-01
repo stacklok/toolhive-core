@@ -525,6 +525,7 @@ func TestNewEvent_DropRecordsBounded(t *testing.T) {
 					summary = &tr
 				} else if strings.HasPrefix(tr.Field, tt.prefix+".") && tr.Dropped {
 					individual++
+					assert.Empty(t, tr.SHA256, "a dropped value is not digested")
 				}
 			}
 			assert.Equal(t, maxDropRecords, individual)
@@ -750,4 +751,132 @@ func TestLineSize_CoversTheRenderedLine(t *testing.T) {
 		// over-estimates by a few bytes, never by enough to waste space.
 		assert.Less(t, size-len(lines[i]), 64, "event %d", i)
 	}
+}
+
+func TestNewEvent_HopOffsetMarksEachContinuationsChain(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	hops := make([]DelegatedActor, 300)
+	for i := range hops {
+		hops[i] = DelegatedActor{Issuer: testIssuer, Subject: fmt.Sprintf("agent-%03d-%s", i, strings.Repeat("s", 60))}
+	}
+	events := mustBuild(userCtx(), t, b, WithDelegation(&DelegationChain{Chain: hops}))
+	require.Greater(t, len(events), 2, "the chain is split")
+
+	next := 0
+	for i, line := range render(t, events) {
+		m := decode(t, line)
+		extra := m["metadata"].(map[string]any)["extra"].(map[string]any)
+		d, ok := m["delegation"].(map[string]any)
+		if !ok {
+			assert.NotContains(t, extra, MetadataExtraKeyHopOffset, "event %d has no hops", i)
+			continue
+		}
+		chain := d["chain"].([]any)
+		require.Contains(t, extra, MetadataExtraKeyHopOffset, "event %d", i)
+		offset := int(extra[MetadataExtraKeyHopOffset].(float64))
+		assert.Equal(t, next, offset, "event %d starts where the previous one ended", i)
+		assert.Equal(t, hops[offset].Subject, chain[0].(map[string]any)["sub"])
+		next += len(chain)
+	}
+	assert.Equal(t, len(hops), next)
+
+	single := mustBuild(userCtx(), t, b, WithDelegation(&DelegationChain{Chain: hops[:2]}))
+	require.Len(t, single, 1)
+	assert.NotContains(t, single[0].Metadata.Extra, MetadataExtraKeyHopOffset, "an unsplit chain needs no offset")
+}
+
+func TestNewEvent_PayloadValidatedAndCopied(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+
+	t.Run("invalid JSON kept as a string", func(t *testing.T) {
+		t.Parallel()
+		events := mustBuild(userCtx(), t, b, WithPayload(json.RawMessage(`a=1&b=2`)))
+		line := render(t, events)[0]
+		assert.Equal(t, "a=1&b=2", decode(t, line)["data"])
+		assert.NotContains(t, string(line), "!ERROR")
+	})
+
+	t.Run("caller's buffer changed after NewEvent", func(t *testing.T) {
+		t.Parallel()
+		buf := []byte(`{"a":1}`)
+		events := mustBuild(userCtx(), t, b, WithPayload(buf))
+		copy(buf, `{"b":2}`)
+		assert.JSONEq(t, `{"a":1}`, string(*events[0].Data))
+	})
+}
+
+func TestNewEvent_HeadBetweenTargetAndLimitCutsThePayload(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	target := Target{Type: testTargetType, ID: testTargetID}
+	// Size the type so the event without a payload is about 16,100 bytes:
+	// over the packing target, and under the hard limit even with the
+	// payload's truncation record.
+	headWith := func(typeLen int) int {
+		events, err := b.NewEvent(userCtx(), strings.Repeat("t", typeLen), target, OutcomeSuccess)
+		require.NoError(t, err)
+		return len(render(t, events)[0])
+	}
+	typeLen := 15000 + 16100 - headWith(15000)
+	require.Greater(t, headWith(typeLen), targetLineBytes)
+
+	payload := `"` + strings.Repeat("p", 20000) + `"`
+	events, err := b.NewEvent(userCtx(), strings.Repeat("t", typeLen), target, OutcomeSuccess,
+		WithPayload(json.RawMessage(payload)))
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	assert.LessOrEqual(t, len(render(t, events)[0]), MaxLineBytes, "cutting the payload brings the line under the limit")
+	tr, ok := findTruncation(events[0], "data")
+	require.True(t, ok)
+	assert.Equal(t, digest(payload), tr.SHA256)
+}
+
+func TestNewEvent_LongValuesUnder4KiBCutWhenTheEntryDoesNotFit(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	// The type leaves an empty continuation about 7 KB of room. The change
+	// "long" takes about 8 KB with neither value over 4 KiB, so only a cut
+	// below 4 KiB makes it fit.
+	before, after := strings.Repeat("b", 6000), strings.Repeat("a", 6000)
+	events, err := b.NewEvent(userCtx(), strings.Repeat("t", 8000), testTarget, OutcomeSuccess,
+		WithChanges(FieldChange("desc", "x", "y"), FieldChange("long", before[:4000], after[:4000]),
+			FieldChange("longer", before, after)))
+	require.NoError(t, err)
+	for i, line := range render(t, events) {
+		assert.LessOrEqual(t, len(line), targetLineBytes, "line %d of %d", i+1, len(events))
+	}
+	got := collectEntries(t, render(t, events))
+	assert.ElementsMatch(t, []string{"desc", "long", "longer"}, got.fields)
+}
+
+func TestActor_RequiredArgumentsWinOverOptions(t *testing.T) {
+	t.Parallel()
+
+	user := NewUserActor(testUserID, "iss-a", WithActorIssuer("iss-b"))
+	assert.Equal(t, "iss-a", user.subjects()[SubjectKeyIssuer])
+
+	scim := NewSCIMIssuerActor(testSCIMIssuer, "fp", WithActorIssuer("other"), WithActorTokenFingerprint("fp-2"))
+	s := scim.subjects()
+	assert.Equal(t, testSCIMIssuer, s[SubjectKeyIssuer], "the issuer equals the user id")
+	assert.Equal(t, testSCIMIssuer, s[SubjectKeyUserID])
+	assert.Equal(t, "fp", s[SubjectKeyTokenFingerprint])
+}
+
+func TestNewEvent_SourceTypeCapped(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	long := strings.Repeat("s", 20000)
+	e := mustBuild(userCtx(), t, b,
+		WithSource(EventSource{Type: long, Value: testSourceIP}))[0]
+	assert.Len(t, e.Source.Type, MaxActorStringBytes)
+	tr, ok := findTruncation(e, "source.type")
+	require.True(t, ok)
+	assert.Equal(t, digest(long), tr.SHA256)
 }

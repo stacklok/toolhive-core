@@ -125,8 +125,11 @@ func newActor(kind PrincipalKind, userID string, opts []ActorOption) Actor {
 // NewUserActor returns a human actor. userID is the stable principal id the
 // issuer assigns to the person, not a mutable attribute such as an email, so
 // the audit trail still answers "what did this person do" after a rename.
+// issuer wins over a [WithActorIssuer] option.
 func NewUserActor(userID, issuer string, opts ...ActorOption) Actor {
-	return newActor(PrincipalKindUser, userID, append([]ActorOption{WithActorIssuer(issuer)}, opts...))
+	a := newActor(PrincipalKindUser, userID, opts)
+	a.issuer = issuer
+	return a
 }
 
 // NewServiceAccountActor returns a non-human actor identified by its stable id.
@@ -136,10 +139,14 @@ func NewServiceAccountActor(id string, opts ...ActorOption) Actor {
 
 // NewSCIMIssuerActor returns a SCIM provisioning client. The issuer id is both
 // its user id and its issuer. tokenFingerprint is a keyed fingerprint of the
-// bearer token it presented; see [WithActorTokenFingerprint].
+// bearer token it presented; see [WithActorTokenFingerprint]. Both win over
+// a [WithActorIssuer] or [WithActorTokenFingerprint] option, so the issuer
+// always equals the user id.
 func NewSCIMIssuerActor(issuerID, tokenFingerprint string, opts ...ActorOption) Actor {
-	base := []ActorOption{WithActorIssuer(issuerID), WithActorTokenFingerprint(tokenFingerprint)}
-	return newActor(PrincipalKindSCIMIssuer, issuerID, append(base, opts...))
+	a := newActor(PrincipalKindSCIMIssuer, issuerID, opts)
+	a.issuer = issuerID
+	a.tokenFingerprint = tokenFingerprint
+	return a
 }
 
 // NewSystemActor returns the actor for work that no caller started, such as a
