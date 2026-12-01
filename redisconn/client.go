@@ -143,7 +143,7 @@ func buildClusterClient(cfg *Config) (goredis.UniversalClient, error) {
 // FailoverOptions intentionally applies dynamic credentials only to data-node
 // connections. go-redis does not copy CredentialsProviderContext into its
 // internal Sentinel options, unlike OnConnect. Sentinel connections use only
-// the static SentinelUsername and SentinelPassword.
+// the static SentinelConfig.Username and SentinelConfig.Password.
 func buildSentinelClient(cfg *Config) (goredis.UniversalClient, error) {
 	opts, err := buildSentinelOptions(cfg)
 	if err != nil {
@@ -156,7 +156,7 @@ func buildSentinelOptions(cfg *Config) (*goredis.FailoverOptions, error) {
 	provider, lifetime := dynamicAuthOptions(cfg)
 	opts := &goredis.FailoverOptions{
 		MasterName: cfg.SentinelConfig.MasterName, SentinelAddrs: cfg.SentinelConfig.SentinelAddrs,
-		SentinelUsername: cfg.SentinelUsername, SentinelPassword: cfg.SentinelPassword,
+		SentinelUsername: cfg.SentinelConfig.Username, SentinelPassword: cfg.SentinelConfig.Password,
 		Username: cfg.Username, Password: cfg.Password, DB: cfg.DB,
 		DialTimeout: cfg.DialTimeout, ReadTimeout: cfg.ReadTimeout, WriteTimeout: cfg.WriteTimeout,
 		PoolSize: cfg.PoolSize, MaxActiveConns: cfg.MaxActiveConns,
@@ -183,6 +183,10 @@ func configureTLSDialer(opts *goredis.FailoverOptions, masterCfg, sentinelCfg *T
 	return nil
 }
 
+// newTLSDialer selects sentinelTLS for the configured Sentinel addresses and
+// masterTLS for every other address. go-redis passes the same dialer to its
+// Sentinel and data-node clients without telling them apart, so Sentinels it
+// discovers at runtime also get masterTLS.
 func newTLSDialer(
 	masterTLS, sentinelTLS *tls.Config,
 	sentinelAddrs []string,

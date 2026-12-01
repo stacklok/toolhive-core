@@ -30,11 +30,22 @@ reauthentication. In Sentinel mode the callback applies only to Redis data-node
 connections and is never installed on Sentinel discovery connections.
 
 Sentinel discovery connections authenticate only with the static
-`SentinelUsername` and `SentinelPassword`, independent of the data-node
-credentials. Validation rejects them outside Sentinel mode and rejects a
-Sentinel username without a password, because go-redis would otherwise connect
-to the Sentinels without authenticating (`redisconn` does not expose go-redis'
+`SentinelConfig.Username` and `SentinelConfig.Password`, independent of the
+data-node credentials. Validation rejects a Sentinel username without a
+password, because go-redis would otherwise connect to the Sentinels without
+authenticating (`redisconn` does not expose go-redis'
 `SentinelAuthEmptyPassword`).
+
+`SentinelTLS` applies to the addresses in `SentinelConfig.SentinelAddrs`.
+go-redis passes one dialer to both its Sentinel and data-node clients, so
+Sentinels it discovers at runtime are dialed with the data-node `TLS`
+settings: their certificates must validate against them for the address the
+Sentinel announces (often an IP address), and they receive the `TLS` client
+certificate, if any. Validation therefore rejects Sentinel credentials with
+`SentinelTLS` but without `TLS`, which would send the Sentinel password in
+plaintext to discovered Sentinels, and with a verifying `SentinelTLS` but a
+`TLS` that skips verification. Without `SentinelTLS`, the configured Sentinels
+receive the password in plaintext.
 
 The **module dependency graph** of `redisconn` excludes every cloud SDK,
 metadata client, Kubernetes module, and ToolHive application package. This is a

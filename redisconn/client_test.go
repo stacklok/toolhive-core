@@ -36,8 +36,8 @@ const (
 	testSentinelPass = "sentinel-pass"
 )
 
-func testSentinelConfig() *SentinelConfig {
-	return &SentinelConfig{MasterName: "main", SentinelAddrs: []string{"s:26379"}}
+func testSentinelConfig(username, password string) *SentinelConfig {
+	return &SentinelConfig{MasterName: "main", SentinelAddrs: []string{"s:26379"}, Username: username, Password: password}
 }
 
 func TestConfigValidate(t *testing.T) {
@@ -62,10 +62,14 @@ func TestConfigValidate(t *testing.T) {
 		{"dynamic unverified TLS", &Config{Addr: testAddr, TLS: &TLSConfig{InsecureSkipVerify: true}, DynamicAuth: &DynamicAuth{CredentialsProviderContext: provider}}, "TLS must verify"},
 		{"dynamic verified TLS", &Config{Addr: testAddr, TLS: &TLSConfig{}, DynamicAuth: &DynamicAuth{CredentialsProviderContext: provider}}, ""},
 		{"dynamic insecure opt-out", &Config{Addr: testAddr, DynamicAuth: &DynamicAuth{CredentialsProviderContext: provider, AllowInsecureTransport: true}}, ""},
-		{"sentinel credentials without sentinel", &Config{Addr: testAddr, SentinelPassword: testSentinelPass}, "require sentinel configuration"},
-		{"sentinel username without password", &Config{SentinelConfig: testSentinelConfig(), SentinelUsername: testSentinelUser}, "requires a sentinel password"},
-		{"sentinel password only", &Config{SentinelConfig: testSentinelConfig(), SentinelPassword: testSentinelPass}, ""},
-		{"sentinel username and password", &Config{SentinelConfig: testSentinelConfig(), SentinelUsername: testSentinelUser, SentinelPassword: testSentinelPass}, ""},
+		{"sentinel username without password", &Config{SentinelConfig: testSentinelConfig(testSentinelUser, "")}, "requires a sentinel password"},
+		{"sentinel password only", &Config{SentinelConfig: testSentinelConfig("", testSentinelPass)}, ""},
+		{"sentinel username and password", &Config{SentinelConfig: testSentinelConfig(testSentinelUser, testSentinelPass)}, ""},
+		{"sentinel credentials with sentinel TLS only", &Config{SentinelConfig: testSentinelConfig("", testSentinelPass), SentinelTLS: &TLSConfig{}}, "require TLS"},
+		{"sentinel credentials with both TLS configs", &Config{SentinelConfig: testSentinelConfig("", testSentinelPass), TLS: &TLSConfig{}, SentinelTLS: &TLSConfig{}}, ""},
+		{"sentinel credentials with unverified TLS and verified sentinel TLS", &Config{SentinelConfig: testSentinelConfig("", testSentinelPass), TLS: &TLSConfig{InsecureSkipVerify: true}, SentinelTLS: &TLSConfig{}}, "require verified TLS"},
+		{"sentinel credentials with both TLS configs unverified", &Config{SentinelConfig: testSentinelConfig("", testSentinelPass), TLS: &TLSConfig{InsecureSkipVerify: true}, SentinelTLS: &TLSConfig{InsecureSkipVerify: true}}, ""},
+		{"sentinel TLS only without credentials", &Config{SentinelConfig: testSentinelConfig("", ""), SentinelTLS: &TLSConfig{}}, ""},
 		{"standalone", &Config{Addr: testAddr}, ""},
 		{"cluster", &Config{Addr: testAddr, ClusterMode: true}, ""},
 		{"pool size larger than max active connections", &Config{Addr: testAddr, PoolSize: 8, MaxActiveConns: 4}, ""},
@@ -380,11 +384,9 @@ func TestSentinelDynamicProviderStaysOnDataNodeOptions(t *testing.T) {
 func TestBuildSentinelOptionsSeparatesCredentials(t *testing.T) {
 	t.Parallel()
 	cfg := &Config{
-		SentinelConfig:   testSentinelConfig(),
-		Username:         testDataUser,
-		Password:         testDataPass,
-		SentinelUsername: testSentinelUser,
-		SentinelPassword: testSentinelPass,
+		SentinelConfig: testSentinelConfig(testSentinelUser, testSentinelPass),
+		Username:       testDataUser,
+		Password:       testDataPass,
 	}
 	cfg.applyDefaults()
 	opts, err := buildSentinelOptions(cfg)
@@ -422,14 +424,17 @@ func TestNewClientSentinelAuth(t *testing.T) {
 				t.Parallel()
 				master := miniredis.RunT(t)
 				master.RequireUserAuth(testDataUser, testDataPass)
-				sentinel := startFakeSentinel(t, master.Addr(), testSentinelPass, handshake.hello)
+				sentinel := startFakeSentinel(t, fakeSentinelOptions{
+					masterAddr: master.Addr(), password: testSentinelPass, acceptHello: handshake.hello,
+				})
 
 				client, err := NewClient(t.Context(), &Config{
-					SentinelConfig:   &SentinelConfig{MasterName: "main", SentinelAddrs: []string{sentinel.addr}},
-					Username:         testDataUser,
-					Password:         testDataPass,
-					SentinelUsername: tt.sentinelUsername,
-					SentinelPassword: tt.sentinelPassword,
+					SentinelConfig: &SentinelConfig{
+						MasterName: "main", SentinelAddrs: []string{sentinel.addr},
+						Username: tt.sentinelUsername, Password: tt.sentinelPassword,
+					},
+					Username: testDataUser,
+					Password: testDataPass,
 				})
 				if tt.wantErr != "" {
 					if err == nil {
@@ -473,8 +478,17 @@ func TestNewClientSentinelAuth(t *testing.T) {
 // "username:password". Other commands need an authenticated peer.
 type fakeSentinel struct {
 	addr     string
+	close    func()
 	mu       sync.Mutex
 	authSeen []string
+}
+
+type fakeSentinelOptions struct {
+	masterAddr  string
+	password    string
+	acceptHello bool
+	tlsConfig   *tls.Config // serve TLS only when set
+	sentinels   []string    // other Sentinels reported by SENTINEL SENTINELS
 }
 
 func (f *fakeSentinel) auth() []string {
@@ -491,15 +505,24 @@ func (f *fakeSentinel) check(user, pass, password string) bool {
 	return pass == password
 }
 
-func startFakeSentinel(t *testing.T, masterAddr, password string, acceptHello bool) *fakeSentinel {
+func startFakeSentinel(t *testing.T, opts fakeSentinelOptions) *fakeSentinel {
 	t.Helper()
-	srv, err := miniredisserver.NewServer("127.0.0.1:0")
+	var (
+		srv *miniredisserver.Server
+		err error
+	)
+	if opts.tlsConfig != nil {
+		srv, err = miniredisserver.NewServerTLS("127.0.0.1:0", opts.tlsConfig)
+	} else {
+		srv, err = miniredisserver.NewServer("127.0.0.1:0")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(srv.Close)
-	f := &fakeSentinel{addr: srv.Addr().String()}
-	host, port, err := net.SplitHostPort(masterAddr)
+	f := &fakeSentinel{addr: srv.Addr().String(), close: sync.OnceFunc(srv.Close)}
+	t.Cleanup(f.close)
+	password, acceptHello := opts.password, opts.acceptHello
+	host, port, err := net.SplitHostPort(opts.masterAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -558,13 +581,83 @@ func startFakeSentinel(t *testing.T, masterAddr, password string, acceptHello bo
 	mustRegister("PING", func(peer *miniredisserver.Peer, _ string, _ []string) { peer.WriteInline("PONG") })
 	mustRegister("CLIENT", func(peer *miniredisserver.Peer, _ string, _ []string) { peer.WriteOK() })
 	mustRegister("SENTINEL", func(peer *miniredisserver.Peer, _ string, args []string) {
-		if len(args) > 0 && strings.EqualFold(args[0], "get-master-addr-by-name") {
+		switch {
+		case len(args) > 0 && strings.EqualFold(args[0], "get-master-addr-by-name"):
 			peer.WriteStrings([]string{host, port})
-			return
+		case len(args) > 0 && strings.EqualFold(args[0], "sentinels"):
+			peer.WriteLen(len(opts.sentinels))
+			for _, addr := range opts.sentinels {
+				sHost, sPort, _ := net.SplitHostPort(addr)
+				peer.WriteStrings([]string{"ip", sHost, "port", sPort})
+			}
+		default:
+			peer.WriteLen(0)
 		}
-		peer.WriteLen(0)
 	})
 	return f
+}
+
+// TestNewClientDiscoveredSentinelUsesTLS covers a Sentinel that go-redis
+// discovers at runtime under an address that is not in SentinelAddrs. The
+// dialer cannot tell it apart from a data node, so it must get the data-node
+// TLS settings and never a plaintext connection carrying the Sentinel password.
+func TestNewClientDiscoveredSentinelUsesTLS(t *testing.T) {
+	t.Parallel()
+	dataMaterial := newTestTLSMaterial(t)
+	sentinelMaterial := newTestTLSMaterial(t)
+	serverTLS := func(cert tls.Certificate) *tls.Config {
+		return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	}
+	master, err := miniredis.RunTLS(serverTLS(dataMaterial.serverCertificate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(master.Close)
+	master.RequireUserAuth(testDataUser, testDataPass)
+
+	// The discovered Sentinel presents a certificate from the data-node CA,
+	// the configured one a certificate from the Sentinel CA.
+	discovered := startFakeSentinel(t, fakeSentinelOptions{
+		masterAddr: master.Addr(), password: testSentinelPass,
+		tlsConfig: serverTLS(dataMaterial.serverCertificate),
+	})
+	configured := startFakeSentinel(t, fakeSentinelOptions{
+		masterAddr: master.Addr(), password: testSentinelPass,
+		tlsConfig: serverTLS(sentinelMaterial.serverCertificate), sentinels: []string{discovered.addr},
+	})
+
+	client, err := NewClient(t.Context(), &Config{
+		SentinelConfig: &SentinelConfig{
+			MasterName: "main", SentinelAddrs: []string{configured.addr},
+			Username: testSentinelUser, Password: testSentinelPass,
+		},
+		Username: testDataUser, Password: testDataPass,
+		TLS:         &TLSConfig{CACert: dataMaterial.caPEM},
+		SentinelTLS: &TLSConfig{CACert: sentinelMaterial.caPEM},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Set(t.Context(), "key", "value", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stop the configured Sentinel and force a new data-node connection, so
+	// go-redis has to look up the master through the discovered Sentinel.
+	configured.close()
+	held := client.(*goredis.Client).Conn()
+	t.Cleanup(func() { _ = held.Close() })
+	if err := held.Ping(t.Context()).Err(); err != nil {
+		t.Fatalf("ping on held connection: %v", err)
+	}
+	if err := client.Set(t.Context(), "key", "value2", 0).Err(); err != nil {
+		t.Fatalf("SET through discovered Sentinel: %v", err)
+	}
+	want := testSentinelUser + ":" + testSentinelPass
+	if auth := discovered.auth(); len(auth) == 0 || !allEqual(auth, want) {
+		t.Fatalf("discovered sentinel received credentials %q over TLS, want only %q", auth, want)
+	}
 }
 
 func allEqual(values []string, want string) bool {
