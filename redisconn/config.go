@@ -62,7 +62,12 @@ type Config struct {
 	// allocate connections without a hard limit.
 	MaxActiveConns int
 	// TLS secures Redis data-node connections; SentinelTLS independently secures
-	// Sentinel discovery connections.
+	// connections to the Sentinels listed in SentinelConfig.SentinelAddrs.
+	// Sentinels that go-redis discovers at runtime are dialed with the TLS
+	// settings, because the dialer cannot tell them apart from data nodes.
+	// Their certificates must therefore validate against TLS for the address
+	// they announce (often an IP address), and they receive the TLS client
+	// certificate, if any.
 	TLS         *TLSConfig
 	SentinelTLS *TLSConfig
 	// ConnMaxLifetime overrides DynamicAuth.ConnMaxLifetime when non-zero.
@@ -75,6 +80,14 @@ type SentinelConfig struct {
 	MasterName string
 	// SentinelAddrs lists Sentinel host:port endpoints.
 	SentinelAddrs []string
+	// Username and Password are static credentials for Sentinel discovery
+	// connections. They are independent of Config.Username, Config.Password,
+	// and Config.DynamicAuth, which apply only to data-node connections.
+	// Password alone authenticates as the default user; Username requires
+	// Password. Without Config.SentinelTLS, the configured Sentinels receive
+	// the password in plaintext.
+	Username string
+	Password string //nolint:gosec // field name, not a hardcoded credential
 }
 
 // TLSConfig configures server verification, custom roots, and mutual TLS.
@@ -95,7 +108,8 @@ type TLSConfig struct {
 	ClientKey  []byte
 }
 
-// Validate checks connection topology, TLS, and dynamic-auth safety.
+// Validate checks connection topology, TLS, Sentinel credentials, and
+// dynamic-auth safety.
 func (c *Config) Validate() error {
 	if c == nil {
 		return errors.New("config is nil")
@@ -132,7 +146,43 @@ func (c *Config) Validate() error {
 	if err := validateTLSConfig(c.SentinelTLS); err != nil {
 		return fmt.Errorf("sentinel TLS config: %w", err)
 	}
+	return validateCredentials(c)
+}
+
+func validateCredentials(c *Config) error {
+	if err := validateSentinelAuth(c); err != nil {
+		return err
+	}
 	return validateDynamicAuth(c)
+}
+
+// validateSentinelAuth rejects Sentinel credentials that go-redis would
+// silently ignore or could send with weaker protection than SentinelTLS
+// promises. go-redis skips AUTH for a username without a password unless
+// SentinelAuthEmptyPassword is set (redisconn does not expose it). Sentinels
+// discovered at runtime are dialed with the data-node TLS settings, so a
+// Sentinel password with SentinelTLS would reach them in plaintext without TLS,
+// or without server verification if only TLS skips it.
+func validateSentinelAuth(c *Config) error {
+	sc := c.SentinelConfig
+	if sc == nil || (sc.Username == "" && sc.Password == "") {
+		return nil
+	}
+	if sc.Password == "" {
+		return errors.New("sentinel username requires a sentinel password")
+	}
+	if c.SentinelTLS == nil {
+		return nil
+	}
+	if c.TLS == nil {
+		return errors.New("sentinel credentials with sentinel TLS require TLS, " +
+			"because discovered sentinels are dialed with the data-node TLS settings")
+	}
+	if c.TLS.InsecureSkipVerify && !c.SentinelTLS.InsecureSkipVerify {
+		return errors.New("sentinel credentials with verified sentinel TLS require verified TLS, " +
+			"because discovered sentinels are dialed with the data-node TLS settings")
+	}
+	return nil
 }
 
 func validateDynamicAuth(c *Config) error {
