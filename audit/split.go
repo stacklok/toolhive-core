@@ -75,10 +75,15 @@ type plan struct {
 	reason    string
 	requestID string
 
-	targetType string
-	targetID   string
+	targetType  string
+	targetID    string
+	targetExtra map[string]string
 	// common lists the cuts to values every event repeats.
 	common []truncation
+
+	// auditID is the first event's audit id; noSplit refuses a split.
+	auditID string
+	noSplit bool
 
 	// First-event-only values.
 	cause      string
@@ -112,6 +117,14 @@ func (b *EventBuilder) newPlan(
 		targetName: target.Name,
 		cause:      in.cause,
 		payload:    snapshotPayload(in.payload),
+		auditID:    in.auditID,
+		noSplit:    in.noSplit,
+	}
+	if p.auditID == "" {
+		p.auditID = uuid.New().String()
+	}
+	if !in.occurredAt.IsZero() {
+		p.loggedAt = in.occurredAt.UTC()
 	}
 	if in.source != nil {
 		p.source = *in.source
@@ -119,6 +132,7 @@ func (b *EventBuilder) newPlan(
 	p.requestID, _ = RequestIDFromContext(ctx)
 	p.subjects, p.common = b.subjects(ctx, actor)
 	p.targetID = capValue("target.id", target.ID, &p.common)
+	p.targetExtra, p.common = boundedTargetExtra(target.Extra, p.common)
 	p.source.Type = capValue("source.type", p.source.Type, &p.common)
 	p.source.Value = capValue("source.value", p.source.Value, &p.common)
 	var sourceRecords []truncation
@@ -139,6 +153,27 @@ func (b *EventBuilder) newPlan(
 		p.items = append(p.items, hopItems(in.chain.Chain)...)
 	}
 	return p
+}
+
+// reservedTargetKeys are the target keys a target extra key cannot replace.
+var reservedTargetKeys = map[string]struct{}{TargetKeyType: {}, TargetKeyID: {}, TargetKeyName: {}}
+
+// boundedTargetExtra bounds the target's extra keys like the other sources,
+// appending its records to records.
+func boundedTargetExtra(extra map[string]string, records []truncation) (map[string]string, []truncation) {
+	if len(extra) == 0 {
+		return nil, records
+	}
+	values := make(map[string]any, len(extra))
+	for k, v := range extra {
+		values[k] = v
+	}
+	kept, targetRecords := boundedExtra("target", reservedTargetKeys, targetExtraBudgetBytes, values)
+	out := make(map[string]string, len(kept))
+	for k, v := range kept {
+		out[k] = v.(string) // string in, string out
+	}
+	return out, append(records, targetRecords...)
 }
 
 // snapshotPayload returns a copy of payload, so a later change to the
@@ -205,7 +240,11 @@ func (p *plan) event(auditID, cause string, first bool, items []item, part, part
 	for k, v := range p.subjects {
 		subjects[k] = v
 	}
-	target := map[string]string{TargetKeyType: p.targetType, TargetKeyID: p.targetID}
+	target := make(map[string]string, len(p.targetExtra)+3)
+	for k, v := range p.targetExtra {
+		target[k] = v
+	}
+	target[TargetKeyType], target[TargetKeyID] = p.targetType, p.targetID
 
 	extra := p.baseExtra(first, cause, part, parts)
 	records := append([]truncation(nil), p.common...)
@@ -313,26 +352,61 @@ func (p *plan) lists(items []item) ([]Change, []DelegatedActor, int) {
 }
 
 // build returns the events for the plan: one event when everything fits in
-// targetLineBytes, and otherwise the first event and its continuations.
-func (p *plan) build() []*AuditEvent {
-	firstID := uuid.New().String()
+// targetLineBytes, and otherwise the first event and its continuations. It
+// reports false when the plan refuses a split and one event does not fit in
+// MaxLineBytes.
+func (p *plan) build() ([]*AuditEvent, bool) {
+	firstID := p.auditID
 	single := func() *AuditEvent { return p.event(firstID, p.cause, true, p.items, 0, 0) }
 
 	if e := single(); lineSize(e) <= targetLineBytes {
-		return []*AuditEvent{e}
+		return []*AuditEvent{e}, true
 	}
 
 	// The event is too large. First make the first event fit without any
 	// list entries, by cutting the payload and then the target name. Lists
 	// are split, never cut, so they are left out of this measurement.
 	placeholder := 0
-	if len(p.items) > 0 {
+	if len(p.items) > 0 && !p.noSplit {
 		placeholder = partPlaceholder
 	}
 	p.fitHead(firstID, placeholder)
-	if e := single(); len(p.items) == 0 || lineSize(e) <= targetLineBytes {
-		return []*AuditEvent{e}
+	if p.noSplit {
+		return p.buildOne(firstID)
 	}
+	if e := single(); len(p.items) == 0 || lineSize(e) <= targetLineBytes {
+		return []*AuditEvent{e}, true
+	}
+	return p.split(firstID), true
+}
+
+// buildOne returns the plan as one event, with each list value over
+// maxFieldValueBytes cut, or reports false when that event is over
+// MaxLineBytes.
+func (p *plan) buildOne(firstID string) ([]*AuditEvent, bool) {
+	e := p.event(firstID, p.cause, true, p.items, 0, 0)
+	if lineSize(e) > targetLineBytes && len(p.items) > 0 {
+		e = p.event(firstID, p.cause, true, p.cutItems(), 0, 0)
+	}
+	if lineSize(e) > MaxLineBytes {
+		return nil, false
+	}
+	return []*AuditEvent{e}, true
+}
+
+// cutItems returns the list entries with each value over maxFieldValueBytes
+// cut.
+func (p *plan) cutItems() []item {
+	cut := make([]item, len(p.items))
+	for i, it := range p.items {
+		cut[i] = p.cutItem(it, maxFieldValueBytes)
+	}
+	return cut
+}
+
+// split returns the first event and its continuations, or one best-effort
+// event when no split brings every line within the limit.
+func (p *plan) split(firstID string) []*AuditEvent {
 	groups, ok := p.pack(firstID)
 	switch {
 	case !ok:
@@ -340,11 +414,7 @@ func (p *plan) build() []*AuditEvent {
 		// no split brings every line under the limit. Splitting would only
 		// repeat those fields once per entry: return one event, best effort,
 		// with every entry kept and each value over 4 KiB cut.
-		cut := make([]item, len(p.items))
-		for i, it := range p.items {
-			cut[i] = p.cutItem(it, maxFieldValueBytes)
-		}
-		return []*AuditEvent{p.event(firstID, p.cause, true, cut, 0, 0)}
+		return []*AuditEvent{p.event(firstID, p.cause, true, p.cutItems(), 0, 0)}
 	case len(groups) == 1:
 		return []*AuditEvent{p.event(firstID, p.cause, true, groups[0], 0, 0)}
 	}

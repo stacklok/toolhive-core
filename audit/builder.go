@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"regexp"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -91,16 +93,17 @@ const (
 
 	// MaxActorStringBytes caps the JSON encoding of each actor string, each
 	// subject enricher value, each component metadata.extra string, the
-	// target id, the source type and value, each source extra string, each
-	// change field name and each delegation hop's issuer and subject. Actor
-	// strings come from token claims with no length limit.
+	// target id, each target extra value, the source type and value, each
+	// source extra string, each change field name and each delegation hop's
+	// issuer and subject. Actor strings come from token claims with no length
+	// limit.
 	MaxActorStringBytes = 256
 
 	// MaxReasonBytes caps the reason token.
 	MaxReasonBytes = 64
 
 	// maxExtraKeys caps the keys each source adds: the subject enricher, the
-	// source extra and the component metadata.extra.
+	// target extra, the source extra and the component metadata.extra.
 	maxExtraKeys = 16
 
 	// maxExtraKeyBytes caps the length of a key each of those sources adds.
@@ -113,6 +116,7 @@ const (
 	// long values is cut until it fits (see maxFieldValueBytes). Keys past a
 	// budget, in sorted order, are dropped.
 	enricherBudgetBytes    = 2048
+	targetExtraBudgetBytes = 512
 	sourceExtraBudgetBytes = 512
 	componentBudgetBytes   = 2048
 
@@ -131,8 +135,10 @@ const (
 
 // EventErrorsMetricName is the name of the counter [EventBuilder.NewEvent]
 // increments each time it refuses to build an event. Its one attribute,
-// "reason", is one of no_actor, invalid_outcome, invalid_reason and
-// anonymous_invalid_outcome. Every increment is a defect in the calling code.
+// "reason", is one of no_actor, invalid_outcome, invalid_reason,
+// anonymous_invalid_outcome and too_large. Every increment but too_large is a
+// defect in the calling code; too_large counts events built with
+// [WithoutSplit] that did not fit in one line.
 const EventErrorsMetricName = "stacklok.audit.event.errors"
 
 // Values of the "reason" attribute on the [EventErrorsMetricName] counter.
@@ -141,6 +147,7 @@ const (
 	eventErrorInvalidOutcome          = "invalid_outcome"
 	eventErrorInvalidReason           = "invalid_reason"
 	eventErrorAnonymousInvalidOutcome = "anonymous_invalid_outcome"
+	eventErrorTooLarge                = "too_large"
 )
 
 // Errors returned by [EventBuilder.NewEvent]. Each is also counted on the
@@ -150,19 +157,25 @@ var (
 	// request must have one; set it with [ContextWithActor].
 	ErrNoActor = errors.New("audit: no actor in context")
 	// ErrInvalidOutcome means the outcome is not one of [OutcomeSuccess],
-	// [OutcomeFailure], [OutcomeError] and [OutcomeDenied].
-	ErrInvalidOutcome = errors.New("audit: outcome is not success, failure, error or denied")
+	// [OutcomeFailure], [OutcomeError] and [OutcomeDenied], nor one the
+	// builder declared with [WithExtraOutcomes].
+	ErrInvalidOutcome = errors.New("audit: outcome is not success, failure, error, denied or a declared extra outcome")
 	// ErrInvalidReason means the reason is not a lower snake case token of at
 	// most [MaxReasonBytes] bytes.
 	ErrInvalidReason = errors.New("audit: reason is not a bounded lower snake case token")
 	// ErrAnonymousInvalidOutcome means an anonymous actor was given an
 	// outcome other than [OutcomeDenied] or [OutcomeError].
 	ErrAnonymousInvalidOutcome = errors.New("audit: anonymous actor outcome must be denied or error")
+	// ErrTooLarge means an event built with [WithoutSplit] does not fit in
+	// one line of [MaxLineBytes], even with the cuts the builder makes.
+	ErrTooLarge = errors.New("audit: event does not fit in one line and splitting is off")
 )
 
 var reasonPattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`)
 
-// IsValidOutcome reports whether outcome is in the closed outcome set.
+// IsValidOutcome reports whether outcome is in the closed outcome set. An
+// [EventBuilder] also accepts the outcomes declared with
+// [WithExtraOutcomes].
 func IsValidOutcome(outcome string) bool {
 	switch outcome {
 	case OutcomeSuccess, OutcomeFailure, OutcomeError, OutcomeDenied:
@@ -193,6 +206,11 @@ type Target struct {
 	ID string
 	// Name is the resource's name, when it has one. It is omitted when empty.
 	Name string
+	// Extra holds further keys that identify the target, such as the
+	// endpoint and method of an API call. They are written to the target map
+	// beside type, id and name, which they cannot replace, and are bounded
+	// as the package doc's Size Limit section describes.
+	Extra map[string]string
 }
 
 // BuilderOption configures [NewEventBuilder].
@@ -202,6 +220,27 @@ type builderConfig struct {
 	enricher      SubjectEnricher
 	meterProvider metric.MeterProvider
 	sourceName    string
+	outcomes      map[string]struct{}
+}
+
+// WithExtraOutcomes declares outcomes the builder accepts beyond success,
+// failure, error and denied, such as "unknown" for a call whose result never
+// came back. Prefer an existing outcome with a [WithReason] token where one
+// fits, since every reader of the trail must learn each extra outcome. Each
+// must be a lower snake case token of at most [MaxReasonBytes] bytes; any
+// other value is ignored. An anonymous actor's outcome is still denied or
+// error. Declare the same outcomes to the audittest checker.
+func WithExtraOutcomes(outcomes ...string) BuilderOption {
+	return func(c *builderConfig) {
+		for _, o := range outcomes {
+			if IsValidReason(o) {
+				if c.outcomes == nil {
+					c.outcomes = make(map[string]struct{})
+				}
+				c.outcomes[o] = struct{}{}
+			}
+		}
+	}
 }
 
 // WithSubjectEnricher sets a [SubjectEnricher] that adds component keys to
@@ -237,6 +276,7 @@ type EventBuilder struct {
 	component string
 	enricher  SubjectEnricher
 	source    EventSource
+	outcomes  map[string]struct{}
 	errors    metric.Int64Counter
 }
 
@@ -266,6 +306,7 @@ func NewEventBuilder(component string, opts ...BuilderOption) *EventBuilder {
 		component: component,
 		enricher:  cfg.enricher,
 		source:    EventSource{Type: SourceTypeLocal, Value: cfg.sourceName},
+		outcomes:  cfg.outcomes,
 		errors:    counter,
 	}
 }
@@ -274,13 +315,51 @@ func NewEventBuilder(component string, opts ...BuilderOption) *EventBuilder {
 type EventOption func(*eventInput)
 
 type eventInput struct {
-	reason  string
-	changes []Change
-	cause   string
-	chain   *DelegationChain
-	payload json.RawMessage
-	source  *EventSource
-	extra   map[string]any
+	reason     string
+	changes    []Change
+	cause      string
+	chain      *DelegationChain
+	payload    json.RawMessage
+	source     *EventSource
+	extra      map[string]any
+	actor      *Actor
+	auditID    string
+	occurredAt time.Time
+	noSplit    bool
+}
+
+// WithActor sets the event's actor, in place of the one in the context. Use
+// it for a record built away from the request that caused it, such as from
+// stored session state, where the verified actor is at hand but the
+// request's context is not. The same rules apply: an actor that is not
+// valid is refused with [ErrNoActor].
+func WithActor(actor Actor) EventOption {
+	return func(in *eventInput) { in.actor = &actor }
+}
+
+// WithAuditID sets the first event's audit id, in place of a new one, for a
+// component that re-sends a record or that another record points at, and
+// so needs the id to be stable. Continuation events still get new ids and
+// point at it. An empty id is ignored. The builder never cuts the id, so it
+// should be a bounded identifier such as a UUID.
+func WithAuditID(auditID string) EventOption {
+	return func(in *eventInput) { in.auditID = auditID }
+}
+
+// WithOccurredAt sets the event's loggedAt, in place of the time NewEvent is
+// called, for an event built before or after the moment it records, such as
+// one built before a transaction commits. The time is written in UTC. A zero
+// time is ignored.
+func WithOccurredAt(t time.Time) EventOption {
+	return func(in *eventInput) { in.occurredAt = t }
+}
+
+// WithoutSplit makes NewEvent return exactly one event, or refuse with
+// [ErrTooLarge] when the event does not fit in one line of [MaxLineBytes]
+// even after the cuts the package doc's Size Limit section describes. Use
+// it where one record must be one event, joined by one audit id.
+func WithoutSplit() EventOption {
+	return func(in *eventInput) { in.noSplit = true }
 }
 
 // WithReason sets metadata.extra.reason, a bounded lower snake case token
@@ -344,9 +423,9 @@ func WithExtra(extra map[string]any) EventOption {
 }
 
 // NewEvent builds the audit event for an action, with the actor taken from
-// ctx. It returns one event, or, when the event's lists do not fit in one
-// line of [MaxLineBytes], the first event followed by continuation events.
-// Log each returned event with [AuditEvent.LogTo] at [LevelAudit].
+// ctx or set with [WithActor]. It returns one event, or, when the event's
+// lists do not fit in one line of [MaxLineBytes], the first event followed by
+// continuation events. Log every returned event, in order, with [LogEvents].
 //
 // When the fields every event repeats, which the builder never cuts (such
 // as the type or the request id), leave no room for a list entry in a
@@ -355,10 +434,12 @@ func WithExtra(extra map[string]any) EventOption {
 // section describes the case.
 //
 // It returns an error and no event, and increments the
-// [EventErrorsMetricName] counter, when ctx has no actor ([ErrNoActor]), the
-// outcome is not in the closed set ([ErrInvalidOutcome]), the reason is not a
-// bounded token ([ErrInvalidReason]), or an anonymous actor has an outcome
-// other than denied or error ([ErrAnonymousInvalidOutcome]).
+// [EventErrorsMetricName] counter, when there is no valid actor
+// ([ErrNoActor]), the outcome is neither in the closed set nor declared with
+// [WithExtraOutcomes] ([ErrInvalidOutcome]), the reason is not a bounded
+// token ([ErrInvalidReason]), an anonymous actor has an outcome other than
+// denied or error ([ErrAnonymousInvalidOutcome]), or an event built with
+// [WithoutSplit] does not fit in one line ([ErrTooLarge]).
 func (b *EventBuilder) NewEvent(
 	ctx context.Context,
 	eventType string,
@@ -372,10 +453,13 @@ func (b *EventBuilder) NewEvent(
 	}
 
 	actor, ok := ActorFromContext(ctx)
+	if in.actor != nil {
+		actor, ok = *in.actor, in.actor.valid()
+	}
 	switch {
 	case !ok:
 		return nil, b.refuse(ctx, eventErrorNoActor, ErrNoActor)
-	case !IsValidOutcome(outcome):
+	case !b.validOutcome(outcome):
 		return nil, b.refuse(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
 	case in.reason != "" && !IsValidReason(in.reason):
 		return nil, b.refuse(ctx, eventErrorInvalidReason, ErrInvalidReason)
@@ -384,7 +468,25 @@ func (b *EventBuilder) NewEvent(
 	}
 
 	p := b.newPlan(ctx, actor, eventType, target, outcome, &in)
-	return p.build(), nil
+	events, ok := p.build()
+	if !ok {
+		return nil, b.refuse(ctx, eventErrorTooLarge, ErrTooLarge)
+	}
+	return events, nil
+}
+
+func (b *EventBuilder) validOutcome(outcome string) bool {
+	_, extra := b.outcomes[outcome]
+	return extra || IsValidOutcome(outcome)
+}
+
+// LogEvents logs every event, in order, at [LevelAudit]: the events one
+// [EventBuilder.NewEvent] call returned. Logging only the first would lose
+// the continuation events of a split set.
+func LogEvents(ctx context.Context, logger *slog.Logger, events []*AuditEvent) {
+	for _, e := range events {
+		e.LogTo(ctx, logger, LevelAudit)
+	}
 }
 
 func (b *EventBuilder) refuse(ctx context.Context, reason string, err error) error {

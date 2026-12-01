@@ -37,9 +37,7 @@ func logged(ctx context.Context, t *testing.T, eventType, outcome string, opts .
 	require.NoError(t, err)
 	var buf bytes.Buffer
 	logger := slog.New(audit.HandlerMiddleware(audit.WithWriter(&buf))(slog.NewTextHandler(io.Discard, nil)))
-	for _, e := range events {
-		e.LogTo(ctx, logger, audit.LevelAudit)
-	}
+	audit.LogEvents(ctx, logger, events)
 	return buf.Bytes()
 }
 
@@ -257,6 +255,38 @@ func TestConformance_LimitsAtTheBoundary(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, checks(checker.CheckLine(tt.line)))
+		})
+	}
+}
+
+func TestConformance_ExtraOutcomesAndSkippedChecks(t *testing.T) {
+	t.Parallel()
+
+	base := conformingLine(t)
+	unknown := mutate(t, base, func(m map[string]any) { m["outcome"] = "unknown" })
+	noVersion := mutate(t, base, func(m map[string]any) { delete(extra(m), "schema_version") })
+	tests := []struct {
+		name    string
+		checker *audittest.Checker
+		line    []byte
+		want    []string
+	}{
+		{name: "undeclared outcome", checker: audittest.NewChecker(), line: unknown,
+			want: []string{audittest.CheckOutcome}},
+		{name: "declared outcome", checker: audittest.NewChecker(audittest.WithExtraOutcomes("unknown")), line: unknown},
+		{name: "check not skipped", checker: audittest.NewChecker(), line: noVersion,
+			want: []string{audittest.CheckSchemaVersion}},
+		{name: "check skipped", checker: audittest.NewChecker(audittest.WithSkippedChecks(audittest.CheckSchemaVersion)),
+			line: noVersion},
+		{name: "other checks still run",
+			checker: audittest.NewChecker(audittest.WithSkippedChecks(audittest.CheckSchemaVersion)),
+			line:    mutate(t, noVersion, func(m map[string]any) { m["level"] = "INFO" }),
+			want:    []string{audittest.CheckLevel}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, checks(tt.checker.CheckLine(tt.line)))
 		})
 	}
 }

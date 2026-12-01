@@ -579,7 +579,8 @@ func TestNewEvent_EverySourceAtItsCapFitsTheLimit(t *testing.T) {
 	}
 }
 
-// everySourceAtItsCap fills the enricher, source extra and component extra
+// everySourceAtItsCap fills the enricher, target extra, source extra and
+// component extra
 // to their caps with values made of char, which may expand when JSON escapes
 // it, and checks every line stays within MaxLineBytes.
 func everySourceAtItsCap(t *testing.T, char string) {
@@ -604,7 +605,7 @@ func everySourceAtItsCap(t *testing.T, char string) {
 	actor := NewUserActor(actorString, actorString, WithActorDisplayName(actorString), WithActorClientID(actorString),
 		WithActorClientInfo(actorString, actorString), WithActorTokenFingerprint(actorString))
 	ctx := ContextWithRequestID(ContextWithActor(context.Background(), actor), "req-1")
-	target := Target{Type: testTargetType, ID: actorString, Name: long}
+	target := Target{Type: testTargetType, ID: actorString, Name: long, Extra: keyed(100)}
 
 	tests := []struct {
 		name    string

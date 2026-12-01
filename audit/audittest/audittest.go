@@ -30,8 +30,9 @@ failure points at the rule that was broken. The checks are:
   - [CheckType]: the type is three dot-separated lower snake case segments,
     <area>.<resource>.<verb>, or is one of the component's shipped legacy
     types.
-  - [CheckOutcome], [CheckReason]: the outcome is in the closed set and the
-    reason, when present, is a bounded lower snake case token.
+  - [CheckOutcome], [CheckReason]: the outcome is in the closed set or one
+    declared with [WithExtraOutcomes], and the reason, when present, is a
+    bounded lower snake case token.
   - [CheckSchemaVersion]: metadata.extra.schema_version is the integer
     [audit.SchemaVersion].
   - [CheckSize], [CheckActorLength]: the line, newline included, is at most
@@ -47,6 +48,10 @@ failure points at the rule that was broken. The checks are:
     anonymous event's outcome is denied or error.
   - [CheckSecret]: no value the test marks as secret appears anywhere in the
     line.
+
+A component that does not yet follow every rule, such as one whose events
+predate the audit package's event builder, can turn checks off with
+[WithSkippedChecks] while it closes the gaps.
 
 # Stability
 
@@ -140,15 +145,43 @@ func WithSecrets(values ...string) Option {
 	}
 }
 
+// WithExtraOutcomes lists outcomes the component declared to its event
+// builder with audit.WithExtraOutcomes, which pass the outcome check.
+func WithExtraOutcomes(outcomes ...string) Option {
+	return func(c *Checker) {
+		for _, o := range outcomes {
+			c.outcomes[o] = struct{}{}
+		}
+	}
+}
+
+// WithSkippedChecks turns off the named checks, given as Check constants,
+// for a component whose output does not yet follow every rule, such as one
+// that does not build its events with the audit package's event builder.
+// Each skipped check is a gap to close; skip as few as the component needs.
+func WithSkippedChecks(checks ...string) Option {
+	return func(c *Checker) {
+		for _, check := range checks {
+			c.skipped[check] = struct{}{}
+		}
+	}
+}
+
 // Checker checks audit lines. Create one with [NewChecker].
 type Checker struct {
-	legacy  map[string]struct{}
-	secrets []string
+	legacy   map[string]struct{}
+	outcomes map[string]struct{}
+	skipped  map[string]struct{}
+	secrets  []string
 }
 
 // NewChecker returns a [Checker].
 func NewChecker(opts ...Option) *Checker {
-	c := &Checker{legacy: make(map[string]struct{})}
+	c := &Checker{
+		legacy:   make(map[string]struct{}),
+		outcomes: make(map[string]struct{}),
+		skipped:  make(map[string]struct{}),
+	}
 	for _, opt := range opts {
 		opt(c)
 	}
@@ -209,7 +242,9 @@ func (c *Checker) Violations(line []byte) []Violation {
 	line = bytes.TrimSuffix(line, []byte("\n"))
 	var out []Violation
 	fail := func(check, format string, args ...any) {
-		out = append(out, Violation{Check: check, Detail: c.redact(format, args)})
+		if _, skip := c.skipped[check]; !skip {
+			out = append(out, Violation{Check: check, Detail: c.redact(format, args)})
+		}
 	}
 
 	if size := len(line) + 1; size > audit.MaxLineBytes {
@@ -252,8 +287,8 @@ func (c *Checker) checkEvent(rec map[string]any, fail failFunc) {
 		fail(CheckType, "type %q is not <area>.<resource>.<verb> in lower snake case nor a declared legacy type", eventType)
 	}
 	outcome, _ := rec["outcome"].(string)
-	if !audit.IsValidOutcome(outcome) {
-		fail(CheckOutcome, "outcome %q is not success, failure, error or denied", outcome)
+	if _, extra := c.outcomes[outcome]; !extra && !audit.IsValidOutcome(outcome) {
+		fail(CheckOutcome, "outcome %q is not success, failure, error, denied or a declared extra outcome", outcome)
 	}
 
 	metadata, _ := rec["metadata"].(map[string]any)

@@ -39,6 +39,8 @@ const (
 	keyTags            = "tags"
 	valueFast          = "fast"
 	keyMode            = "mode"
+	outcomeUnknown     = "unknown"
+	valueSpoofed       = "spoofed"
 )
 
 var testTarget = Target{Type: testTargetType, ID: testTargetID, Name: "Blue widget"}
@@ -848,4 +850,194 @@ func TestNewEvent_BudgetDropSummary(t *testing.T) {
 	assert.Equal(t, 2, summary.Count)
 	assert.Equal(t, len("k12\nk13"), summary.Length)
 	assert.Equal(t, digest("k12\nk13"), summary.SHA256)
+}
+
+func TestNewEvent_ExtraOutcomes(t *testing.T) {
+	t.Parallel()
+
+	b, counts := newTestBuilder(t, WithExtraOutcomes(outcomeUnknown, "Not A Token", ""))
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		outcome string
+		wantErr error
+	}{
+		{name: "declared extra outcome", ctx: userCtx(), outcome: outcomeUnknown},
+		{name: "closed set still accepted", ctx: userCtx(), outcome: OutcomeFailure},
+		{name: "invalid declaration ignored", ctx: userCtx(), outcome: "Not A Token", wantErr: ErrInvalidOutcome},
+		{name: "undeclared outcome", ctx: userCtx(), outcome: "conflict", wantErr: ErrInvalidOutcome},
+		{name: "anonymous still denied or error",
+			ctx: ContextWithActor(context.Background(), NewAnonymousActor()), outcome: outcomeUnknown,
+			wantErr: ErrAnonymousInvalidOutcome},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			events, err := b.NewEvent(tt.ctx, testType, testTarget, tt.outcome)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				assert.Nil(t, events)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.outcome, events[0].Outcome)
+		})
+	}
+	t.Cleanup(func() {
+		assert.Equal(t, int64(2), counts()[eventErrorInvalidOutcome])
+	})
+
+	_, err := NewEventBuilder(testComponent).NewEvent(userCtx(), testType, testTarget, outcomeUnknown)
+	require.ErrorIs(t, err, ErrInvalidOutcome, "another builder does not accept it")
+}
+
+func TestNewEvent_WithActor(t *testing.T) {
+	t.Parallel()
+
+	b, counts := newTestBuilder(t)
+	explicit := NewServiceAccountActor(testServiceAccount)
+
+	t.Run("used without an actor in the context", func(t *testing.T) {
+		t.Parallel()
+		e := mustBuild(context.Background(), t, b, WithActor(explicit))[0]
+		assert.Equal(t, testServiceAccount, e.Subjects[SubjectKeyUserID])
+	})
+	t.Run("wins over the context's actor", func(t *testing.T) {
+		t.Parallel()
+		e := mustBuild(userCtx(), t, b, WithActor(explicit))[0]
+		assert.Equal(t, testServiceAccount, e.Subjects[SubjectKeyUserID])
+		assert.Equal(t, "req-1", e.Metadata.Extra[MetadataExtraKeyRequestID], "the request id still comes from the context")
+	})
+	t.Run("invalid actor refused", func(t *testing.T) {
+		t.Parallel()
+		_, err := b.NewEvent(userCtx(), testType, testTarget, OutcomeSuccess, WithActor(NewUserActor("", testIssuer)))
+		require.ErrorIs(t, err, ErrNoActor)
+	})
+	t.Cleanup(func() { assert.Equal(t, int64(1), counts()[eventErrorNoActor]) })
+}
+
+func TestNewEvent_AuditIDAndOccurredAt(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	at := time.Date(2026, 3, 4, 5, 6, 7, 0, time.FixedZone("", 3600))
+
+	e := mustBuild(userCtx(), t, b, WithAuditID("rec-42"), WithOccurredAt(at))[0]
+	assert.Equal(t, "rec-42", e.Metadata.AuditID)
+	assert.Equal(t, at.UTC(), e.LoggedAt)
+	assert.Equal(t, time.UTC, e.LoggedAt.Location())
+
+	before := time.Now().UTC()
+	e = mustBuild(userCtx(), t, b, WithAuditID(""), WithOccurredAt(time.Time{}))[0]
+	require.NoError(t, uuid.Validate(e.Metadata.AuditID), "an empty id is ignored")
+	assert.False(t, e.LoggedAt.Before(before), "a zero time is ignored")
+
+	events := mustBuild(userCtx(), t, b, WithAuditID("rec-43"),
+		WithChanges(MembersChange("members", ids("m", 1000, 36), nil)))
+	require.Greater(t, len(events), 1)
+	assert.Equal(t, "rec-43", events[0].Metadata.AuditID)
+	for _, c := range events[1:] {
+		assert.NotEqual(t, "rec-43", c.Metadata.AuditID, "continuations get their own ids")
+		assert.Equal(t, "rec-43", c.Metadata.Extra[MetadataExtraKeyCause])
+	}
+}
+
+func TestNewEvent_WithoutSplit(t *testing.T) {
+	t.Parallel()
+
+	b, counts := newTestBuilder(t)
+	tests := []struct {
+		name    string
+		opts    []EventOption
+		wantErr bool
+	}{
+		{name: "small event", opts: []EventOption{WithChanges(FieldChange("a", "1", "2"))}},
+		{name: "long value cut to fit",
+			opts: []EventOption{WithChanges(FieldChange("d", "x", strings.Repeat("v", 50000)))}},
+		{name: "large payload cut to fit",
+			opts: []EventOption{WithPayload(json.RawMessage(`"` + strings.Repeat("p", 50000) + `"`))}},
+		{name: "list too long for one line",
+			opts:    []EventOption{WithChanges(MembersChange("members", ids("m", 1000, 36), nil))},
+			wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			events, err := b.NewEvent(userCtx(), testType, testTarget, OutcomeSuccess,
+				append(tt.opts, WithoutSplit())...)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrTooLarge)
+				assert.Nil(t, events)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, events, 1)
+			assert.NotContains(t, events[0].Metadata.Extra, MetadataExtraKeyParts)
+			assert.LessOrEqual(t, len(render(t, events)[0]), MaxLineBytes)
+		})
+	}
+	t.Cleanup(func() { assert.Equal(t, int64(1), counts()[eventErrorTooLarge]) })
+}
+
+func TestLogEvents_LogsEverySplitEvent(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	events := mustBuild(userCtx(), t, b, WithChanges(MembersChange("members", ids("m", 1000, 36), nil)))
+	require.Greater(t, len(events), 1)
+
+	var buf bytes.Buffer
+	logger := slog.New(HandlerMiddleware(WithWriter(&buf))(slog.NewTextHandler(io.Discard, nil)))
+	LogEvents(context.Background(), logger, events)
+	lines := bytes.Split(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), []byte("\n"))
+	require.Len(t, lines, len(events))
+	for i, line := range lines {
+		assert.Equal(t, events[i].Metadata.AuditID, decode(t, line)["audit_id"], "event %d in order", i)
+	}
+}
+
+func TestNewEvent_TargetExtra(t *testing.T) {
+	t.Parallel()
+
+	b, _ := newTestBuilder(t)
+	long := strings.Repeat("e", 400)
+	target := Target{Type: testTargetType, ID: testTargetID, Name: "n", Extra: map[string]string{
+		"endpoint": "/v1/widgets", "method": "POST", "server": long,
+		TargetKeyType: valueSpoofed, TargetKeyID: valueSpoofed, TargetKeyName: valueSpoofed,
+	}}
+	events, err := b.NewEvent(userCtx(), testType, target, OutcomeSuccess,
+		WithChanges(MembersChange("members", ids("m", 1000, 36), nil)))
+	require.NoError(t, err)
+	require.Greater(t, len(events), 1)
+	for i, e := range events {
+		assert.Equal(t, "/v1/widgets", e.Target["endpoint"], "event %d repeats the target extra", i)
+		assert.Equal(t, "POST", e.Target["method"])
+		assert.Len(t, e.Target["server"], MaxActorStringBytes)
+		assert.Equal(t, testTargetType, e.Target[TargetKeyType], "a target extra key cannot replace type")
+		assert.Equal(t, testTargetID, e.Target[TargetKeyID])
+		_, ok := findTruncation(e, "target.server")
+		assert.True(t, ok)
+	}
+	assert.Equal(t, "n", events[0].Target[TargetKeyName])
+
+	t.Run("bounded by the budget", func(t *testing.T) {
+		t.Parallel()
+		extra := make(map[string]string, 10)
+		for i := 0; i < 10; i++ {
+			extra[fmt.Sprintf("k%d", i)] = strings.Repeat("v", 200)
+		}
+		events, err := b.NewEvent(userCtx(), testType, Target{Type: testTargetType, ID: testTargetID, Extra: extra},
+			OutcomeSuccess)
+		require.NoError(t, err)
+		e := events[0]
+		// Each key takes about 204 bytes against a 512-byte budget.
+		assert.Len(t, e.Target, 2+2)
+		var dropped int
+		for _, tr := range truncations(e) {
+			if strings.HasPrefix(tr.Field, "target") && tr.Dropped {
+				dropped++
+			}
+		}
+		assert.Equal(t, maxDropRecords+1, dropped, "four individual drops and one summary")
+	})
 }

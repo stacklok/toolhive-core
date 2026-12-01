@@ -148,7 +148,9 @@ Call sites do not pass the actor. The authentication middleware that verifies
 a caller stores one [Actor] in the request context with [ContextWithActor],
 and the [EventBuilder] writes every actor key of the event's subjects from it.
 This removes the class of defect where a call site forgets the actor or names
-it differently, and gives one place to change how actors are identified.
+it differently, and gives one place to change how actors are identified. A
+record built away from the request that caused it, such as from stored
+session state, passes its actor with [WithActor] instead.
 
 Each principal kind has its own constructor, and each writes a fixed set of
 subjects keys, plus any optional field set with an [ActorOption]:
@@ -175,7 +177,11 @@ Size Limit describes.
 The component generates a request id when a request arrives and stores it
 with [ContextWithRequestID]; the builder copies it to
 metadata.extra.request_id, which joins the event to the access logs. It never
-reuses an id the client sent, because a client can choose it.
+reuses an id the client sent, because a client can choose it. A component may
+also record the id a client sent, such as an X-Request-ID header, in its
+source extra keys; that value is the client's claim, and a reader must not
+treat it as the same as metadata.extra.request_id even when the key names
+match.
 
 # Event Builder
 
@@ -202,12 +208,13 @@ outcome and optional inputs, and returns the events to log:
 	if err != nil {
 		return err // a defect in the call site; see below
 	}
-	for _, event := range events {
-		event.LogTo(ctx, logger, audit.LevelAudit)
-	}
+	audit.LogEvents(ctx, logger, events)
 
 Every event it builds has metadata.extra.schema_version equal to
-[SchemaVersion], a new audit id and a UTC loggedAt. The default source is
+[SchemaVersion], a new audit id and a UTC loggedAt. A component that re-sends
+a record, or that builds an event before or after the moment it records,
+sets the first event's audit id with [WithAuditID] and the time with
+[WithOccurredAt]. The default source is
 [SourceTypeLocal] with the host name, which in a Kubernetes pod is the pod
 name; override it with [WithSourceName] or, per event, [WithSource].
 
@@ -218,15 +225,22 @@ when:
   - the context has no actor, or a non-anonymous actor with no user id
     ([ErrNoActor], reason no_actor). Every audited request needs a known
     actor;
-  - the outcome is not success, failure, error or denied
-    ([ErrInvalidOutcome], reason invalid_outcome). The set is closed so a
-    SIEM rule can enumerate it;
+  - the outcome is not success, failure, error or denied, nor one the
+    builder declared with [WithExtraOutcomes] ([ErrInvalidOutcome], reason
+    invalid_outcome). The set is closed so a SIEM rule can enumerate it.
+    Prefer an existing outcome with a reason where one fits: a write that
+    found no row is a failure with reason "not_found", and a call that
+    returned an error result inside a successful response is a failure with
+    a reason naming it. Declare an extra outcome, such as "unknown" for a
+    call whose result never came back, only when no existing one is true;
   - the reason set with [WithReason] is not a lower snake case token of at
     most 64 bytes ([ErrInvalidReason], reason invalid_reason). A reason is a
     bounded token such as "not_found", never free text, an error message or
     a value the caller controls;
   - an anonymous actor has an outcome other than denied or error
-    ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome).
+    ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome);
+  - the event was built with [WithoutSplit] and does not fit in one line
+    ([ErrTooLarge], reason too_large).
 
 Component keys passed with [WithExtra] go to metadata.extra, bounded as
 Size Limit describes. A key the builder writes itself, such as "reason" or
@@ -259,15 +273,17 @@ packs to 16,000 bytes, which leaves headroom for the record time.
     actor strings come from token claims with no length limit. The target
     id, the source type and value, each source extra string, each change
     field name and each delegation hop's issuer and subject are capped the
-    same way. A composite value, such as a map, is never cut, since a cut
+    same way, and so is each target extra value set in [Target.Extra]. A
+    composite value, such as a map, is never cut, since a cut
     encoding is no longer the value: it is kept whole if it fits its
     source's budget, and dropped otherwise.
-  - Each of the three sources of extra keys (the subject enricher, the
-    source extra and the component keys passed with [WithExtra]) keeps at
-    most 16 keys, in sorted key order. A key longer than 64 bytes is
-    dropped, and so is each key past the source's byte budget, counted over
-    its encoded keys and values: 2 KiB for the enricher and the component
-    keys, 512 bytes for the source extra. These inputs at their caps still
+  - Each of the four sources of extra keys (the subject enricher, the
+    target extra, the source extra and the component keys passed with
+    [WithExtra]) keeps at most 16 keys, in sorted key order. A key longer
+    than 64 bytes is dropped, and so is each key past the source's byte
+    budget, counted over its encoded keys and values: 2 KiB for the
+    enricher and the component keys, 512 bytes for the target extra and the
+    source extra. These inputs at their caps still
     leave room for list entries.
   - The change list, the member ids and the delegation chain are split, never
     cut, so an auditor can still find when a given member was added. When they
@@ -299,6 +315,14 @@ packs to 16,000 bytes, which leaves headroom for the record time.
     than one oversized event per list entry. That event keeps every entry,
     with each value over 4 KiB still cut, and cuts nothing that would not
     help.
+
+Log every event of a set, in order; [LogEvents] does. The audit handler
+middleware writes each event as its own line, so a failed write loses that
+event only: the [WriteFailuresMetricName] counter records it, and a reader
+sees the set is incomplete because fewer events share the first event's
+audit id (as their own or as their cause) than metadata.extra.parts says. A
+component whose delivery must never leave part of a record builds it with
+[WithoutSplit], which returns one event or refuses with [ErrTooLarge].
 
 Each value cut by these rules is listed in metadata.extra.truncated with
 its field name, original length and the SHA-256 digest of the full value. A
