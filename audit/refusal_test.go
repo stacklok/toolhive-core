@@ -542,6 +542,35 @@ func TestRefusalLimiter_SplitAnonymousSetCountsEveryLine(t *testing.T) {
 	})
 }
 
+// TestRefusalLimiter_SplitAnonymousSetIsOneRefusal checks that a written
+// split anonymous set takes one budget line per event but is counted as one
+// refusal.
+func TestRefusalLimiter_SplitAnonymousSetIsOneRefusal(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newRefusalHarness(t)
+		events, err := h.b.NewEvent(anonCtx(0), anonType, testTarget, OutcomeDenied,
+			WithChanges(MembersChange("members", manyIDs(1500), nil)))
+		require.NoError(t, err)
+		parts := len(events)
+		require.Greater(t, parts, 1)
+		h.l.LogEvents(anonCtx(0), events)
+		require.Len(t, h.lines(), parts, "the set is written whole")
+
+		// The set used parts lines of the budget.
+		for i := range AnonymousRefusalBudget {
+			h.refuse(anonCtx(i+1), anonType, tokenTarget)
+		}
+		closeWindows()
+		assert.Len(t, h.lines(), AnonymousRefusalBudget)
+
+		byRecorded, _ := h.refusalCounts()
+		assert.Equal(t, int64(1+AnonymousRefusalBudget), byRecorded[true]+byRecorded[false])
+		assert.Equal(t, int64(1+AnonymousRefusalBudget-1-parts), byRecorded[true],
+			"the split set counts once, and each single-line refusal once")
+	})
+}
+
 func TestRefusalLimiter_CounterCountsEveryRefusal(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

@@ -44,7 +44,10 @@ const (
 	// RefusalsMetricName is the name of the counter a [RefusalLimiter]
 	// increments once for each refusal it is given, written or not. Its
 	// attributes are "type", the event type, and "recorded", true when the
-	// refusal's event was written. Summaries are not counted.
+	// refusal's events were written. A refusal is one call to
+	// [RefusalLimiter.LogEvents]: an anonymous event built with
+	// [EventBuilder.NewEvent] and split across continuation events is one
+	// refusal written as several events. Summaries are not counted.
 	RefusalsMetricName = "stacklok.audit.refusals"
 
 	// maxOverflowTypes caps the event types an overflow summary counts by

@@ -423,8 +423,12 @@ rest as follows, and each rule has a reason:
     [WithSource], is written with the limiter's local source instead.
   - Each refusal given to the limiter, written or not, increments the
     [RefusalsMetricName] counter with the attributes "type", the event type,
-    and "recorded", true when its event was written. Summaries are not
-    counted. The reason is not an attribute, since its values are not a
+    and "recorded", true when its event was written. It counts refusals,
+    not lines: an anonymous event built with NewEvent and split across
+    continuation events is one refusal, written or suppressed whole, so
+    the recorded total equals the lines written only when no such set is
+    written. Every refusal built with NewRefusal is one line. Summaries are
+    not counted. The reason is not an attribute, since its values are not a
     closed set.
 
 The limits apply per limiter, so each replica of a component bounds its own
