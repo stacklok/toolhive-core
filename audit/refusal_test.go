@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -897,6 +898,87 @@ func TestRefusalLimiter_Concurrent(t *testing.T) {
 	assert.Equal(t, serialSummaries, summaries)
 	assert.Equal(t, serialCounts, counts)
 	assert.Equal(t, int64(goroutines*20*3), counts[true]+counts[false])
+}
+
+// blockingWriter blocks the first write after it is armed until release is
+// closed, and passes every other write to buf.
+type blockingWriter struct {
+	armed   atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+	buf     lockedBuffer
+}
+
+func (w *blockingWriter) Write(p []byte) (int, error) {
+	if w.armed.CompareAndSwap(true, false) {
+		close(w.entered)
+		<-w.release
+	}
+	return w.buf.Write(p)
+}
+
+// TestRefusalLimiter_WritesOutsideLock checks that a write blocked in the
+// logger does not hold up refusals the limiter suppresses. It
+// runs on the real clock rather than in a synctest bubble: a goroutine
+// waiting on the limiter's mutex is not durably blocked, so a regression
+// would hang a bubble instead of failing the test.
+func TestRefusalLimiter_WritesOutsideLock(t *testing.T) {
+	t.Parallel()
+	const timeout = 5 * time.Second
+	w := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+	logger := slog.New(HandlerMiddleware(WithWriter(w))(slog.NewTextHandler(io.Discard, nil)))
+	b := NewEventBuilder(testComponent, WithSourceName(testPod))
+	l := NewRefusalLimiter(logger, testComponent, WithRefusalSourceName(testPod))
+	refuse := func(ctx context.Context, eventType string, target Target) {
+		events, err := b.NewRefusal(ctx, eventType, target)
+		require.NoError(t, err)
+		l.LogEvents(ctx, events)
+	}
+
+	// Spend the anonymous budget, so the next anonymous refusal is
+	// suppressed.
+	for i := range AnonymousRefusalBudget - 1 {
+		refuse(anonCtx(i), anonType, tokenTarget)
+	}
+
+	// A refusal for a new key is written, and its write blocks.
+	w.armed.Store(true)
+	blocked := make(chan struct{})
+	go func() {
+		defer close(blocked)
+		refuse(refusalUserCtx("u-1"), refusalType, testTarget)
+	}()
+	select {
+	case <-w.entered:
+	case <-time.After(timeout):
+		t.Fatal("the first refusal never reached the writer")
+	}
+
+	// Suppressed refusals return while that write is blocked.
+	suppressed := make(chan struct{})
+	go func() {
+		defer close(suppressed)
+		refuse(refusalUserCtx("u-1"), refusalType, testTarget)
+		refuse(anonCtx(AnonymousRefusalBudget), anonType, tokenTarget)
+	}()
+	select {
+	case <-suppressed:
+	case <-time.After(timeout):
+		close(w.release)
+		t.Fatal("a suppressed refusal waited for a blocked write")
+	}
+	select {
+	case <-blocked:
+		t.Fatal("the blocked write returned before it was released")
+	default:
+	}
+
+	close(w.release)
+	<-blocked
+	require.NoError(t, l.Close())
+	out := w.buf.String()
+	assert.Equal(t, AnonymousRefusalBudget+2, strings.Count(out, "\n"),
+		"the budget's events, the user refusal, its key summary and the overflow summary")
 }
 
 // TestRefusalLimiter_ConcurrentClose checks that Close may race LogEvents
