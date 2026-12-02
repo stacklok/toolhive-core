@@ -3,7 +3,7 @@ module github.com/stacklok/toolhive-core/redisconn/gcp
 go 1.27
 
 require (
-	github.com/stacklok/toolhive-core/redisconn v0.0.62
+	github.com/stacklok/toolhive-core/redisconn v0.0.63
 	golang.org/x/oauth2 v0.38.0
 )
 
