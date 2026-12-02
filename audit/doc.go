@@ -381,10 +381,11 @@ shutdown. There is no package-level instance:
 straight through, every time, unless its actor is anonymous. It bounds the
 rest as follows, and each rule has a reason:
 
-  - An authenticated refusal is keyed by its actor's principal kind and user
-    id, its type, its reason and the SHA-256 digest of its full target id, so
-    two long target ids that the builder cuts to the same value are still two
-    keys. The first refusal for a key is written and opens a window of
+  - An authenticated refusal is keyed by its actor's principal kind, issuer
+    and user id, its type, its reason, and its target's type and id. The
+    actor and target parts are SHA-256 digests of the full values, so two
+    long target ids that the builder cuts to the same value are still two
+    keys. The target's name and extra are not part of the key. The first refusal for a key is written and opens a window of
     [RefusalWindow], one minute. The key's other refusals in the window are
     not written. When the window closes, a summary is written if any were
     suppressed: it has the type, outcome, actor, target and reason of the

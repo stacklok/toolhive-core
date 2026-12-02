@@ -16,7 +16,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/metric/noop"
 )
 
 // SchemaVersion is the value of metadata.extra.schema_version on every event
@@ -305,15 +304,8 @@ func NewEventBuilder(component string, opts ...BuilderOption) *EventBuilder {
 	if cfg.meterProvider == nil {
 		cfg.meterProvider = otel.GetMeterProvider()
 	}
-	counter, err := cfg.meterProvider.Meter(meterName).Int64Counter(
-		EventErrorsMetricName,
-		metric.WithDescription("Number of audit events the event builder refused to build."),
-		metric.WithUnit("{event}"),
-	)
-	if err != nil {
-		// See newAuditSink: never let a metrics problem block auditing.
-		counter, _ = noop.NewMeterProvider().Meter(meterName).Int64Counter(EventErrorsMetricName)
-	}
+	counter := newCounter(cfg.meterProvider, EventErrorsMetricName,
+		"Number of audit events the event builder refused to build.", "{event}")
 	return &EventBuilder{
 		component: component,
 		enricher:  cfg.enricher,
@@ -482,19 +474,19 @@ func (b *EventBuilder) build(
 	}
 	switch {
 	case !ok:
-		return nil, Actor{}, b.refuse(ctx, eventErrorNoActor, ErrNoActor)
+		return nil, Actor{}, b.recordError(ctx, eventErrorNoActor, ErrNoActor)
 	case !b.validOutcome(outcome):
-		return nil, Actor{}, b.refuse(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
+		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
 	case in.reason != "" && !IsValidReason(in.reason):
-		return nil, Actor{}, b.refuse(ctx, eventErrorInvalidReason, ErrInvalidReason)
+		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidReason, ErrInvalidReason)
 	case actor.kind == PrincipalKindAnonymous && outcome != OutcomeDenied && outcome != OutcomeError:
-		return nil, Actor{}, b.refuse(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
+		return nil, Actor{}, b.recordError(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
 	}
 
 	p := b.newPlan(ctx, actor, eventType, target, outcome, in)
 	events, ok := p.build()
 	if !ok {
-		return nil, Actor{}, b.refuse(ctx, eventErrorTooLarge, ErrTooLarge)
+		return nil, Actor{}, b.recordError(ctx, eventErrorTooLarge, ErrTooLarge)
 	}
 	return events, actor, nil
 }
@@ -513,7 +505,9 @@ func LogEvents(ctx context.Context, logger *slog.Logger, events []*AuditEvent) {
 	}
 }
 
-func (b *EventBuilder) refuse(ctx context.Context, reason string, err error) error {
+// recordError counts an event the builder could not build, by reason, and
+// returns err.
+func (b *EventBuilder) recordError(ctx context.Context, reason string, err error) error {
 	b.errors.Add(ctx, 1, metric.WithAttributes(attribute.String("reason", reason)))
 	return err
 }

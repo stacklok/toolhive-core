@@ -287,11 +287,20 @@ func TestRefusalLimiter_KeyParts(t *testing.T) {
 			ctx:       ContextWithActor(context.Background(), NewServiceAccountActor("u-1")),
 			eventType: refusalType, target: testTarget, reason: refusalReason, wantLines: 2,
 		},
+		{
+			name:      "same id, other issuer",
+			ctx:       ContextWithActor(context.Background(), NewUserActor("u-1", "https://other-issuer.example.com")),
+			eventType: refusalType, target: testTarget, reason: refusalReason, wantLines: 2,
+		},
 		{name: "other type", ctx: refusalUserCtx("u-1"), eventType: "widgets.widget.update", target: testTarget, reason: refusalReason, wantLines: 2},
 		{name: "other reason", ctx: refusalUserCtx("u-1"), eventType: refusalType, target: testTarget, reason: "not_found", wantLines: 2},
 		{
 			name: "other target", ctx: refusalUserCtx("u-1"), eventType: refusalType,
 			target: Target{Type: testTargetType, ID: "w-2"}, reason: refusalReason, wantLines: 2,
+		},
+		{
+			name: "same target id, other target type", ctx: refusalUserCtx("u-1"), eventType: refusalType,
+			target: Target{Type: "gadget", ID: testTargetID}, reason: refusalReason, wantLines: 2,
 		},
 		{
 			name: "same target id, other name", ctx: refusalUserCtx("u-1"), eventType: refusalType,
@@ -474,8 +483,11 @@ func TestRefusalLimiter_NoClientAddress(t *testing.T) {
 		for i := range AnonymousRefusalBudget + 5 {
 			h.refuse(anonCtx(i), anonType, tokenTarget, network)
 			// An anonymous event built with NewEvent is limited too, and
-			// loses its network source.
-			h.event(anonCtx(i), anonType, OutcomeError, network)
+			// loses its network source, on a copy: the caller's event keeps it.
+			events, err := h.b.NewEvent(anonCtx(i), anonType, testTarget, OutcomeError, network)
+			require.NoError(t, err)
+			h.l.LogEvents(anonCtx(i), events)
+			assert.Equal(t, SourceTypeNetwork, events[0].Source.Type, "the caller's event is not modified")
 		}
 		closeWindows()
 		lines := h.lines()

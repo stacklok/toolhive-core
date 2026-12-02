@@ -166,22 +166,27 @@ type auditSink struct {
 	midLine bool
 }
 
-func newAuditSink(cfg middlewareConfig) *auditSink {
-	counter, err := cfg.meterProvider.Meter(meterName).Int64Counter(
-		WriteFailuresMetricName,
-		metric.WithDescription("Number of audit records whose write to the audit writer failed or was short."),
-		metric.WithUnit("{record}"),
+// newCounter returns the counter called name from the package's meter. The
+// SDK returns a usable instrument alongside a name or unit validation error,
+// but the API does not promise it, so on an error it falls back to a no-op
+// counter: a metrics problem never blocks audit output.
+func newCounter(mp metric.MeterProvider, name, description, unit string) metric.Int64Counter {
+	counter, err := mp.Meter(meterName).Int64Counter(name,
+		metric.WithDescription(description),
+		metric.WithUnit(unit),
 	)
 	if err != nil {
-		// The SDK returns a usable instrument alongside a name or unit
-		// validation error, but the API does not promise it. Fall back to a
-		// no-op counter so a metrics problem never blocks audit output.
-		counter, _ = noop.NewMeterProvider().Meter(meterName).Int64Counter(WriteFailuresMetricName)
+		counter, _ = noop.NewMeterProvider().Meter(meterName).Int64Counter(name)
 	}
+	return counter
+}
+
+func newAuditSink(cfg middlewareConfig) *auditSink {
 	return &auditSink{
-		enabled:  cfg.enabled,
-		failures: counter,
-		w:        cfg.writer,
+		enabled: cfg.enabled,
+		failures: newCounter(cfg.meterProvider, WriteFailuresMetricName,
+			"Number of audit records whose write to the audit writer failed or was short.", "{record}"),
+		w: cfg.writer,
 	}
 }
 

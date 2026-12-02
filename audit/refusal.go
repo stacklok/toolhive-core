@@ -6,6 +6,7 @@ package audit
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"log/slog"
 	"maps"
 	"os"
@@ -17,7 +18,6 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
-	"go.opentelemetry.io/otel/metric/noop"
 )
 
 // The bounds a [RefusalLimiter] applies. They are fixed, so every component
@@ -60,10 +60,10 @@ const (
 	overflowOtherType = "other"
 )
 
-// refusalKey is the key an authenticated refusal is limited by. The actor id
-// and the target id are hashed, so a key's size does not depend on them, and
-// the target id is hashed in full, so two long ids that share a prefix the
-// builder cuts them to are still two keys.
+// refusalKey is the key an authenticated refusal is limited by. The actor's
+// issuer and id, and the target's type and id, are hashed, so a key's size
+// does not depend on them, and they are hashed in full, so two long values
+// that share a prefix the builder cuts them to are still two keys.
 type refusalKey struct {
 	kind      PrincipalKind
 	actor     [sha256.Size]byte
@@ -81,8 +81,10 @@ type refusalKey struct {
 // actor is anonymous.
 //
 // A refusal's outcome is always [OutcomeDenied]. Set the reason with
-// [WithReason]: the limiter keys an authenticated refusal by its actor, type,
-// reason and target id. A refusal is always one event, as if built with
+// [WithReason]: the limiter keys an authenticated refusal by its actor's
+// principal kind, issuer and id, its type, its reason, and its target's type
+// and id. The target's name and extra are not part of the key, so put
+// anything that tells two targets apart in the type or the id. A refusal is always one event, as if built with
 // [WithoutSplit], so it can be counted as one line. Its source is always the
 // builder's local source and a [WithSource] option is ignored, because a
 // refusal never records a client network address: any caller can cause one,
@@ -108,12 +110,27 @@ func (b *EventBuilder) NewRefusal(
 	}
 	events[0].refusal = &refusalKey{
 		kind:      actor.kind,
-		actor:     sha256.Sum256([]byte(actor.userID)),
+		actor:     keyDigest(actor.issuer, actor.userID),
 		eventType: eventType,
 		reason:    in.reason,
-		target:    sha256.Sum256([]byte(target.ID)),
+		target:    keyDigest(target.Type, target.ID),
 	}
 	return events, nil
+}
+
+// keyDigest returns the SHA-256 digest of parts, each prefixed with its length
+// so that no two lists of parts share an encoding.
+func keyDigest(parts ...string) [sha256.Size]byte {
+	h := sha256.New()
+	var n [8]byte
+	for _, p := range parts {
+		binary.BigEndian.PutUint64(n[:], uint64(len(p)))
+		h.Write(n[:])
+		h.Write([]byte(p))
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
 }
 
 // RefusalLimiterOption configures [NewRefusalLimiter].
@@ -190,6 +207,8 @@ type anonymousWindow struct {
 	byType     map[string]int64
 }
 
+// windowDeadline is when one window closes: the anonymous window if
+// anonymous is set, otherwise the window of key.
 type windowDeadline struct {
 	at        time.Time
 	anonymous bool
@@ -212,15 +231,8 @@ func NewRefusalLimiter(logger *slog.Logger, component string, opts ...RefusalLim
 	if cfg.meterProvider == nil {
 		cfg.meterProvider = otel.GetMeterProvider()
 	}
-	counter, err := cfg.meterProvider.Meter(meterName).Int64Counter(
-		RefusalsMetricName,
-		metric.WithDescription("Number of refusals given to the audit refusal limiter, written or not."),
-		metric.WithUnit("{refusal}"),
-	)
-	if err != nil {
-		// See newAuditSink: never let a metrics problem block auditing.
-		counter, _ = noop.NewMeterProvider().Meter(meterName).Int64Counter(RefusalsMetricName)
-	}
+	counter := newCounter(cfg.meterProvider, RefusalsMetricName,
+		"Number of refusals given to the audit refusal limiter, written or not.", "{refusal}")
 	var discard []truncation
 	l := &RefusalLimiter{
 		logger:    logger,
@@ -245,9 +257,14 @@ func NewRefusalLimiter(logger *slog.Logger, component string, opts ...RefusalLim
 // limiter suppresses them.
 //
 // Events built with NewEvent whose actor is not anonymous are written every
-// time, whatever their outcome. Every other set is a refusal: it is counted
-// on the [RefusalsMetricName] counter and written only within the limiter's
-// bounds. After [RefusalLimiter.Close], no refusal is written.
+// time, whatever their outcome, unchanged. Every other set is a refusal: it
+// is counted on the [RefusalsMetricName] counter and written only within the
+// limiter's bounds. A refusal event whose source is not [SourceTypeLocal] is
+// written with the limiter's local source instead; the caller's events are
+// not modified. After [RefusalLimiter.Close], no refusal is written.
+//
+// The limiter decides under its lock and writes after releasing it, so a
+// slow logger does not hold up refusals the limiter suppresses.
 func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 	if len(events) == 0 {
 		return
@@ -259,17 +276,18 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 		return
 	}
 
-	l.mu.Lock()
-	recorded := l.admit(first, anonymous, len(events))
+	recorded, summaries := l.admit(first, anonymous, len(events))
+	l.writeSummaries(summaries)
 	if recorded {
 		for _, e := range events {
 			if e.Source.Type != SourceTypeLocal {
-				e.Source = l.source
+				c := *e
+				c.Source = l.source
+				e = &c
 			}
 			e.LogTo(ctx, l.logger, LevelAudit)
 		}
 	}
-	l.mu.Unlock()
 
 	l.refusals.Add(ctx, 1, metric.WithAttributes(
 		attribute.String("type", first.Type),
@@ -280,47 +298,59 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 // Close writes the summary of every open window, then stops the limiter's
 // goroutine. A refusal given to the limiter after Close is not written and
 // is counted with recorded=false. Close always returns nil, and calling it
-// again does nothing.
+// again does nothing. A LogEvents call that was admitted before Close may
+// still be writing its events when Close returns.
 func (l *RefusalLimiter) Close() error {
 	l.closeOnce.Do(func() {
-		l.mu.Lock()
-		l.closed = true
-		for _, d := range l.deadlines {
-			l.closeWindow(d)
-		}
-		l.deadlines = nil
-		l.mu.Unlock()
+		l.writeSummaries(l.closeAll())
 		close(l.done)
 		<-l.stopped
 	})
 	return nil
 }
 
-// admit reports whether a refusal set of lines events is written, and
-// updates the windows. The caller holds l.mu.
-func (l *RefusalLimiter) admit(first *AuditEvent, anonymous bool, lines int) bool {
+// closeAll marks the limiter closed and returns the summaries of every open
+// window.
+func (l *RefusalLimiter) closeAll() []*AuditEvent {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
+	var summaries []*AuditEvent
+	for _, d := range l.deadlines {
+		summaries = l.closeWindow(d, summaries)
+	}
+	l.deadlines = nil
+	return summaries
+}
+
+// admit reports whether a refusal set of lines events is written, updates
+// the windows, and returns the summaries of the windows it closed, for the
+// caller to write before the set.
+func (l *RefusalLimiter) admit(first *AuditEvent, anonymous bool, lines int) (bool, []*AuditEvent) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.closed {
-		return false
+		return false, nil
 	}
 	now := l.now()
 	// Close any window that has expired but whose timer has not fired yet,
 	// so a refusal is never counted in a window that already closed.
-	l.closeExpired(now)
+	summaries := l.closeExpired(now)
 
 	if anonymous {
-		return l.admitAnonymous(first.Type, lines, now)
+		return l.admitAnonymous(first.Type, lines, now), summaries
 	}
 	key := *first.refusal
 	if w, ok := l.keys[key]; ok {
 		w.count++
-		return false
+		return false, summaries
 	}
 	if len(l.keys) >= MaxRefusalKeys {
-		return true
+		return true, summaries
 	}
 	l.keys[key] = &refusalWindow{summary: summaryTemplate(first), count: 1}
 	l.schedule(windowDeadline{at: now.Add(RefusalWindow), key: key})
-	return true
+	return true, summaries
 }
 
 // admitAnonymous applies the anonymous budget. The caller holds l.mu.
@@ -354,39 +384,44 @@ func (l *RefusalLimiter) schedule(d windowDeadline) {
 	}
 }
 
-// closeExpired closes every window whose close is at or before now. The
-// caller holds l.mu.
-func (l *RefusalLimiter) closeExpired(now time.Time) {
+// closeExpired closes every window whose close is at or before now, and
+// returns their summaries. The caller holds l.mu.
+func (l *RefusalLimiter) closeExpired(now time.Time) []*AuditEvent {
+	var summaries []*AuditEvent
 	for len(l.deadlines) > 0 && !now.Before(l.deadlines[0].at) {
 		d := l.deadlines[0]
 		l.deadlines[0] = windowDeadline{}
 		l.deadlines = l.deadlines[1:]
-		l.closeWindow(d)
+		summaries = l.closeWindow(d, summaries)
 	}
+	return summaries
 }
 
-// closeWindow writes a window's summary, if it suppressed any refusal, and
-// frees its state. The caller holds l.mu.
-func (l *RefusalLimiter) closeWindow(d windowDeadline) {
+// closeWindow frees a window's state and appends its summary to summaries,
+// if it suppressed any refusal. The caller holds l.mu.
+func (l *RefusalLimiter) closeWindow(d windowDeadline, summaries []*AuditEvent) []*AuditEvent {
 	if d.anonymous {
 		a := l.anonymous
 		l.anonymous = nil
 		if a != nil && a.suppressed > 0 {
-			l.write(l.overflowSummary(a))
+			summaries = append(summaries, l.overflowSummary(a))
 		}
-		return
+		return summaries
 	}
 	w, ok := l.keys[d.key]
 	delete(l.keys, d.key)
 	if ok && w.count > 1 {
-		l.write(l.keySummary(w))
+		summaries = append(summaries, l.keySummary(w))
 	}
+	return summaries
 }
 
-// write logs a summary. A summary is not request scoped, so it is logged
-// with a background context.
-func (l *RefusalLimiter) write(e *AuditEvent) {
-	e.LogTo(context.Background(), l.logger, LevelAudit)
+// writeSummaries logs summaries. A summary is not request scoped, so it is
+// logged with a background context. The caller does not hold l.mu.
+func (l *RefusalLimiter) writeSummaries(summaries []*AuditEvent) {
+	for _, e := range summaries {
+		e.LogTo(context.Background(), l.logger, LevelAudit)
+	}
 }
 
 // run writes each summary when its window closes, until Close.
@@ -413,8 +448,9 @@ func (l *RefusalLimiter) run() {
 		case <-l.wake:
 		case <-timer.C:
 			l.mu.Lock()
-			l.closeExpired(time.Now())
+			summaries := l.closeExpired(time.Now())
 			l.mu.Unlock()
+			l.writeSummaries(summaries)
 		}
 	}
 }
