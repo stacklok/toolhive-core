@@ -65,6 +65,12 @@ Only the top-level event claims and Chain[0] should drive access-control
 decisions; prior hops are informational only (RFC 8693 §4.1) and exist for
 audit.
 
+An event the [EventBuilder] split into continuations, as the Size Limit
+section describes, may carry only part of the chain. Each such event that
+carries hops also carries metadata.extra.hop_offset, the index of its first
+hop in the full chain, and only the event with offset 0 has the current
+actor as chain[0]. A rule keyed on chain[0] should check the offset.
+
 Parsing never fails: an audit record must be producible for exactly the
 tokens that violate expectations, since a malformed delegation assertion from
 a signature-validated token is itself security-relevant (it indicates an

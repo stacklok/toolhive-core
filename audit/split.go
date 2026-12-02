@@ -380,13 +380,18 @@ func (p *plan) build() ([]*AuditEvent, bool) {
 	return p.split(firstID), true
 }
 
-// buildOne returns the plan as one event, with each list value over
-// maxFieldValueBytes cut, or reports false when that event is over
-// MaxLineBytes.
+// buildOne returns the plan as one event, or reports false when that event
+// is over MaxLineBytes. While the event is over targetLineBytes, its list
+// values are cut as a continuation's are: those over maxFieldValueBytes to
+// it, then those over half that to half, and so on down to
+// minFieldValueBytes.
 func (p *plan) buildOne(firstID string) ([]*AuditEvent, bool) {
 	e := p.event(firstID, p.cause, true, p.items, 0, 0)
-	if lineSize(e) > targetLineBytes && len(p.items) > 0 {
-		e = p.event(firstID, p.cause, true, p.cutItems(), 0, 0)
+	for limit := maxFieldValueBytes; limit >= minFieldValueBytes && len(p.items) > 0; limit /= 2 {
+		if lineSize(e) <= targetLineBytes {
+			break
+		}
+		e = p.event(firstID, p.cause, true, p.cutItems(limit), 0, 0)
 	}
 	if lineSize(e) > MaxLineBytes {
 		return nil, false
@@ -394,12 +399,11 @@ func (p *plan) buildOne(firstID string) ([]*AuditEvent, bool) {
 	return []*AuditEvent{e}, true
 }
 
-// cutItems returns the list entries with each value over maxFieldValueBytes
-// cut.
-func (p *plan) cutItems() []item {
+// cutItems returns the list entries with each value over limit cut.
+func (p *plan) cutItems(limit int) []item {
 	cut := make([]item, len(p.items))
 	for i, it := range p.items {
-		cut[i] = p.cutItem(it, maxFieldValueBytes)
+		cut[i] = p.cutItem(it, limit)
 	}
 	return cut
 }
@@ -414,7 +418,7 @@ func (p *plan) split(firstID string) []*AuditEvent {
 		// no split brings every line under the limit. Splitting would only
 		// repeat those fields once per entry: return one event, best effort,
 		// with every entry kept and each value over 4 KiB cut.
-		return []*AuditEvent{p.event(firstID, p.cause, true, p.cutItems(), 0, 0)}
+		return []*AuditEvent{p.event(firstID, p.cause, true, p.cutItems(maxFieldValueBytes), 0, 0)}
 	case len(groups) == 1:
 		return []*AuditEvent{p.event(firstID, p.cause, true, groups[0], 0, 0)}
 	}

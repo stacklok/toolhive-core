@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"regexp"
@@ -227,18 +228,22 @@ type builderConfig struct {
 // failure, error and denied, such as "unknown" for a call whose result never
 // came back. Prefer an existing outcome with a [WithReason] token where one
 // fits, since every reader of the trail must learn each extra outcome. Each
-// must be a lower snake case token of at most [MaxReasonBytes] bytes; any
-// other value is ignored. An anonymous actor's outcome is still denied or
-// error. Declare the same outcomes to the audittest checker.
+// must be a lower snake case token of at most [MaxReasonBytes] bytes:
+// [NewEventBuilder] panics on any other value, such as "Unknown", since it
+// is a programming error that would otherwise surface only later, as
+// [ErrInvalidOutcome] from NewEvent. An anonymous actor's outcome is still
+// denied or error. Declare the same outcomes to the audittest checker.
 func WithExtraOutcomes(outcomes ...string) BuilderOption {
 	return func(c *builderConfig) {
 		for _, o := range outcomes {
-			if IsValidReason(o) {
-				if c.outcomes == nil {
-					c.outcomes = make(map[string]struct{})
-				}
-				c.outcomes[o] = struct{}{}
+			if !IsValidReason(o) {
+				panic(fmt.Sprintf("audit: WithExtraOutcomes: %q is not a lower snake case token of at most %d bytes",
+					o, MaxReasonBytes))
 			}
+			if c.outcomes == nil {
+				c.outcomes = make(map[string]struct{})
+			}
+			c.outcomes[o] = struct{}{}
 		}
 	}
 }
@@ -281,7 +286,8 @@ type EventBuilder struct {
 }
 
 // NewEventBuilder returns an [EventBuilder] for component, the name of the
-// emitting service, such as "example-service".
+// emitting service, such as "example-service". It panics when an option is
+// given an invalid value, as [WithExtraOutcomes] describes.
 func NewEventBuilder(component string, opts ...BuilderOption) *EventBuilder {
 	cfg := builderConfig{}
 	if host, err := os.Hostname(); err == nil {

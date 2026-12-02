@@ -852,10 +852,20 @@ func TestNewEvent_BudgetDropSummary(t *testing.T) {
 	assert.Equal(t, digest("k12\nk13"), summary.SHA256)
 }
 
+func TestWithExtraOutcomes_PanicsOnInvalidToken(t *testing.T) {
+	t.Parallel()
+
+	for _, outcome := range []string{"Unknown", "not a token", "", strings.Repeat("a", MaxReasonBytes+1)} {
+		assert.Panics(t, func() { NewEventBuilder(testComponent, WithExtraOutcomes(outcomeUnknown, outcome)) },
+			"outcome %q", outcome)
+	}
+	assert.NotPanics(t, func() { NewEventBuilder(testComponent, WithExtraOutcomes(outcomeUnknown)) })
+}
+
 func TestNewEvent_ExtraOutcomes(t *testing.T) {
 	t.Parallel()
 
-	b, counts := newTestBuilder(t, WithExtraOutcomes(outcomeUnknown, "Not A Token", ""))
+	b, counts := newTestBuilder(t, WithExtraOutcomes(outcomeUnknown))
 	tests := []struct {
 		name    string
 		ctx     context.Context
@@ -864,7 +874,6 @@ func TestNewEvent_ExtraOutcomes(t *testing.T) {
 	}{
 		{name: "declared extra outcome", ctx: userCtx(), outcome: outcomeUnknown},
 		{name: "closed set still accepted", ctx: userCtx(), outcome: OutcomeFailure},
-		{name: "invalid declaration ignored", ctx: userCtx(), outcome: "Not A Token", wantErr: ErrInvalidOutcome},
 		{name: "undeclared outcome", ctx: userCtx(), outcome: "conflict", wantErr: ErrInvalidOutcome},
 		{name: "anonymous still denied or error",
 			ctx: ContextWithActor(context.Background(), NewAnonymousActor()), outcome: outcomeUnknown,
@@ -884,7 +893,7 @@ func TestNewEvent_ExtraOutcomes(t *testing.T) {
 		})
 	}
 	t.Cleanup(func() {
-		assert.Equal(t, int64(2), counts()[eventErrorInvalidOutcome])
+		assert.Equal(t, int64(1), counts()[eventErrorInvalidOutcome])
 	})
 
 	_, err := NewEventBuilder(testComponent).NewEvent(userCtx(), testType, testTarget, outcomeUnknown)
@@ -954,6 +963,12 @@ func TestNewEvent_WithoutSplit(t *testing.T) {
 		{name: "small event", opts: []EventOption{WithChanges(FieldChange("a", "1", "2"))}},
 		{name: "long value cut to fit",
 			opts: []EventOption{WithChanges(FieldChange("d", "x", strings.Repeat("v", 50000)))}},
+		{name: "values under 4 KiB cut further to fit",
+			opts: []EventOption{WithChanges(
+				FieldChange("a", strings.Repeat("a", 4000), strings.Repeat("b", 4000)),
+				FieldChange("b", strings.Repeat("c", 4000), strings.Repeat("d", 4000)),
+				FieldChange("c", strings.Repeat("e", 4000), strings.Repeat("f", 4000)),
+				FieldChange("d", strings.Repeat("g", 4000), strings.Repeat("h", 4000)))}},
 		{name: "large payload cut to fit",
 			opts: []EventOption{WithPayload(json.RawMessage(`"` + strings.Repeat("p", 50000) + `"`))}},
 		{name: "list too long for one line",
