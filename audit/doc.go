@@ -377,6 +377,17 @@ shutdown. There is no package-level instance:
 	}
 	limiter.LogEvents(ctx, events)
 
+Pass the limiter the same component name as the [EventBuilder], and, with
+[WithRefusalSourceName], the same source name as the builder's
+[WithSourceName]. Both source names default to the host name. The limiter
+writes its summaries with them.
+[EventBuilder.NewRefusal] returns the errors NewEvent returns other than
+the outcome errors. Because a refusal is never split, one whose fields do
+not fit in one line returns [ErrTooLarge], and no event is built for it.
+
+The package-level [LogEvents] applies no limit and counts nothing, so a
+refusal or an anonymous event written with it is not bounded.
+
 [RefusalLimiter.LogEvents] writes an event built with [EventBuilder.NewEvent]
 straight through, every time, unless its actor is anonymous. It bounds the
 rest as follows, and each rule has a reason:
@@ -407,13 +418,19 @@ rest as follows, and each rule has a reason:
     the summary stays one bounded line. An event split across continuation
     events takes one line of the budget per event, and is written whole or
     not at all. Anonymous refusals have no per-key window, so each written
-    event keeps its own issuer and token fingerprint: a burst of bad tokens
-    cannot hide a replayed token behind an earlier refusal at the same
-    issuer.
+    event keeps its own issuer and token fingerprint, and a replayed token
+    is not hidden behind an earlier refusal at the same issuer. Once the
+    budget is spent, though, every later anonymous event in the window is
+    only counted in the overflow summary, with no issuer, fingerprint or
+    request id, so a burst can hide what follows it until the window
+    closes.
   - The limiter holds a window for at most [MaxRefusalKeys], 10,000,
     authenticated keys at once. A refusal for a new key past that bound is
     written with no window and no stored state. This bounds memory and hides
-    nothing. A window's state is freed when it closes.
+    nothing, but while the limiter holds 10,000 keys, refusals for other
+    keys are written every time: a caller that fills the table with distinct
+    targets is not limited further. Such a caller is authenticated, so every
+    line names it. A window's state is freed when it closes.
   - A goroutine writes each summary when its window closes, even when no
     later refusal arrives. [RefusalLimiter.Close] writes the summary of every
     open window, then stops it. After Close, a refusal is not written.
@@ -421,14 +438,18 @@ rest as follows, and each rule has a reason:
     counter is the record of the refusals they stood for.
   - Each limited event that reaches the limiter with a source other than
     [SourceTypeLocal], such as an anonymous event built with NewEvent and
-    [WithSource], is written with the limiter's local source instead.
+    [WithSource], is written with the limiter's local source instead. The
+    limiter writes a copy; the caller's event keeps its source.
   - Each refusal given to the limiter, written or not, increments the
     [RefusalsMetricName] counter with the attributes "type", the event type,
-    and "recorded", true when its event was written. It counts refusals,
-    not lines: an anonymous event built with NewEvent and split across
-    continuation events is one refusal, written or suppressed whole, so
-    the recorded total equals the lines written only when no such set is
-    written. Every refusal built with NewRefusal is one line. Summaries are
+    and "recorded", true when the limiter passed its events to the logger.
+    The handler's enable gate or a failed write can still drop an event
+    counted as recorded; the [WriteFailuresMetricName] counter counts the
+    failed writes. It counts refusals, not lines: an anonymous event built with
+    NewEvent and split across continuation events is one refusal, passed on
+    or suppressed whole, so the recorded total equals the refusal lines
+    passed on, summaries aside, only when no such set is passed on. Every
+    refusal built with NewRefusal is one line. Summaries are
     not counted. The reason is not an attribute, since its values are not a
     closed set.
 

@@ -34,7 +34,8 @@ const (
 
 	// MaxRefusalKeys is the number of authenticated refusal keys a
 	// [RefusalLimiter] holds a window for at once. A refusal for a new key
-	// past it is written with no window.
+	// past it is written with no window, so while the limiter holds this many
+	// keys, refusals for other keys are not limited.
 	MaxRefusalKeys = 10000
 
 	// RefusalOverflowEventType is the type of the summary a
@@ -44,7 +45,8 @@ const (
 	// RefusalsMetricName is the name of the counter a [RefusalLimiter]
 	// increments once for each refusal it is given, written or not. Its
 	// attributes are "type", the event type, and "recorded", true when the
-	// refusal's events were written. A refusal is one call to
+	// limiter passed the refusal's events to its logger. The handler's enable
+	// gate or a failed write can still drop an event counted as recorded. A refusal is one call to
 	// [RefusalLimiter.LogEvents]: an anonymous event built with
 	// [EventBuilder.NewEvent] and split across continuation events is one
 	// refusal written as several events. Summaries are not counted.

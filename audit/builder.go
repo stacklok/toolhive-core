@@ -404,7 +404,8 @@ func WithPayload(payload json.RawMessage) EventOption {
 // WithSource overrides the default source, which is [SourceTypeLocal] with
 // the builder's source name. A component that records a client network
 // address should use the connection's remote address only, never a
-// forwarding header a client can set.
+// forwarding header a client can set. [EventBuilder.NewRefusal] ignores it;
+// a refusal's source is always the builder's local source.
 func WithSource(source EventSource) EventOption {
 	return func(in *eventInput) {
 		in.source = &source
@@ -429,7 +430,9 @@ func WithExtra(extra map[string]any) EventOption {
 // NewEvent builds the audit event for an action, with the actor taken from
 // ctx or set with [WithActor]. It returns one event, or, when the event's
 // lists do not fit in one line of [MaxLineBytes], the first event followed by
-// continuation events. Log every returned event, in order, with [LogEvents].
+// continuation events. Log every returned event, in order, with [LogEvents],
+// or with [RefusalLimiter.LogEvents] when the actor may be anonymous: an
+// anonymous event is bounded only when written through the limiter.
 //
 // When the fields every event repeats, which the builder never cuts (such
 // as the type or the request id), leave no room for a list entry in a
@@ -498,7 +501,9 @@ func (b *EventBuilder) validOutcome(outcome string) bool {
 
 // LogEvents logs every event, in order, at [LevelAudit]: the events one
 // [EventBuilder.NewEvent] call returned. Logging only the first would lose
-// the continuation events of a split set.
+// the continuation events of a split set. It applies no limit: write events
+// built with [EventBuilder.NewRefusal], and events whose actor may be
+// anonymous, with [RefusalLimiter.LogEvents] instead.
 func LogEvents(ctx context.Context, logger *slog.Logger, events []*AuditEvent) {
 	for _, e := range events {
 		e.LogTo(ctx, logger, LevelAudit)
