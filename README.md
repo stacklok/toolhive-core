@@ -22,7 +22,8 @@ The ToolHive ecosystem spans multiple Go repositories, and several of these proj
 
 | Package | Stability | Description |
 |---------|-----------|-------------|
-| `audit` | Alpha | Audit event envelope and a `slog` handler middleware that routes audit records to stdout as JSON |
+| `audit` | Alpha | Audit event envelope and a `slog` handler middleware that routes audit records to stdout as JSON, plus an event builder that takes the actor from the request context and splits events to keep each line within 16 KiB, with one best-effort exception |
+| `audit/audittest` | Alpha | Conformance checker for a component's audit output |
 | `cel` | Alpha | Generic CEL expression compilation and evaluation |
 | `env` | Stable | Environment variable abstraction with `Reader` interface |
 | `httperr` | Stable | Wrap errors with HTTP status codes |
