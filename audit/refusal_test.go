@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +30,9 @@ const (
 	anonType      = "auth.token.verify"
 	testPod       = "example-pod"
 )
+
+// jsonKeyPayload is the JSON key of an event's payload.
+const jsonKeyPayload = "data"
 
 var tokenTarget = Target{Type: "token"}
 
@@ -232,7 +238,17 @@ func TestRefusalLimiter_AuthenticatedKeySummarised(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newRefusalHarness(t)
 		ctx := refusalUserCtx("u-1")
-		for range 20 {
+		// The first refusal carries every request-scoped value, and a field
+		// the builder cuts outside the actor and target; the summary keeps
+		// none of them.
+		h.refuse(ctx, refusalType, testTarget, WithReason(refusalReason),
+			WithCause("cause-1"),
+			WithPayload([]byte(`{"k":"v"}`)),
+			WithExtra(map[string]any{"component_key": "v"}),
+			WithDelegation(&DelegationChain{Chain: []DelegatedActor{{Issuer: testIssuer, Subject: "agent"}}}),
+			WithChanges(MembersChange(strings.Repeat("f", 2*MaxActorStringBytes), []string{"m-1"}, nil)))
+		time.Sleep(2 * time.Second)
+		for range 19 {
 			h.refuse(ctx, refusalType, testTarget, WithReason(refusalReason))
 			time.Sleep(2 * time.Second)
 		}
@@ -253,6 +269,19 @@ func TestRefusalLimiter_AuthenticatedKeySummarised(t *testing.T) {
 			assert.Equal(t, first[key], summary[key], key)
 		}
 		assert.NotEqual(t, first["audit_id"], summary["audit_id"])
+
+		require.Contains(t, extraOf(first), MetadataExtraKeyTruncated, "the first refusal has a cut field")
+		assert.ElementsMatch(t,
+			[]string{MetadataExtraKeySchemaVersion, MetadataExtraKeyReason, MetadataExtraKeySuppressed},
+			slices.Collect(maps.Keys(extra)), "the summary's metadata.extra holds no request-scoped value")
+		requestScoped := []string{jsonKeyPayload, "delegation"}
+		for _, k := range requestScoped {
+			require.Contains(t, first, k)
+		}
+		wantKeys := slices.DeleteFunc(slices.Collect(maps.Keys(first)), func(k string) bool {
+			return slices.Contains(requestScoped, k)
+		})
+		assert.ElementsMatch(t, wantKeys, slices.Collect(maps.Keys(summary)), "the summary has no payload or delegation")
 	})
 }
 
@@ -430,27 +459,64 @@ func TestRefusalLimiter_AnonymousBudget(t *testing.T) {
 
 func TestRefusalLimiter_OverflowCountsByType(t *testing.T) {
 	t.Parallel()
+	typeName := func(i int) string { return fmt.Sprintf("auth.token_%d.verify", i) }
+	// roundRobin sends perType events of each of types types, one of each
+	// type in turn.
+	roundRobin := func(types, perType int) []string {
+		var seq []string
+		for range perType {
+			for ti := range types {
+				seq = append(seq, typeName(ti))
+			}
+		}
+		return seq
+	}
+	// pastTheCap fills the budget with type 0, then suppresses type 0 once,
+	// 40 other types once each, then type 0 five more times.
+	pastTheCap := func() []string {
+		var seq []string
+		for range AnonymousRefusalBudget {
+			seq = append(seq, typeName(0))
+		}
+		for ti := 1; ti <= 40; ti++ {
+			seq = append(seq, typeName(ti))
+		}
+		for range 5 {
+			seq = append(seq, typeName(0))
+		}
+		return seq
+	}
+	// The summary names 32 types: type 0 and types 1 to 31. Types 32 to 40
+	// are counted under "other". The literal pins the cap.
+	wantPastTheCap := map[string]float64{typeName(0): 6, overflowOtherType: 9}
+	for ti := 1; ti < 32; ti++ {
+		wantPastTheCap[typeName(ti)] = 1
+	}
+
 	tests := []struct {
-		name      string
-		types     int
-		perType   int
-		wantOther bool
+		name string
+		seq  []string
+		want map[string]float64
 	}{
-		{name: "one type", types: 1, perType: 300},
-		{name: "several types", types: 5, perType: 60},
-		{name: "more types than the cap", types: maxOverflowTypes + 10, perType: 10, wantOther: true},
+		{name: "one type", seq: roundRobin(1, 300), want: map[string]float64{typeName(0): 201}},
+		{
+			// The budget's 99 events are types 0 to 3 twenty times and type
+			// 4 nineteen times.
+			name: "several types", seq: roundRobin(5, 60),
+			want: map[string]float64{typeName(0): 40, typeName(1): 40, typeName(2): 40, typeName(3): 40, typeName(4): 41},
+		},
+		{
+			// A type named before the cap keeps its own count after it.
+			name: "more types than the cap", seq: pastTheCap(), want: wantPastTheCap,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				h := newRefusalHarness(t)
-				n := 0
-				for range tt.perType {
-					for ti := range tt.types {
-						h.refuse(anonCtx(n), fmt.Sprintf("auth.token_%d.verify", ti), tokenTarget)
-						n++
-					}
+				for n, eventType := range tt.seq {
+					h.refuse(anonCtx(n), eventType, tokenTarget)
 				}
 				closeWindows()
 				summaries := h.summaries()
@@ -458,15 +524,15 @@ func TestRefusalLimiter_OverflowCountsByType(t *testing.T) {
 				extra := extraOf(summaries[0])
 				byType, ok := extra[MetadataExtraKeySuppressedByType].(map[string]any)
 				require.True(t, ok)
+				got := map[string]float64{}
 				var sum float64
-				for _, v := range byType {
+				for k, v := range byType {
+					got[k] = v.(float64)
 					sum += v.(float64)
 				}
+				assert.Equal(t, tt.want, got)
 				assert.Equal(t, extra[MetadataExtraKeySuppressed], sum)
-				assert.Equal(t, float64(n-(AnonymousRefusalBudget-1)), sum)
-				assert.LessOrEqual(t, len(byType), maxOverflowTypes+1)
-				_, hasOther := byType[overflowOtherType]
-				assert.Equal(t, tt.wantOther, hasOther)
+				assert.Equal(t, float64(len(tt.seq)-(AnonymousRefusalBudget-1)), sum)
 			})
 		})
 	}
@@ -546,7 +612,6 @@ func TestRefusalLimiter_SplitAnonymousSetCountsEveryLine(t *testing.T) {
 		require.NoError(t, err)
 		require.Greater(t, len(events), 2)
 		h.l.LogEvents(anonCtx(0), events)
-		h.l.LogEvents(anonCtx(0), nil)
 		closeWindows()
 		lines := h.lines()
 		assert.Len(t, lines, AnonymousRefusalBudget-2)
@@ -583,8 +648,22 @@ func TestRefusalLimiter_SplitAnonymousSetIsOneRefusal(t *testing.T) {
 	})
 }
 
+func TestRefusalLimiter_EmptySetIgnored(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newRefusalHarness(t)
+		h.l.LogEvents(anonCtx(0), nil)
+		h.l.LogEvents(anonCtx(0), []*AuditEvent{})
+		closeWindows()
+		assert.Empty(t, h.lines())
+		byRecorded, _ := h.refusalCounts()
+		assert.Empty(t, byRecorded, "an empty set is not a refusal")
+	})
+}
+
 func TestRefusalLimiter_CounterCountsEveryRefusal(t *testing.T) {
 	t.Parallel()
+	const unmarked = 10
 	synctest.Test(t, func(t *testing.T) {
 		h := newRefusalHarness(t)
 		refusals := 0
@@ -598,16 +677,16 @@ func TestRefusalLimiter_CounterCountsEveryRefusal(t *testing.T) {
 			h.refuse(anonCtx(i), anonType, tokenTarget)
 			refusals++
 		}
-		for range 10 {
+		for range unmarked {
 			h.event(refusalUserCtx("u-1"), refusalType, OutcomeDenied) // not a refusal
 		}
-		written := len(h.lines()) - 10
+		written := len(h.lines()) - unmarked
 		closeWindows()
 
 		byRecorded, byType := h.refusalCounts()
 		assert.Equal(t, int64(refusals), byRecorded[true]+byRecorded[false])
 		assert.Equal(t, int64(written), byRecorded[true], "recorded=true counts the refusal events written")
-		assert.Equal(t, int64(len(h.lines())-10-len(h.summaries())), byRecorded[true], "summaries are not counted")
+		assert.Equal(t, int64(len(h.lines())-unmarked-len(h.summaries())), byRecorded[true], "summaries are not counted")
 		assert.Equal(t, map[string]int64{refusalType: 30, anonType: 150}, byType)
 	})
 }
@@ -638,6 +717,58 @@ func TestRefusalLimiter_SummaryOnWindowCloseWithoutTraffic(t *testing.T) {
 			assert.True(t, loggedAt.Equal(start.Add(RefusalWindow)), "written at the window's close")
 		}
 		assert.Zero(t, storedKeys(h.l))
+	})
+}
+
+// TestRefusalLimiter_StaggeredWindows checks that windows opened at
+// different times each close on time, so the timer is re-armed for a later
+// window after an earlier one closes.
+func TestRefusalLimiter_StaggeredWindows(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newRefusalHarness(t)
+		a, b := refusalUserCtx("u-a"), refusalUserCtx("u-b")
+		start := time.Now()
+		h.refuse(a, refusalType, testTarget)
+		h.refuse(a, refusalType, testTarget)
+
+		time.Sleep(RefusalWindow / 2)
+		h.refuse(b, refusalType, testTarget)
+		h.refuse(b, refusalType, testTarget)
+		for i := range AnonymousRefusalBudget {
+			h.refuse(anonCtx(i), anonType, tokenTarget)
+		}
+
+		loggedAt := func(line map[string]any) time.Time {
+			at, err := time.Parse(time.RFC3339Nano, line["logged_at"].(string))
+			require.NoError(t, err)
+			return at
+		}
+		userOf := func(line map[string]any) any { return subjectsOf(line)[SubjectKeyUserID] }
+
+		time.Sleep(RefusalWindow / 2)
+		synctest.Wait()
+		summaries := h.summaries()
+		require.Len(t, summaries, 1, "only the first window has closed")
+		assert.Equal(t, "u-a", userOf(summaries[0]))
+		assert.True(t, loggedAt(summaries[0]).Equal(start.Add(RefusalWindow)))
+
+		// The first key's window has closed, so its next refusal opens a
+		// new one and is written.
+		before := len(h.lines())
+		h.refuse(a, refusalType, testTarget)
+		assert.Len(t, h.lines(), before+1)
+
+		time.Sleep(RefusalWindow / 2)
+		synctest.Wait()
+		summaries = h.summaries()
+		require.Len(t, summaries, 3, "the second key's summary and the overflow summary")
+		for _, s := range summaries[1:] {
+			assert.True(t, loggedAt(s).Equal(start.Add(RefusalWindow*3/2)), "written at the later window's close")
+		}
+		assert.Equal(t, "u-b", userOf(summaries[1]))
+		assert.Equal(t, RefusalOverflowEventType, summaries[2]["type"])
+		assert.Equal(t, 1, storedKeys(h.l), "only the first key's new window is open")
 	})
 }
 
@@ -768,6 +899,43 @@ func TestRefusalLimiter_Concurrent(t *testing.T) {
 	assert.Equal(t, int64(goroutines*20*3), counts[true]+counts[false])
 }
 
+// TestRefusalLimiter_ConcurrentClose checks that Close may race LogEvents
+// and other Close calls: every refusal is counted and no summary is written
+// twice.
+func TestRefusalLimiter_ConcurrentClose(t *testing.T) {
+	t.Parallel()
+	const goroutines = 16
+	synctest.Test(t, func(t *testing.T) {
+		h := newRefusalHarness(t)
+		var wg sync.WaitGroup
+		for g := range goroutines {
+			wg.Go(func() {
+				for i := range 20 {
+					h.refuse(refusalUserCtx(fmt.Sprintf("u-%d", i%4)), refusalType, testTarget)
+					h.refuse(anonCtx(g*100+i), anonType, tokenTarget)
+				}
+			})
+			if g%4 == 0 {
+				wg.Go(func() { assert.NoError(t, h.l.Close()) })
+			}
+		}
+		wg.Wait()
+		closeWindows()
+
+		byRecorded, _ := h.refusalCounts()
+		assert.Equal(t, int64(goroutines*20*2), byRecorded[true]+byRecorded[false])
+		seen := map[string]bool{}
+		for _, s := range h.summaries() {
+			id := fmt.Sprint(s["type"], subjectsOf(s)[SubjectKeyUserID])
+			assert.False(t, seen[id], "summary %s written twice", id)
+			seen[id] = true
+		}
+		before := len(h.lines())
+		h.refuse(refusalUserCtx("u-0"), refusalType, testTarget)
+		assert.Len(t, h.lines(), before, "nothing is written after Close")
+	})
+}
+
 func storedKeys(l *RefusalLimiter) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -776,16 +944,39 @@ func storedKeys(l *RefusalLimiter) int {
 
 func TestNewRefusalLimiter_Defaults(t *testing.T) {
 	t.Parallel()
-	l := NewRefusalLimiter(slog.New(slog.DiscardHandler), testComponent, WithRefusalMeterProvider(nil))
-	defer func() { require.NoError(t, l.Close()) }()
-	assert.Equal(t, SourceTypeLocal, l.source.Type)
-	assert.NotNil(t, l.refusals)
+	host, err := os.Hostname()
+	require.NoError(t, err)
+	tests := []struct {
+		name string
+		opts []RefusalLimiterOption
+	}{
+		{name: "no options"},
+		{name: "nil meter provider", opts: []RefusalLimiterOption{WithRefusalMeterProvider(nil)}},
+		{name: "failing meter provider", opts: []RefusalLimiterOption{WithRefusalMeterProvider(failingMeterProvider{})}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			l := NewRefusalLimiter(slog.New(slog.DiscardHandler), testComponent, tt.opts...)
+			defer func() { require.NoError(t, l.Close()) }()
+			assert.Equal(t, EventSource{Type: SourceTypeLocal, Value: host}, l.source)
+			require.NotNil(t, l.refusals)
+			// The counter works, whichever provider it came from.
+			b, _ := newTestBuilder(t)
+			events, err := b.NewRefusal(refusalUserCtx("u-1"), refusalType, testTarget)
+			require.NoError(t, err)
+			l.LogEvents(context.Background(), events)
+		})
+	}
 }
 
 func TestRefusalLimiter_SourceNameCapped(t *testing.T) {
 	t.Parallel()
-	l := NewRefusalLimiter(slog.New(slog.DiscardHandler), testComponent,
-		WithRefusalSourceName(strings.Repeat("h", 2*MaxActorStringBytes)))
+	name := strings.Repeat("h", 2*MaxActorStringBytes)
+	l := NewRefusalLimiter(slog.New(slog.DiscardHandler), testComponent, WithRefusalSourceName(name))
 	defer func() { require.NoError(t, l.Close()) }()
-	assert.LessOrEqual(t, len(l.source.Value), MaxActorStringBytes)
+	var records []truncation
+	assert.Equal(t, capValue("source.value", name, &records), l.source.Value)
+	assert.NotEmpty(t, records, "the name is cut")
+	assert.True(t, strings.HasPrefix(name, l.source.Value), "the cut value is a prefix of the name")
 }
