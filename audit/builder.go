@@ -66,20 +66,26 @@ const (
 	// summary event stands for. The builder never sets it; it is reserved so
 	// a component key cannot claim it.
 	MetadataExtraKeySuppressed = "suppressed"
+	// MetadataExtraKeySuppressedByType holds, on an anonymous refusal
+	// overflow summary, the number of suppressed refusals per event type.
+	// The builder never sets it; it is reserved so a component key cannot
+	// claim it.
+	MetadataExtraKeySuppressedByType = "suppressed_by_type"
 )
 
 // reservedExtraKeys are the metadata.extra keys a component cannot set.
 var reservedExtraKeys = map[string]struct{}{
-	MetadataExtraKeySchemaVersion: {},
-	MetadataExtraKeyReason:        {},
-	MetadataExtraKeyRequestID:     {},
-	MetadataExtraKeyCause:         {},
-	MetadataExtraKeyChanges:       {},
-	MetadataExtraKeyTruncated:     {},
-	MetadataExtraKeyPart:          {},
-	MetadataExtraKeyParts:         {},
-	MetadataExtraKeyHopOffset:     {},
-	MetadataExtraKeySuppressed:    {},
+	MetadataExtraKeySchemaVersion:    {},
+	MetadataExtraKeyReason:           {},
+	MetadataExtraKeyRequestID:        {},
+	MetadataExtraKeyCause:            {},
+	MetadataExtraKeyChanges:          {},
+	MetadataExtraKeyTruncated:        {},
+	MetadataExtraKeyPart:             {},
+	MetadataExtraKeyParts:            {},
+	MetadataExtraKeyHopOffset:        {},
+	MetadataExtraKeySuppressed:       {},
+	MetadataExtraKeySuppressedByType: {},
 }
 
 const (
@@ -457,28 +463,40 @@ func (b *EventBuilder) NewEvent(
 	for _, opt := range opts {
 		opt(&in)
 	}
+	events, _, err := b.build(ctx, eventType, target, outcome, &in)
+	return events, err
+}
 
+// build validates the inputs and builds the events, returning the actor it
+// resolved from in or ctx.
+func (b *EventBuilder) build(
+	ctx context.Context,
+	eventType string,
+	target Target,
+	outcome string,
+	in *eventInput,
+) ([]*AuditEvent, Actor, error) {
 	actor, ok := ActorFromContext(ctx)
 	if in.actor != nil {
 		actor, ok = *in.actor, in.actor.valid()
 	}
 	switch {
 	case !ok:
-		return nil, b.refuse(ctx, eventErrorNoActor, ErrNoActor)
+		return nil, Actor{}, b.refuse(ctx, eventErrorNoActor, ErrNoActor)
 	case !b.validOutcome(outcome):
-		return nil, b.refuse(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
+		return nil, Actor{}, b.refuse(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
 	case in.reason != "" && !IsValidReason(in.reason):
-		return nil, b.refuse(ctx, eventErrorInvalidReason, ErrInvalidReason)
+		return nil, Actor{}, b.refuse(ctx, eventErrorInvalidReason, ErrInvalidReason)
 	case actor.kind == PrincipalKindAnonymous && outcome != OutcomeDenied && outcome != OutcomeError:
-		return nil, b.refuse(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
+		return nil, Actor{}, b.refuse(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
 	}
 
-	p := b.newPlan(ctx, actor, eventType, target, outcome, &in)
+	p := b.newPlan(ctx, actor, eventType, target, outcome, in)
 	events, ok := p.build()
 	if !ok {
-		return nil, b.refuse(ctx, eventErrorTooLarge, ErrTooLarge)
+		return nil, Actor{}, b.refuse(ctx, eventErrorTooLarge, ErrTooLarge)
 	}
-	return events, nil
+	return events, actor, nil
 }
 
 func (b *EventBuilder) validOutcome(outcome string) bool {
