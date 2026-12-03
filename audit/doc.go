@@ -344,6 +344,118 @@ record, because they are expected rather than lost: an empty key, and a key
 the source may not set, such as an actor key an enricher returns or a
 metadata.extra key the builder writes.
 
+# Refusal Limiter
+
+A refusal event records an action that the component refused before it ran,
+such as a request that failed an authorization check. Any caller can cause
+one, including an unauthenticated one, so refusal events must not let a
+caller flood the audit trail. A [RefusalLimiter] bounds them the same way in
+every component, and a counter still counts every refusal.
+
+Only the call site knows that the action did not run, so the call site marks
+a refusal by building it with [EventBuilder.NewRefusal]. The limiter never
+infers a refusal from the outcome: a call that ran and failed is recorded
+every time. A refusal's outcome is always denied, and it is always one event.
+Its source is always the builder's local source, because a refusal never
+records a client network address: behind a proxy every connection has the
+proxy's address, so the address would not tell callers apart. The request id
+joins the event to the access logs, which hold the real address.
+
+Build one limiter per process, write every event through it and close it on
+shutdown. There is no package-level instance:
+
+	limiter := audit.NewRefusalLimiter(logger, "example-service",
+		audit.WithRefusalMeterProvider(meterProvider))
+	defer limiter.Close()
+
+	// At a call site that refuses an action:
+	events, err := builder.NewRefusal(ctx, "widgets.widget.delete",
+		audit.Target{Type: "widget", ID: widget.ID},
+		audit.WithReason("forbidden"))
+	if err != nil {
+		return err
+	}
+	limiter.LogEvents(ctx, events)
+
+Pass the limiter the same component name as the [EventBuilder], and, with
+[WithRefusalSourceName], the same source name as the builder's
+[WithSourceName]. Both source names default to the host name. The limiter
+writes its summaries with them.
+[EventBuilder.NewRefusal] returns the errors NewEvent returns other than
+the outcome errors. Because a refusal is never split, one whose fields do
+not fit in one line returns [ErrTooLarge], and no event is built for it.
+
+The package-level [LogEvents] applies no limit and counts nothing, so a
+refusal or an anonymous event written with it is not bounded.
+
+[RefusalLimiter.LogEvents] writes an event built with [EventBuilder.NewEvent]
+straight through, every time, unless its actor is anonymous. It bounds the
+rest as follows, and each rule has a reason:
+
+  - An authenticated refusal is keyed by its actor's principal kind, issuer
+    and user id, its type, its reason, and its target's type and id. The
+    actor and target parts are SHA-256 digests of the full values, so two
+    long target ids that the builder cuts to the same value are still two
+    keys. The target's name and extra are not part of the key. The first refusal for a key is written and opens a window of
+    [RefusalWindow], one minute. The key's other refusals in the window are
+    not written. When the window closes, a summary is written if any were
+    suppressed: it has the type, outcome, actor, target and reason of the
+    first refusal, and metadata.extra.suppressed holds the number of refusals
+    it stands for. A summary is built from the stored key, not from a
+    request, so it has no request id. An authenticated actor has no other
+    cap: it is accountable, so every target it was refused on appears in the
+    trail.
+  - Every event with an anonymous actor shares one budget of
+    [AnonymousRefusalBudget] lines, 100, per window, whether it is a refusal
+    (denied) or a failure before the caller could be verified (error). The
+    window opens at the first anonymous event. The first 99 lines are
+    written, and one slot is kept for the overflow summary, which is written
+    at the window's close if any event was suppressed. Its type is
+    [RefusalOverflowEventType], its actor is anonymous with no issuer, its
+    outcome is denied, metadata.extra.suppressed holds the total and
+    metadata.extra.suppressed_by_type the count per event type, which sum to
+    the total. Past 32 event types, the rest are counted under "other", so
+    the summary stays one bounded line. An event split across continuation
+    events takes one line of the budget per event, and is written whole or
+    not at all. Anonymous refusals have no per-key window, so each written
+    event keeps its own issuer and token fingerprint, and a replayed token
+    is not hidden behind an earlier refusal at the same issuer. Once the
+    budget is spent, though, every later anonymous event in the window is
+    only counted in the overflow summary, with no issuer, fingerprint or
+    request id, so a burst can hide what follows it until the window
+    closes.
+  - The limiter holds a window for at most [MaxRefusalKeys], 10,000,
+    authenticated keys at once. A refusal for a new key past that bound is
+    written with no window and no stored state. This bounds memory and hides
+    nothing, but while the limiter holds 10,000 keys, refusals for other
+    keys are written every time: a caller that fills the table with distinct
+    targets is not limited further. Such a caller is authenticated, so every
+    line names it. A window's state is freed when it closes.
+  - A goroutine writes each summary when its window closes, even when no
+    later refusal arrives. [RefusalLimiter.Close] writes the summary of every
+    open window, then stops it. After Close, a refusal is not written.
+    Summaries pending when a process exits without Close are lost; the
+    counter is the record of the refusals they stood for.
+  - Each limited event that reaches the limiter with a source other than
+    [SourceTypeLocal], such as an anonymous event built with NewEvent and
+    [WithSource], is written with the limiter's local source instead. The
+    limiter writes a copy; the caller's event keeps its source.
+  - Each refusal given to the limiter, written or not, increments the
+    [RefusalsMetricName] counter with the attributes "type", the event type,
+    and "recorded", true when the limiter passed its events to the logger.
+    The handler's enable gate or a failed write can still drop an event
+    counted as recorded; the [WriteFailuresMetricName] counter counts the
+    failed writes. It counts refusals, not lines: an anonymous event built with
+    NewEvent and split across continuation events is one refusal, passed on
+    or suppressed whole, so the recorded total equals the refusal lines
+    passed on, summaries aside, only when no such set is passed on. Every
+    refusal built with NewRefusal is one line. Summaries are
+    not counted. The reason is not an attribute, since its values are not a
+    closed set.
+
+The limits apply per limiter, so each replica of a component bounds its own
+refusals; there is no limit shared across replicas.
+
 # Conformance Helper
 
 The audittest subpackage checks a component's audit output against these

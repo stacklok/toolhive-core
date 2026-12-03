@@ -63,6 +63,11 @@ type AuditEvent struct {
 	// remains the flat backward-compatible identity map. Omitted when zero
 	// (no hops, no truncation, no malformation).
 	DelegationChain *DelegationChain `json:"delegation,omitempty"`
+
+	// refusal is set on an event built with [EventBuilder.NewRefusal]. It
+	// marks the event as a refusal and holds the key a [RefusalLimiter]
+	// limits it by. It is never serialized or logged.
+	refusal *refusalKey
 }
 
 // EventMetadata contains metadata about the audit event.
