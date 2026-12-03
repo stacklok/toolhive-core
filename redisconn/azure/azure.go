@@ -21,10 +21,16 @@ import (
 
 // Azure Entra ID scopes and default connection lifetime.
 const (
-	// Scope is the token scope for Azure Cache for Redis. It is the default
-	// when Config.Scope is empty.
+	// Scope is the application-ID form of the Redis token scope. It is the
+	// default when Config.Scope is empty. Microsoft documents it, alongside
+	// ManagedRedisScope, as valid for both services:
+	//   - Azure Cache for Redis:
+	//     https://learn.microsoft.com/en-us/azure/azure-cache-for-redis/cache-azure-active-directory-for-authentication
+	//   - Azure Managed Redis:
+	//     https://learn.microsoft.com/en-us/azure/redis/entra-for-authentication
 	Scope = "acca5fbb-b7e4-4009-81f1-37e38fd66d78/.default"
-	// ManagedRedisScope is the token scope for Azure Managed Redis.
+	// ManagedRedisScope is the URL form of the Redis token scope, documented at
+	// the links above.
 	ManagedRedisScope = "https://redis.azure.com/.default"
 	// DefaultConnMaxLifetime is below the roughly one hour token lifetime so
 	// pooled connections re-authenticate before their token expires.

@@ -12,19 +12,23 @@
 //
 // # Azure Cache for Redis
 //
-// The zero Config uses [Scope]. Set Config.Username to the identity's object ID.
+// The zero Config uses [Scope]. Config.Username is optional; see below.
 //
 // # Azure Managed Redis
 //
-// Azure Managed Redis has no static ACL users, so Entra is the way to get
-// per-identity permissions. Set Config.Scope to [ManagedRedisScope] and note:
+// Microsoft documents both [Scope] and [ManagedRedisScope] as valid for Azure
+// Managed Redis, so the zero Config works; set Config.Scope to
+// [ManagedRedisScope] to use the URL form. Requirements:
 //
-//   - TLS is required: set redisconn.Config.TLS.
-//   - The port is 10000 (not 6379/6380).
-//   - The identity needs an access policy assignment (a data access policy) on
-//     the Redis database, or authentication succeeds but commands are denied.
+//   - TLS is required (Microsoft Entra authentication is supported for TLS
+//     connections only): set redisconn.Config.TLS.
+//   - Azure Managed Redis listens on port 10000 in Microsoft's client samples.
+//   - The identity must be added as a Redis user on the cache, optionally with
+//     a custom data access policy to restrict its permissions.
 //   - The Redis username must be the identity's object ID. Config.Username
 //     overrides it; when empty it is derived from the token's "oid" claim.
+//
+// See https://learn.microsoft.com/en-us/azure/redis/entra-for-authentication.
 //
 // Setting a static redisconn.Config.Password alongside this DynamicAuth is
 // rejected by redisconn.Config.Validate. A token acquisition error fails the
