@@ -68,19 +68,26 @@ func newRefusalHarness(t *testing.T) *refusalHarness {
 	return h
 }
 
-// refuse builds a refusal and writes it through the limiter.
+// refuse builds a refusal and writes it through the limiter. Worker
+// goroutines call it, so it reports a build error with assert, not require,
+// which may only stop the test from its own goroutine.
 func (h *refusalHarness) refuse(ctx context.Context, eventType string, target Target, opts ...EventOption) {
 	h.t.Helper()
 	events, err := h.b.NewRefusal(ctx, eventType, target, opts...)
-	require.NoError(h.t, err)
+	if !assert.NoError(h.t, err) {
+		return
+	}
 	h.l.LogEvents(ctx, events)
 }
 
-// event builds an event with NewEvent and writes it through the limiter.
+// event builds an event with NewEvent and writes it through the limiter. It
+// uses assert for the same reason as refuse.
 func (h *refusalHarness) event(ctx context.Context, eventType, outcome string, opts ...EventOption) {
 	h.t.Helper()
 	events, err := h.b.NewEvent(ctx, eventType, testTarget, outcome, opts...)
-	require.NoError(h.t, err)
+	if !assert.NoError(h.t, err) {
+		return
+	}
 	h.l.LogEvents(ctx, events)
 }
 
@@ -718,6 +725,9 @@ func TestRefusalLimiter_SummaryOnWindowCloseWithoutTraffic(t *testing.T) {
 			assert.True(t, loggedAt.Equal(start.Add(RefusalWindow)), "written at the window's close")
 		}
 		assert.Zero(t, storedKeys(h.l))
+		h.l.mu.Lock()
+		assert.Nil(t, h.l.deadlines, "the drained queue releases its backing array")
+		h.l.mu.Unlock()
 	})
 }
 
@@ -791,6 +801,9 @@ func TestRefusalLimiter_ExpiredWindowClosedByNextRefusal(t *testing.T) {
 		lines := h.lines()
 		require.Len(t, lines, 3, "first refusal, the expired window's summary, then the next window's first refusal")
 		assert.Equal(t, float64(1), extraOf(lines[1])[MetadataExtraKeySuppressed])
+		loggedAt, err := time.Parse(time.RFC3339Nano, lines[1]["logged_at"].(string))
+		require.NoError(t, err)
+		assert.True(t, loggedAt.Equal(time.Now().Add(RefusalWindow)), "the summary is logged at the limiter's time")
 		assert.NotContains(t, extraOf(lines[2]), MetadataExtraKeySuppressed)
 		assert.Equal(t, 1, storedKeys(h.l), "only the new window is stored")
 	})
@@ -900,6 +913,49 @@ func TestRefusalLimiter_Concurrent(t *testing.T) {
 	assert.Equal(t, int64(goroutines*20*3), counts[true]+counts[false])
 }
 
+func TestSummaryTemplate_KeepsActorAndTargetRecords(t *testing.T) {
+	t.Parallel()
+	records := []truncation{
+		{Field: "subjects.user_id", Length: 300},
+		{Field: recordFieldSubjects, Length: 40, Dropped: true, Count: 3},
+		{Field: "target.id", Length: 300},
+		{Field: recordFieldTarget, Length: 40, Dropped: true, Count: 2},
+		{Field: "source.value", Length: 300},
+		{Field: "source.extra", Length: 40, Dropped: true, Count: 5},
+		{Field: "changes.field", Length: 300},
+		{Field: "subjectsx", Length: 1},
+	}
+	first := &AuditEvent{Metadata: EventMetadata{Extra: map[string]any{MetadataExtraKeyTruncated: records}}}
+	got := summaryTemplate(first).Metadata.Extra[MetadataExtraKeyTruncated]
+	assert.Equal(t, records[:4], got, "the actor and target records are kept, drop summaries included")
+}
+
+func TestRefusalLimiter_SourceRewriteDropsSourceRecords(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		h := newRefusalHarness(t)
+		long := strings.Repeat("a", 2*MaxActorStringBytes)
+		events, err := h.b.NewEvent(anonCtx(0), anonType, Target{Type: testTargetType, ID: long}, OutcomeError,
+			WithSource(EventSource{Type: SourceTypeNetwork, Value: long}))
+		require.NoError(t, err)
+		callerRecords, ok := events[0].Metadata.Extra[MetadataExtraKeyTruncated].([]truncation)
+		require.True(t, ok)
+		require.True(t, slices.ContainsFunc(callerRecords, isSourceRecord))
+
+		h.l.LogEvents(anonCtx(0), events)
+		lines := h.lines()
+		require.Len(t, lines, 1)
+		written, _ := extraOf(lines[0])[MetadataExtraKeyTruncated].([]any)
+		var fields []string
+		for _, r := range written {
+			record, _ := r.(map[string]any)
+			fields = append(fields, fmt.Sprint(record["field"]))
+		}
+		assert.Equal(t, []string{"target.id"}, fields, "the replaced source's record is dropped")
+		assert.Equal(t, callerRecords, events[0].Metadata.Extra[MetadataExtraKeyTruncated], "the caller's event is not modified")
+	})
+}
+
 // blockingWriter blocks the first write after it is armed until release is
 // closed, and passes every other write to buf.
 type blockingWriter struct {
@@ -929,9 +985,12 @@ func TestRefusalLimiter_WritesOutsideLock(t *testing.T) {
 	logger := slog.New(HandlerMiddleware(WithWriter(w))(slog.NewTextHandler(io.Discard, nil)))
 	b := NewEventBuilder(testComponent, WithSourceName(testPod))
 	l := NewRefusalLimiter(logger, testComponent, WithRefusalSourceName(testPod))
+	// refuse runs on other goroutines too, so it reports with assert.
 	refuse := func(ctx context.Context, eventType string, target Target) {
 		events, err := b.NewRefusal(ctx, eventType, target)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			return
+		}
 		l.LogEvents(ctx, events)
 	}
 

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -283,9 +284,7 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 	if recorded {
 		for _, e := range events {
 			if e.Source.Type != SourceTypeLocal {
-				c := *e
-				c.Source = l.source
-				e = &c
+				e = l.withLocalSource(e)
 			}
 			e.LogTo(ctx, l.logger, LevelAudit)
 		}
@@ -295,6 +294,40 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 		attribute.String("type", first.Type),
 		attribute.Bool("recorded", recorded),
 	))
+}
+
+// withLocalSource returns a copy of e with the limiter's local source, and
+// without the records of the replaced source's values that the builder cut.
+// e is not modified.
+func (l *RefusalLimiter) withLocalSource(e *AuditEvent) *AuditEvent {
+	c := *e
+	c.Source = l.source
+	records, ok := e.Metadata.Extra[MetadataExtraKeyTruncated].([]truncation)
+	if !ok || !slices.ContainsFunc(records, isSourceRecord) {
+		return &c
+	}
+	c.Metadata.Extra = maps.Clone(e.Metadata.Extra)
+	if kept := slices.DeleteFunc(slices.Clone(records), isSourceRecord); len(kept) > 0 {
+		c.Metadata.Extra[MetadataExtraKeyTruncated] = kept
+	} else {
+		delete(c.Metadata.Extra, MetadataExtraKeyTruncated)
+	}
+	return &c
+}
+
+// The field prefixes of the records the limiter keeps or drops.
+const (
+	recordFieldSubjects = "subjects"
+	recordFieldTarget   = "target"
+	recordFieldSource   = "source"
+)
+
+func isSourceRecord(r truncation) bool { return recordOf(r, recordFieldSource) }
+
+// recordOf reports whether r records a value of the field prefix or of one
+// of its subfields. A drop-summary record's field is the prefix itself.
+func recordOf(r truncation, prefix string) bool {
+	return r.Field == prefix || strings.HasPrefix(r.Field, prefix+".")
 }
 
 // Close writes the summary of every open window, then stops the limiter's
@@ -317,9 +350,10 @@ func (l *RefusalLimiter) closeAll() []*AuditEvent {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.closed = true
+	now := l.now()
 	var summaries []*AuditEvent
 	for _, d := range l.deadlines {
-		summaries = l.closeWindow(d, summaries)
+		summaries = l.closeWindow(d, now, summaries)
 	}
 	l.deadlines = nil
 	return summaries
@@ -394,26 +428,30 @@ func (l *RefusalLimiter) closeExpired(now time.Time) []*AuditEvent {
 		d := l.deadlines[0]
 		l.deadlines[0] = windowDeadline{}
 		l.deadlines = l.deadlines[1:]
-		summaries = l.closeWindow(d, summaries)
+		summaries = l.closeWindow(d, now, summaries)
+	}
+	if len(l.deadlines) == 0 {
+		// Release the backing array a burst of windows grew.
+		l.deadlines = nil
 	}
 	return summaries
 }
 
-// closeWindow frees a window's state and appends its summary to summaries,
-// if it suppressed any refusal. The caller holds l.mu.
-func (l *RefusalLimiter) closeWindow(d windowDeadline, summaries []*AuditEvent) []*AuditEvent {
+// closeWindow frees a window's state and appends its summary, logged at
+// now, to summaries, if it suppressed any refusal. The caller holds l.mu.
+func (l *RefusalLimiter) closeWindow(d windowDeadline, now time.Time, summaries []*AuditEvent) []*AuditEvent {
 	if d.anonymous {
 		a := l.anonymous
 		l.anonymous = nil
 		if a != nil && a.suppressed > 0 {
-			summaries = append(summaries, l.overflowSummary(a))
+			summaries = append(summaries, l.overflowSummary(a, now))
 		}
 		return summaries
 	}
 	w, ok := l.keys[d.key]
 	delete(l.keys, d.key)
 	if ok && w.count > 1 {
-		summaries = append(summaries, l.keySummary(w))
+		summaries = append(summaries, l.keySummary(w, now))
 	}
 	return summaries
 }
@@ -469,7 +507,7 @@ func summaryTemplate(first *AuditEvent) *AuditEvent {
 	if records, ok := first.Metadata.Extra[MetadataExtraKeyTruncated].([]truncation); ok {
 		var kept []truncation
 		for _, r := range records {
-			if strings.HasPrefix(r.Field, "subjects.") || strings.HasPrefix(r.Field, "target.") {
+			if recordOf(r, recordFieldSubjects) || recordOf(r, recordFieldTarget) {
 				kept = append(kept, r)
 			}
 		}
@@ -487,12 +525,12 @@ func summaryTemplate(first *AuditEvent) *AuditEvent {
 }
 
 // keySummary returns the summary of an authenticated key's window.
-func (l *RefusalLimiter) keySummary(w *refusalWindow) *AuditEvent {
+func (l *RefusalLimiter) keySummary(w *refusalWindow, now time.Time) *AuditEvent {
 	e := w.summary
 	e.Metadata.AuditID = uuid.New().String()
 	e.Metadata.Extra[MetadataExtraKeySchemaVersion] = SchemaVersion
 	e.Metadata.Extra[MetadataExtraKeySuppressed] = w.count - 1
-	e.LoggedAt = time.Now().UTC()
+	e.LoggedAt = now.UTC()
 	e.Source = l.source
 	e.Component = l.component
 	return e
@@ -501,7 +539,7 @@ func (l *RefusalLimiter) keySummary(w *refusalWindow) *AuditEvent {
 // overflowSummary returns the summary of the anonymous events the budget
 // suppressed. Its actor is anonymous with no issuer, since the events it
 // stands for had many.
-func (l *RefusalLimiter) overflowSummary(a *anonymousWindow) *AuditEvent {
+func (l *RefusalLimiter) overflowSummary(a *anonymousWindow, now time.Time) *AuditEvent {
 	return &AuditEvent{
 		Metadata: EventMetadata{
 			AuditID: uuid.New().String(),
@@ -512,7 +550,7 @@ func (l *RefusalLimiter) overflowSummary(a *anonymousWindow) *AuditEvent {
 			},
 		},
 		Type:      RefusalOverflowEventType,
-		LoggedAt:  time.Now().UTC(),
+		LoggedAt:  now.UTC(),
 		Source:    l.source,
 		Outcome:   OutcomeDenied,
 		Subjects:  map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindAnonymous)},
