@@ -1761,7 +1761,7 @@ func TestKeyAlgFilter(t *testing.T) {
 }
 
 // TestKeyExportEdgeCases unit-tests the internal key helpers directly. The
-// alg gate in Validate admits only RS/PS/ES algs, so the off-allowlist default
+// alg gate in Validate admits only allow-listed algs, so the off-allowlist default
 // branches below are unreachable through Validate; this test keeps them honest
 // as defense-in-depth and covers cross-type export failures.
 func TestKeyExportEdgeCases(t *testing.T) {
@@ -1770,7 +1770,7 @@ func TestKeyExportEdgeCases(t *testing.T) {
 	ecKey := mintEC(t, "ec-1")
 	rsaKey := mintRSA(t, "rsa-1")
 
-	// Non-RS/PS/ES algs hit the default (defensive) branches.
+	// Off-allowlist algs hit the default (defensive) branches.
 	assert.Equal(t, rejectKeyType, keyTypeMatchesAlg(ecKey.jwk, "HS256"))
 	assert.False(t, curveMatchesAlg("P-256", "HS256"))
 	_, err := exportKey(rsaKey.jwk, "HS256")

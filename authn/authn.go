@@ -182,9 +182,27 @@ type Config struct {
 	// not verify.
 	AllowCNF bool
 
-	// Algs restricts the accepted signature algorithms to a subset of the
-	// default allowlist (RS/PS/ES 256/384/512). Empty means all of them.
+	// Algs restricts the accepted signature algorithms to a subset of
+	// DefaultAlgs: RS/PS/ES 256/384/512 and "EdDSA", without repeats. Empty
+	// means all of them.
+	//
+	// EdDSA is verified with Ed25519 keys only. A JWKS key on Ed448 or any other
+	// OKP curve is refused with ReasonKeyUnsupported, and so is a KeyProvider
+	// key that is not an ed25519.PublicKey.
 	Algs []string
+
+	// Redirects sets how redirects on discovery and JWKS fetches are treated.
+	// The zero value, RedirectsSameHost, follows redirects to the same host
+	// and port, at most networking.MaxRedirects of them, and refuses a
+	// redirect to another host or from https to http. Because a redirect to
+	// another host is refused, AuthTokenFile is only ever sent to the original
+	// host. RedirectsNone refuses every redirect.
+	//
+	// It applies to the default client and to a caller-supplied HTTPClient
+	// whose CheckRedirect is nil. A supplied HTTPClient with its own
+	// CheckRedirect keeps it, and Redirects has no effect on it. A
+	// ProviderOnly validator fetches nothing, so Redirects has no effect there.
+	Redirects RedirectPolicy
 
 	// MaxRemainingLifetime rejects a token whose exp is more than this far
 	// after the time of validation, with ReasonLifetime. Unlike MaxTokenLifetime
@@ -207,7 +225,7 @@ type Config struct {
 	// HTTPClient is used for discovery and JWKS fetches. Leave it nil unless you
 	// need something the default cannot express: the default is built by
 	// toolhive-core's networking package and is secure by default (private-IP
-	// dial guard, 15s timeout, redirects refused, 1 MiB body cap).
+	// dial guard, 15s timeout, the Redirects policy, 1 MiB body cap).
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
@@ -218,9 +236,10 @@ type Config struct {
 	// weaker configuration than the default.
 	//
 	// What IS still enforced for a supplied client: the 1 MiB response-body cap
-	// (its Transport is wrapped), plus redirect refusal and the 15s timeout when
-	// the caller left CheckRedirect / Timeout unset — so a bare &http.Client{}
-	// cannot silently drop them. Explicit caller values are preserved.
+	// (its Transport is wrapped), plus the Redirects policy and the 15s timeout
+	// when the caller left CheckRedirect / Timeout unset — so a bare
+	// &http.Client{} cannot silently drop them. Explicit caller values are
+	// preserved.
 	//
 	// To attach a bearer token to the OUTBOUND JWKS/discovery request (an IdP
 	// whose JWKS endpoint is itself gated), supply a client whose Transport
@@ -229,7 +248,7 @@ type Config struct {
 	// transport, so set it as your client's Transport and let the wrapping
 	// happen around it.
 	//
-	// If your IdP legitimately redirects its discovery or JWKS endpoint, set
+	// If your IdP redirects its discovery or JWKS endpoint to another host, set
 	// JWKSURL to the final target rather than relaxing the redirect policy.
 	HTTPClient *http.Client
 
@@ -323,6 +342,17 @@ type Config struct {
 	// AuthTokenFile, AllowPrivateIP and MaxJWKSStaleness) must be unset.
 	ProviderOnly bool
 }
+
+// RedirectPolicy is how redirects on discovery and JWKS fetches are treated.
+type RedirectPolicy int
+
+const (
+	// RedirectsSameHost follows redirects that keep the original host and port
+	// and do not downgrade https to http. It is the default.
+	RedirectsSameHost RedirectPolicy = iota
+	// RedirectsNone refuses every redirect.
+	RedirectsNone
+)
 
 // Validator verifies inbound JWT bearer tokens against the configured issuer
 // and audience policy and the issuer's JWKS key material.
@@ -451,7 +481,7 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	// A ProviderOnly validator never fetches, so it gets no client.
 	var httpClient *http.Client
 	if !cfg.ProviderOnly {
-		httpClient, err = newHTTPClient(cfg.HTTPClient, cfg.AllowPrivateIP, cfg.CACertPath, cfg.AuthTokenFile)
+		httpClient, err = newHTTPClient(cfg.HTTPClient, cfg.AllowPrivateIP, cfg.CACertPath, cfg.AuthTokenFile, cfg.Redirects)
 		if err != nil {
 			return nil, err
 		}
@@ -468,7 +498,7 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	// jwkfetch.NewCache starts them, so on failure the fresh cancel runs before
 	// the error return below.
 	if len(v.algs) == 0 {
-		v.algs = slices.Clone(allowedAlgs)
+		v.algs = DefaultAlgs()
 	}
 	v.ctx, v.cancel = context.WithCancel(ctx)
 
@@ -613,6 +643,9 @@ func (c *Config) validateProviderOnly() error {
 func (c *Config) validateAcceptance() error {
 	if c.MaxRemainingLifetime < 0 {
 		return fmt.Errorf("authn: max remaining lifetime must not be negative: %s", c.MaxRemainingLifetime)
+	}
+	if c.Redirects != RedirectsNone && c.Redirects != RedirectsSameHost {
+		return fmt.Errorf("authn: redirects is not a known policy: %d", int(c.Redirects))
 	}
 	for i, alg := range c.Algs {
 		if !slices.Contains(allowedAlgs, alg) || slices.Contains(c.Algs[:i], alg) {
@@ -805,7 +838,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// to ctx; canceling v.ctx via Close stops them. Until a URL is registered
 	// the cache is running but idle.
 	//
-	// WithHTTPClient injects our body-capped, redirect-refusing client at
+	// WithHTTPClient injects our body-capped, redirect-policed client at
 	// the cache level: jwkfetch.Cache.Register builds its own per-resource
 	// httprc.Resource and falls back to jwkfetch.DefaultHTTPClient() for any
 	// option not supplied here, so this must be passed to NewCache (it is no
@@ -907,14 +940,13 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	return refreshErr
 }
 
-// errRedirectRefused is returned by the redirect-refusal CheckRedirect policy
-// installed below. http.ErrUseLastResponse is NOT an error condition — it
+// errRedirectRefused is returned by the refuse-all CheckRedirect policy that
+// RedirectsNone installs. http.ErrUseLastResponse is NOT an error condition — it
 // tells the http.Client to hand the 3xx response back to the caller — so using
 // it here made a refused redirect surface as a confusing downstream failure
 // (discovery reporting "returned status 302", JWKS a parse error) with no
 // mention of a redirect anywhere. Returning a real error fails the request
-// instead, which is the point: this package requires jwks_uri/Issuer to be
-// the endpoint itself, not something it redirects to.
+// instead.
 type errRedirectRefused struct {
 	target string
 }
@@ -923,10 +955,19 @@ func (e *errRedirectRefused) Error() string {
 	return fmt.Sprintf("authn: refused to follow redirect to %s (configure the final target directly)", e.target)
 }
 
-// refuseRedirects is the http.Client.CheckRedirect policy installed by
-// newHTTPClient for both the default and a supplied client.
+// refuseRedirects is the http.Client.CheckRedirect policy for RedirectsNone.
 func refuseRedirects(req *http.Request, _ []*http.Request) error {
 	return &errRedirectRefused{target: req.URL.String()}
+}
+
+// redirectPolicy returns the CheckRedirect for a RedirectPolicy. A redirect to
+// another host is always refused: a jwks_uri that 302s elsewhere should be
+// configured as its final target instead.
+func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error {
+	if p == RedirectsSameHost {
+		return networking.SameHostRedirectPolicy()
+	}
+	return refuseRedirects
 }
 
 // newHTTPClient returns base when non-nil, else a secure-by-default client
@@ -944,17 +985,19 @@ func refuseRedirects(req *http.Request, _ []*http.Request) error {
 // file on each request by networking) to outbound discovery/JWKS requests,
 // for an IdP whose own endpoints are gated. networking.Build() installs
 // SameHostRedirectPolicy whenever a token file is set, so the token is not
-// replayed to a different host — but the CheckRedirect override just below
-// replaces it with authn's stricter refuse-all anyway, so the two compose
-// correctly rather than conflicting: whichever runs, redirects are refused.
+// replayed to a different host — and the CheckRedirect override just below
+// replaces it with authn's redirect policy, so the token is never replayed to
+// a different host under either policy.
 //
-// For a SUPPLIED client, a nil CheckRedirect is replaced with the
-// redirect-refusing policy and a zero Timeout with defaultHTTPTimeout, so a
-// bare &http.Client{} cannot silently drop the redirect refusal or the fetch
-// bound. Explicit caller values for either field are preserved. The dial guard
-// and AuthTokenFile CANNOT be retrofitted onto a supplied client's transport,
-// though: see the Config.HTTPClient docs.
-func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authTokenFile string) (*http.Client, error) {
+// For a SUPPLIED client, a nil CheckRedirect is replaced with the policy that
+// redirects selects (same host by default) and a zero Timeout with
+// defaultHTTPTimeout, so a bare &http.Client{} cannot silently drop the
+// redirect policy or the fetch bound. Explicit caller values for either field
+// are preserved. The dial guard and AuthTokenFile CANNOT be retrofitted onto a
+// supplied client's transport, though: see the Config.HTTPClient docs.
+func newHTTPClient(
+	base *http.Client, allowPrivateIP bool, caCertPath, authTokenFile string, redirects RedirectPolicy,
+) (*http.Client, error) {
 	if base == nil {
 		built, err := networking.NewHttpClientBuilder().
 			WithPrivateIPs(allowPrivateIP).
@@ -966,10 +1009,7 @@ func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authToken
 		if err != nil {
 			return nil, fmt.Errorf("authn: failed to build HTTP client: %w", err)
 		}
-		// authn is stricter than networking's own redirect tolerance: refuse
-		// redirects outright, since a jwks_uri that 302s elsewhere should be
-		// configured as its final target instead.
-		built.CheckRedirect = refuseRedirects
+		built.CheckRedirect = redirectPolicy(redirects)
 		base = built
 	}
 	// A zero-value client has a nil Transport and would use
@@ -980,10 +1020,10 @@ func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authToken
 	}
 	capped := *base
 	capped.Transport = limitedTransport{base: rt}
-	// Enforce the redirect-refusal and timeout for a supplied client that
+	// Enforce the redirect policy and timeout for a supplied client that
 	// left them unset, preserving an explicit caller policy.
 	if capped.CheckRedirect == nil {
-		capped.CheckRedirect = refuseRedirects
+		capped.CheckRedirect = redirectPolicy(redirects)
 	}
 	if capped.Timeout == 0 {
 		capped.Timeout = defaultHTTPTimeout

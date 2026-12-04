@@ -34,9 +34,9 @@
 //   - The iss claim must equal Config.Issuer byte for byte.
 //   - Config needs Audiences. To skip the audience check, set
 //     AllowAnyAudience. An empty Audiences list alone is an error.
-//   - Only RS, PS and ES algorithms are accepted (256, 384 and 512). The
-//     algorithm none and the HMAC algorithms are refused. Config.Algs can
-//     narrow the list.
+//   - Only RS, PS and ES (256, 384 and 512) and EdDSA are accepted. EdDSA
+//     needs an Ed25519 key. The algorithm none and the HMAC algorithms are
+//     refused. Config.Algs can narrow the list.
 //   - RSA keys under 2048 bits are refused. A token with a crit header is
 //     refused.
 //   - The clock-skew tolerance is 60 seconds. The maximum is 2 minutes.
@@ -46,9 +46,12 @@
 //   - A token whose typ is an ID-JAG, Workload Authorization Grant, logout,
 //     security event, DPoP or token introspection type is refused with
 //     ReasonTokenKind.
-//   - The default HTTP client refuses private addresses and redirects. It
-//     stops after 15 seconds and reads at most 1 MiB. A client that you
-//     supply in Config.HTTPClient does not get the private-address check.
+//   - The default HTTP client refuses private addresses. It stops after 15
+//     seconds and reads at most 1 MiB. A client that you supply in
+//     Config.HTTPClient does not get the private-address check.
+//   - Discovery and JWKS fetches follow a redirect only when it keeps the
+//     host and port and stays on https when it started there, at most 10 of
+//     them. Set Config.Redirects to RedirectsNone to refuse every redirect.
 //   - Construction fails if discovery or the first JWKS fetch fails. With a
 //     KeyProvider, a failed fetch is not fatal. With ProviderOnly, nothing is
 //     fetched.
