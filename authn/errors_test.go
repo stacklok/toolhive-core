@@ -78,6 +78,20 @@ func TestPossiblyOpaque(t *testing.T) {
 			err:  &Error{Code: CodeInvalidToken, Reason: ReasonAudience},
 			want: false,
 		},
+		{
+			name: "JWT that fails strict JSON decoding is not possibly opaque",
+			err: &Error{
+				Code: CodeInvalidToken, Reason: ReasonMalformed, notOpaque: true,
+			},
+			want: false,
+		},
+		{
+			name: "wrapped JWT that fails strict JSON decoding is not possibly opaque",
+			err: fmt.Errorf("x: %w", &Error{
+				Code: CodeInvalidToken, Reason: ReasonMalformed, notOpaque: true,
+			}),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

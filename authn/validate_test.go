@@ -262,6 +262,20 @@ func sign(t *testing.T, spec mintSpec) string {
 	return signed
 }
 
+// signRaw signs the given header and payload bytes exactly as given: each
+// segment is base64url-encoded (no padding) without re-marshalling, so repeated
+// JSON names and invalid UTF-8 survive into the token. jwt.MapClaims cannot
+// represent such payloads, which is why tests that need them use this instead
+// of sign.
+func signRaw(t *testing.T, method jwt.SigningMethod, key any, header, payload []byte) string {
+	t.Helper()
+	signingString := base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload)
+	sig, err := method.Sign(signingString, key)
+	require.NoError(t, err)
+	return signingString + "." + base64.RawURLEncoding.EncodeToString(sig)
+}
+
 func defaultClaims(issuer string) jwt.MapClaims {
 	return jwt.MapClaims{
 		claimIss: issuer,
@@ -1237,6 +1251,248 @@ func TestMalformedTokens(t *testing.T) {
 			_, err := v.Validate(context.Background(), tt.token)
 			// PIN: CodeInvalidToken + ReasonMalformed (§8).
 			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.True(t, PossiblyOpaque(err), "not a JWT, so possibly opaque")
+		})
+	}
+}
+
+func TestStrictHeader(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+
+	hdr := func(format string, args ...any) []byte { return fmt.Appendf(nil, format, args...) }
+	tests := []struct {
+		name       string
+		header     []byte
+		wantOK     bool
+		wantReason Reason
+		wantOpaque bool
+	}{
+		{name: "kid twice", header: hdr(`{"alg":"RS256","kid":%q,"kid":%q}`, kid, kid), wantReason: ReasonMalformed},
+		{name: "alg twice, same value", header: hdr(`{"alg":"RS256","alg":"RS256","kid":%q}`, kid), wantReason: ReasonMalformed},
+		{name: "alg twice, none then RS256", header: hdr(`{"alg":"none","alg":"RS256","kid":%q}`, kid), wantReason: ReasonMalformed},
+		{name: "invalid UTF-8 in a string member", header: hdr("{\"alg\":\"RS256\",\"kid\":%q,\"typ\":\"\xff\"}", kid), wantReason: ReasonMalformed},
+		{name: "member Alg is an unknown member", header: hdr(`{"alg":"RS256","Alg":"none","kid":%q}`, kid), wantOK: true},
+		{name: "trailing data after the object", header: hdr(`{"alg":"RS256","kid":%q}x`, kid), wantReason: ReasonMalformed, wantOpaque: true},
+		// Only "Alg" is present, so the exact-name alg gate sees no alg.
+		{name: "capitalised Alg only", header: hdr(`{"Alg":"RS256","kid":%q}`, kid), wantReason: ReasonUnsupportedAlg},
+		{name: "lone surrogate escape in a string member", header: []byte(`{"alg":"RS256","kid":"` + kid + `","typ":"\ud800"}`), wantReason: ReasonMalformed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			token := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, tt.header, payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.wantOK {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.Equal(t, tt.wantOpaque, PossiblyOpaque(err))
+		})
+	}
+}
+
+// TestNonCanonicalHeaderBase64 pins that the header is decoded with the same
+// strict base64url as the verified parser, before the alg gate. The header
+// {"typ":"JWT"} is 13 bytes, so its raw base64url form is 18 characters
+// (length mod 4 == 2). Flipping the low bit of the last character sets one of
+// its four padding bits, which lax decoding ignores but strict decoding
+// refuses. The header has no alg, so the only way to get ReasonMalformed here
+// is the strict base64 check.
+func TestNonCanonicalHeaderBase64(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	header := []byte(`{"typ":"JWT"}`)
+	canonical := base64.RawURLEncoding.EncodeToString(header)
+	require.Equal(t, 2, len(canonical)%4, "header must encode to length mod 4 == 2")
+
+	last := strings.IndexByte(alphabet, canonical[len(canonical)-1])
+	require.GreaterOrEqual(t, last, 0)
+	altered := canonical[:len(canonical)-1] + string(alphabet[last^1])
+	require.NotEqual(t, canonical, altered)
+
+	// The test is only meaningful if strict rejects the altered segment and
+	// lax decodes it to the same bytes as the canonical header.
+	_, err = base64.RawURLEncoding.Strict().DecodeString(altered)
+	require.Error(t, err, "strict decoding must reject non-zero padding bits")
+	lax, err := base64.RawURLEncoding.DecodeString(altered)
+	require.NoError(t, err)
+	require.Equal(t, header, lax)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+	signed := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, fmt.Appendf(nil, `{"alg":%q,"kid":%q}`, testAlgRS256, kid), payload)
+	_, payloadAndSig, _ := strings.Cut(signed, ".")
+	token := altered + "." + payloadAndSig
+
+	_, err = v.Validate(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.True(t, PossiblyOpaque(err), "a header that fails strict base64 is not JWT-shaped")
+}
+
+func TestStrictPayload(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	header := fmt.Appendf(nil, `{"alg":%q,"kid":%q,"typ":"JWT"}`, testAlgRS256, kid)
+
+	// basePayload is the default claims as JSON, without its closing brace, so
+	// a row can splice extra members on the end. Each row's extra member is
+	// appended after the real claims.
+	basePayload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+	withMembers := func(extra string) []byte {
+		return []byte(string(basePayload[:len(basePayload)-1]) + "," + extra + "}")
+	}
+
+	tests := []struct {
+		name       string
+		header     []byte
+		payload    []byte
+		method     jwt.SigningMethod
+		key        any
+		wantOK     bool
+		wantReason Reason
+		wantOpaque bool
+	}{
+		{
+			name:       "sub twice",
+			header:     header,
+			payload:    withMembers(`"sub":"bob"`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "act.sub twice",
+			header:     header,
+			payload:    withMembers(`"act":{"sub":"a","sub":"b"}`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "invalid UTF-8 in a string claim",
+			header:     header,
+			payload:    withMembers("\"name\":\"\xff\""),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "lone surrogate escape in a string claim",
+			header:     header,
+			payload:    withMembers(`"name":"\ud800"`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "trailing data after the payload object",
+			header:     header,
+			payload:    []byte(string(basePayload) + " x"),
+			wantReason: ReasonMalformed,
+			wantOpaque: true,
+		},
+		{
+			// The alg gate runs first, so the repeated sub is never examined.
+			name:       "disallowed alg with a repeated sub",
+			header:     []byte(`{"alg":"HS256","typ":"JWT"}`),
+			payload:    withMembers(`"sub":"bob"`),
+			method:     jwt.SigningMethodHS256,
+			key:        []byte("unused-test-secret"),
+			wantReason: ReasonUnsupportedAlg,
+		},
+		{
+			name:    "valid nested act without repeats",
+			header:  header,
+			payload: withMembers(`"act":{"sub":"agent-1"}`),
+			wantOK:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			method, key := jwt.SigningMethod(jwt.SigningMethodRS256), any(rsaKey.priv)
+			if tt.method != nil {
+				method, key = tt.method, tt.key
+			}
+			token := signRaw(t, method, key, tt.header, tt.payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.wantOK {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.Equal(t, tt.wantOpaque, PossiblyOpaque(err))
+		})
+	}
+}
+
+func TestSignRawRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+
+	// Field order gives the canonical member order: alg, kid, typ.
+	type jwsHeader struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+		Typ string `json:"typ,omitempty"`
+	}
+
+	tests := []struct {
+		name   string
+		header jwsHeader
+	}{
+		{name: "alg and kid", header: jwsHeader{Alg: testAlgRS256, Kid: kid}},
+		{name: "alg, kid and typ", header: jwsHeader{Alg: testAlgRS256, Kid: kid, Typ: "JWT"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			header, err := json.Marshal(tt.header)
+			require.NoError(t, err)
+
+			claims := defaultClaims(js.srv.URL)
+			claims["act"] = map[string]any{claimSub: "agent-1"}
+			payload, err := json.Marshal(claims)
+			require.NoError(t, err)
+
+			token := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, header, payload)
+			p, err := v.Validate(context.Background(), token)
+			require.NoError(t, err)
+			assert.Equal(t, testSubject, p.Subject)
 		})
 	}
 }

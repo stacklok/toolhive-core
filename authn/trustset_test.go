@@ -6,12 +6,15 @@ package authn
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -137,14 +140,82 @@ func TestTrustSetPerTrustPolicy(t *testing.T) {
 	}
 }
 
+func TestTrustSetStrictHeader(t *testing.T) {
+	t.Parallel()
+
+	a := newTSIssuer(t)
+	s := newSet(t, []Trust{a.trust("a")})
+	payload, err := json.Marshal(defaultClaims(a.url()))
+	require.NoError(t, err)
+	header := []byte(`{"alg":"RS256","kid":"k1","kid":"k1"}`)
+
+	token := signRaw(t, jwt.SigningMethodRS256, a.key.priv, header, payload)
+	_, err = s.Verify(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.False(t, PossiblyOpaque(err), "a repeated header member is JWT-shaped")
+}
+
+// TestTrustSetStrictPayload checks that a payload the strict check refuses is
+// refused before routing. Two trusts are installed, so a repeated `iss` would
+// route to one of them if the peek read it. None of the rows is routed: the
+// error is ReasonMalformed, not ReasonUnknownIssuer, and no JWKS server is
+// contacted.
+func TestTrustSetStrictPayload(t *testing.T) {
+	t.Parallel()
+
+	a, b := newTSIssuer(t), newTSIssuer(t)
+	s := newSet(t, []Trust{a.trust("a"), b.trust("b")})
+	a.js.settle(t)
+	b.js.settle(t)
+	ctx := context.Background()
+
+	// A control: a well-formed token from a verifies, so the rows below fail
+	// on their payload and not on the signing path.
+	_, err := s.Verify(ctx, a.mint(t))
+	require.NoError(t, err)
+
+	header := []byte(`{"alg":"RS256","kid":"k1"}`)
+	signPayload := func(payload string) string {
+		return signRaw(t, jwt.SigningMethodRS256, a.key.priv, header, []byte(payload))
+	}
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{"iss A then iss B", fmt.Sprintf(`{%q:%q,%q:%q}`, claimIss, a.url(), claimIss, b.url())},
+		{"iss B then iss A", fmt.Sprintf(`{%q:%q,%q:%q}`, claimIss, b.url(), claimIss, a.url())},
+		{"sub twice", fmt.Sprintf(`{%q:%q,%q:"x",%q:"y"}`, claimIss, a.url(), claimSub, claimSub)},
+		{"invalid UTF-8 in a string claim", fmt.Sprintf(`{%q:%q,%q:"`, claimIss, a.url(), claimSub) + "\xff" + `"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			token := signPayload(tt.payload)
+			// The routing peek itself refuses the token: it yields no issuer
+			// to route on. Verify alone cannot show this, because a routed
+			// validator refuses the same payload with the same error.
+			iss, peekErr := unverifiedIssuer(token)
+			requireAuthnError(t, peekErr, CodeInvalidToken, ReasonMalformed)
+			assert.Empty(t, iss)
+
+			before := a.js.hits.Load() + b.js.hits.Load()
+			_, err := s.Verify(ctx, token)
+			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.False(t, PossiblyOpaque(err), "a repeated name or invalid UTF-8 is JWT-shaped")
+			assert.Equal(t, before, a.js.hits.Load()+b.js.hits.Load(),
+				"a refused payload is not routed, so no JWKS server is contacted")
+		})
+	}
+}
+
 func TestTrustSetUnroutableTokens(t *testing.T) {
 	t.Parallel()
 
 	a := newTSIssuer(t)
 	s := newSet(t, []Trust{a.trust("a")})
-	payload := func(json string) string {
+	payload := func(body string) string {
 		enc := base64.RawURLEncoding
-		return enc.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`)) + "." + enc.EncodeToString([]byte(json)) + ".sig"
+		return enc.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`)) + "." + enc.EncodeToString([]byte(body)) + ".sig"
 	}
 	tests := []struct {
 		name  string

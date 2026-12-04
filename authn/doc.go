@@ -52,6 +52,22 @@
 //   - MaxTokenLifetime and MaxJWKSStaleness are off. Turn them on if you need
 //     them. MaxJWKSStaleness turns an issuer outage into CodeUnavailable.
 //
+// # Strict decoding
+//
+// The header and the payload are decoded strictly, with no option to change
+// that. A token is refused as ReasonMalformed if either segment has a member
+// name that repeats at any depth, invalid UTF-8, or a lone surrogate escape
+// such as \ud800.
+//
+// RFC 7515 Section 4 lets a parser reject repeated header names or keep the
+// last one. This package rejects them, as I-JSON (RFC 7493) does, and applies
+// the same rule to the payload. Every parser that reads the signed token then
+// sees the same values.
+//
+// PossiblyOpaque reports false for such a token. The token is a JWT, not an
+// opaque token. Introspecting it would let the issuer's own parser decide
+// which repeated value it meant.
+//
 // # What the caller must still do
 //
 // A valid token is not yet an allowed request. You must still do these things.

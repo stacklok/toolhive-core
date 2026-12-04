@@ -250,14 +250,22 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 	// allowlist BEFORE any key material is touched (RFC 8725 §3.1). This is a
 	// structural check so mapParseError never has to guess at a message; the
 	// result is only used for the gate, never trusted — golang-jwt re-parses
-	// and enforces the same allowlist on the verified path below.
-	alg, malformedErr := unverifiedAlg(token)
-	if malformedErr != nil {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: malformedErr}
+	// and enforces the same allowlist on the verified path below. The same step
+	// refuses a header that is not strict JSON, so the gate and the parser see
+	// one reading of the header.
+	alg, hdrErr := unverifiedAlg(token)
+	if hdrErr != nil {
+		return nil, nil, hdrErr
 	}
 	if !slices.Contains(v.algs, alg) {
 		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
 			err: fmt.Errorf("alg %q is not in the allow-list", alg)}
+	}
+
+	// The payload gets the same strict check as the header, after the gate so
+	// a disallowed alg keeps its own reason. The decoded bytes are not used here.
+	if _, payErr := unverifiedPayload(token); payErr != nil {
+		return nil, nil, payErr
 	}
 
 	parser := jwt.NewParser(v.parserOptions(now)...)
@@ -362,33 +370,93 @@ func (v *Validator) parserOptions(now time.Time) []jwt.ParserOption {
 	return opts
 }
 
-// unverifiedAlg extracts the alg from a token's UNVERIFIED header, used only
-// for the pre-keyfunc alg gate. The result is never trusted for verification.
+// unverifiedAlg checks a token's UNVERIFIED header and extracts its alg, used
+// only for the pre-keyfunc alg gate. The result is never trusted for
+// verification.
 //
-// The header segment is decoded directly rather than via ParseUnverified
-// because ParseUnverified itself rejects a token whose header carries no alg
+// The checks are, in order: three dot-separated segments; a header segment in
+// strict base64url, as the verified parser requires; a header that is exactly
+// one JSON value under checkStrictJSON, so a repeated member name, invalid
+// UTF-8 or trailing data is refused; and a JSON object. The alg member is read
+// by exact name, so a member such as "Alg" or "ALG" is an unknown member and
+// never stands in for "alg".
+//
+// The header is decoded directly rather than via ParseUnverified because
+// ParseUnverified itself rejects a token whose header carries no alg
 // ("signing method (alg) is unspecified"), which would mislabel a missing alg
 // as ReasonMalformed. Returning "" for a missing alg lets the allowlist check
 // in Validate map it to ReasonUnsupportedAlg, matching the errors.go contract
-// (missing/none/off-list alg is unsupported_alg). A non-nil error here means
-// the token is not a structurally valid 3-segment JWT — wrong segment count,
-// bad base64url, or non-JSON header — which Validate maps to ReasonMalformed.
-func unverifiedAlg(token string) (string, error) {
+// (missing/none/off-list alg is unsupported_alg). A non-nil *Error here means
+// the token is not a structurally valid 3-segment JWT, or its header is not
+// strict JSON, or its alg is not a string. It has CodeInvalidToken and
+// ReasonMalformed. Its PossiblyOpaque is false when the header is JSON that
+// encoding/json accepts but the strict check refuses, because only a JWT
+// carries such a header, and true otherwise.
+func unverifiedAlg(token string) (string, *Error) {
+	malformed := func(err error) *Error {
+		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
+	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return "", fmt.Errorf("token contains an invalid number of segments: %d", len(parts))
+		return "", malformed(fmt.Errorf("token contains an invalid number of segments: %d", len(parts)))
 	}
-	hdr, err := jwt.NewParser().DecodeSegment(parts[0])
+	hdr, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(parts[0])
 	if err != nil {
-		return "", fmt.Errorf("failed to decode header segment: %w", err)
+		return "", malformed(fmt.Errorf("failed to decode header segment: %w", err))
 	}
-	var header struct {
-		Alg string `json:"alg"`
+	if jwtShaped, err := checkStrictJSON(hdr); err != nil {
+		e := malformed(fmt.Errorf("failed to parse header JSON: %w", err))
+		e.notOpaque = jwtShaped
+		return "", e
 	}
+	var header map[string]json.RawMessage
 	if err := json.Unmarshal(hdr, &header); err != nil {
-		return "", fmt.Errorf("failed to parse header JSON: %w", err)
+		return "", malformed(fmt.Errorf("failed to parse header JSON: %w", err))
 	}
-	return header.Alg, nil
+	rawAlg, ok := header["alg"]
+	if !ok {
+		return "", nil
+	}
+	var alg string
+	if err := json.Unmarshal(rawAlg, &alg); err != nil {
+		return "", malformed(fmt.Errorf("failed to parse header JSON: %w", err))
+	}
+	return alg, nil
+}
+
+// unverifiedPayload returns the decoded payload segment of token after the
+// same strict checks the header gets. It is the payload twin of unverifiedAlg
+// and runs before any key material is touched. The checks are: three
+// dot-separated segments; a payload segment in strict base64url, as the
+// verified parser requires; and a payload that is exactly one JSON value under
+// checkStrictJSON, so a repeated member name at any depth, invalid UTF-8, a
+// lone surrogate escape or trailing data is refused. The returned bytes are the
+// payload as sent, not a re-encoding.
+//
+// Once both segments pass, golang-jwt's last-wins decode cannot see a repeated
+// name, so the verified parse and this check read the same values.
+//
+// The error has CodeInvalidToken and ReasonMalformed. Its PossiblyOpaque is
+// false when the payload is JSON that encoding/json accepts but the strict
+// check refuses, and true otherwise.
+func unverifiedPayload(token string) ([]byte, *Error) {
+	malformed := func(err error) *Error {
+		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
+	}
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, malformed(fmt.Errorf("token contains an invalid number of segments: %d", len(parts)))
+	}
+	payload, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(parts[1])
+	if err != nil {
+		return nil, malformed(fmt.Errorf("failed to decode payload segment: %w", err))
+	}
+	if jwtShaped, err := checkStrictJSON(payload); err != nil {
+		e := malformed(fmt.Errorf("failed to parse payload JSON: %w", err))
+		e.notOpaque = jwtShaped
+		return nil, e
+	}
+	return payload, nil
 }
 
 // mapParseError converts a golang-jwt error into the package's *Error. A

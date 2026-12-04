@@ -83,6 +83,11 @@ const (
 	// 7662 introspection — use PossiblyOpaque to ask that, rather than
 	// comparing Code and Reason by hand; the Reason taxonomy may grow.
 	//
+	// The opaque-token meaning does not hold for a token that is a JWT but
+	// fails strict JSON decoding (repeated member names, invalid UTF-8, lone
+	// surrogates). That token is still ReasonMalformed, and PossiblyOpaque
+	// reports false for it.
+	//
 	// That opaque-token meaning applies ONLY to Validate. ParseBearer also
 	// returns ReasonMalformed, but with Code == CodeInvalidRequest (400): a
 	// malformed Authorization header is a broken request, not a
@@ -201,12 +206,13 @@ const (
 // As a special case, a Validate failure with Code == CodeInvalidToken &&
 // Reason == ReasonMalformed means the token could not be parsed as a JWT at
 // all, and so may be an opaque token worth validating via RFC 7662
-// introspection — ToolHive layers that introspection above Validate. Use
-// PossiblyOpaque to ask this rather than comparing Code and Reason by hand:
-// it is the stable API, and the Reason taxonomy may grow. The contract is
-// specific to Validate: ParseBearer reports a malformed header as
-// CodeInvalidRequest + ReasonMalformed (400, broken request), which
-// PossiblyOpaque correctly reports as false.
+// introspection — ToolHive layers that introspection above Validate. That
+// pair is necessary but not sufficient: a JWT that fails strict JSON decoding
+// is also CodeInvalidToken + ReasonMalformed, and is not possibly opaque.
+// PossiblyOpaque is the only reliable test, and it is the stable API: the
+// Reason taxonomy may grow. The contract is specific to Validate: ParseBearer
+// reports a malformed header as CodeInvalidRequest + ReasonMalformed (400,
+// broken request), which PossiblyOpaque correctly reports as false.
 type Error struct {
 	// Code is the coarse, client-safe OAuth2 error code.
 	Code Code
@@ -218,6 +224,10 @@ type Error struct {
 	retryAfter time.Duration
 	// scopes are the scopes a CodeInsufficientScope error requires.
 	scopes []string
+	// notOpaque is set when the token is a JWT (three segments, strict
+	// base64url, JSON that encoding/json accepts) that fails strict JSON
+	// decoding; PossiblyOpaque reports false for it.
+	notOpaque bool
 }
 
 // RetryAfter returns how long a client should wait before retrying. It is
@@ -288,14 +298,20 @@ func (e *Error) Unwrap() error {
 	return e.err
 }
 
-// PossiblyOpaque reports whether err indicates the token could not be parsed as a
-// JWT at all, and so may be an opaque token worth validating via RFC 7662
+// PossiblyOpaque reports whether err indicates the token could not be parsed
+// as a JWT at all, and so may be an opaque token worth validating via RFC 7662
 // introspection.
 //
 // It is true only for a Validate failure (Code == CodeInvalidToken) with
 // Reason == ReasonMalformed; ParseBearer's CodeInvalidRequest failures are a
 // broken request, not a possibly-opaque token, and report false. A nil err
 // also reports false.
+//
+// A token whose segments are a JWT, but whose header or payload repeats a
+// member name, contains invalid UTF-8 or has a lone surrogate escape, is
+// ReasonMalformed yet reports false. A JWT is not an opaque token:
+// introspecting it would let the issuer's own parser settle which repeated
+// value it meant.
 //
 // Verified parity note: a token that is three base64url segments whose header
 // decodes to JSON without an "alg" member yields ReasonUnsupportedAlg, not
@@ -306,6 +322,9 @@ func (e *Error) Unwrap() error {
 func PossiblyOpaque(err error) bool {
 	var authnErr *Error
 	if !errors.As(err, &authnErr) {
+		return false
+	}
+	if authnErr.notOpaque {
 		return false
 	}
 	return authnErr.Code == CodeInvalidToken && authnErr.Reason == ReasonMalformed
