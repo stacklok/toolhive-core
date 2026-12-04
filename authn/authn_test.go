@@ -1047,7 +1047,9 @@ func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 // because it sets process environment variables.
 func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://egress-proxy.example:3128")
+	// Clear both spellings: an empty NO_PROXY falls through to no_proxy.
 	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
 
 	client, err := newHTTPClient(nil, false, "", "")
 	require.NoError(t, err)
