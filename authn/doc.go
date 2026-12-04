@@ -40,9 +40,12 @@
 //   - RSA keys under 2048 bits are refused. A token with a crit header is
 //     refused.
 //   - The clock-skew tolerance is 60 seconds. The maximum is 2 minutes.
-//   - A token with a cnf claim is refused. Set AllowCNF to accept it.
-//   - A token whose typ is an ID-JAG, logout, security event, DPoP or token
-//     introspection type is refused with ReasonTokenKind.
+//   - A token with a cnf claim is refused. Set AllowCNF to accept it; the
+//     token is then treated as a bearer token and its key binding (DPoP or
+//     mTLS) is not checked.
+//   - A token whose typ is an ID-JAG, Workload Authorization Grant, logout,
+//     security event, DPoP or token introspection type is refused with
+//     ReasonTokenKind.
 //   - The default HTTP client refuses private addresses and redirects. It
 //     stops after 15 seconds and reads at most 1 MiB. A client that you
 //     supply in Config.HTTPClient does not get the private-address check.
