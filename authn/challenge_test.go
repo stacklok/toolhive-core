@@ -73,6 +73,9 @@ func TestChallengeHeaderGolden(t *testing.T) {
 		// toolhive is the header ToolHive's incoming validator builds, up to
 		// and including error="...". Empty when ToolHive differs on purpose.
 		toolhive string
+		// toolhiveExtends is ToolHive's header when it carries more than the
+		// golden one: the golden header must be a prefix of it.
+		toolhiveExtends string
 	}{
 		{
 			name:      "G1 invalid token with metadata",
@@ -89,8 +92,8 @@ func TestChallengeHeaderGolden(t *testing.T) {
 			// to the required scopes, because ToolHive's validator has no
 			// insufficient_scope path. ToolHive's vMCP scope challenge uses a
 			// different parameter order, which carries no meaning (RFC 9110
-			// §11.2). G5 deliberately differs: ToolHive sends invalid_request for
-			// a missing token.
+			// §11.2). For a missing token ToolHive also sends error="invalid_request"
+			// and an error_description; G5 is ToolHive's header without them.
 			toolhive: `Bearer realm="https://auth.example.com/realms/mcp", ` +
 				`resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", ` +
 				`scope="openid profile", error="invalid_token"`,
@@ -126,10 +129,34 @@ func TestChallengeHeaderGolden(t *testing.T) {
 				`error="insufficient_scope"`,
 		},
 		{
-			// Deliberately differs from ToolHive, which sends invalid_request here.
+			// The configured scope is sent, as the MCP authorization specification
+			// asks; error and error_description are not (RFC 6750 §3.1).
 			name:      "G5 missing credentials",
 			challenge: chGoldenChallenge(),
 			err:       chMissingCredsErr(t),
+			want: `Bearer realm="https://auth.example.com/realms/mcp", ` +
+				`resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", ` +
+				`scope="openid profile"`,
+			// ToolHive's header for a missing token starts with G5 and goes on
+			// with error="invalid_request".
+			toolhiveExtends: `Bearer realm="https://auth.example.com/realms/mcp", ` +
+				`resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp", ` +
+				`scope="openid profile", error="invalid_request"`,
+		},
+		{
+			name:      "G5 missing credentials without configured scopes",
+			challenge: Challenge{Realm: chRealm, ResourceURL: chGoldenChallenge().ResourceURL},
+			err:       chMissingCredsErr(t),
+			want: `Bearer realm="https://auth.example.com/realms/mcp", ` +
+				`resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
+		},
+		{
+			name: "G5 missing credentials with an invalid scope drops scope",
+			challenge: Challenge{
+				Realm: chRealm, ResourceURL: chGoldenChallenge().ResourceURL,
+				Scopes: []string{testScopeOpenID, "bad scope"},
+			},
+			err: chMissingCredsErr(t),
 			want: `Bearer realm="https://auth.example.com/realms/mcp", ` +
 				`resource_metadata="https://mcp.example.com/.well-known/oauth-protected-resource/mcp"`,
 		},
@@ -145,6 +172,10 @@ func TestChallengeHeaderGolden(t *testing.T) {
 			t.Parallel()
 			got := tc.challenge.Header(tc.err)
 			assert.Equal(t, tc.want, got)
+			if tc.toolhiveExtends != "" {
+				assert.True(t, strings.HasPrefix(tc.toolhiveExtends, got),
+					"ToolHive's %q does not start with header %q", tc.toolhiveExtends, got)
+			}
 			if tc.toolhive != "" {
 				assert.True(t, strings.HasPrefix(got, tc.toolhive),
 					"header %q does not start with ToolHive's %q", got, tc.toolhive)
@@ -368,7 +399,7 @@ func TestChallengeWriteError(t *testing.T) {
 			name:       "401 missing credentials has no body",
 			err:        chMissingCredsErr(t),
 			status:     http.StatusUnauthorized,
-			wantHeader: `Bearer realm="r"`,
+			wantHeader: `Bearer realm="r", scope="openid"`,
 			// ParseBearer("") is CodeInvalidRequest but must still answer 401.
 			wantNoHeader: []string{hdrContentType, "Retry-After"},
 		},

@@ -42,10 +42,12 @@ type Challenge struct {
 	// does a value that is not an http or https URL with a host or that has a
 	// fragment. A path of "/" is treated as empty and a query is kept.
 	ResourceURL string
-	// Scopes is sent as the scope parameter of invalid_request and
-	// invalid_token challenges. It is left out when empty or when any entry is
-	// not an RFC 6749 §3.3 scope-token. An insufficient_scope challenge uses
-	// the scopes the error requires instead.
+	// Scopes is sent as the scope parameter of missing-credentials,
+	// invalid_request and invalid_token challenges. The MCP authorization
+	// specification asks for it on the first 401, so a client can choose the
+	// scopes to request. It is left out when empty or when any entry is not an
+	// RFC 6749 §3.3 scope-token. An insufficient_scope challenge uses the
+	// scopes the error requires instead.
 	Scopes []string
 }
 
@@ -53,8 +55,9 @@ type Challenge struct {
 // challenge applies. err may wrap an *Error.
 //
 // The result depends on the *Error:
-//   - Missing credentials (see (*Error).MissingCredentials): only realm and
-//     resource_metadata, with no error, error_description or scope.
+//   - Missing credentials (see (*Error).MissingCredentials): realm,
+//     resource_metadata and scope only, with no error, error_description or
+//     reason (RFC 6750 §3.1).
 //   - CodeUnavailable: "", because a 503 carries no challenge.
 //   - Otherwise: realm, resource_metadata, scope, error, error_description and
 //     reason, in that order. The error is invalid_request, invalid_token or
@@ -70,15 +73,15 @@ func (c Challenge) Header(err error) string {
 	}
 
 	params := c.baseParams()
+	scopes := c.Scopes
+	if ae.Code == CodeInsufficientScope && !ae.MissingCredentials() {
+		scopes = ae.RequiredScopes()
+	}
+	if scope, ok := joinScopes(scopes); ok {
+		params = append(params, param("scope", scope))
+	}
 	if !ae.MissingCredentials() {
 		code, desc := wireError(ae.Code)
-		scopes := c.Scopes
-		if ae.Code == CodeInsufficientScope {
-			scopes = ae.RequiredScopes()
-		}
-		if scope, ok := joinScopes(scopes); ok {
-			params = append(params, param("scope", scope))
-		}
 		params = append(params, param("error", code), param("error_description", desc))
 		if reason := wireReason(ae.Reason); reason != "" {
 			params = append(params, param("reason", reason))
@@ -94,7 +97,8 @@ func (c Challenge) Header(err error) string {
 // WriteError writes the error response for err. The status is
 // (*Error).HTTPStatus and every response carries Cache-Control: no-store.
 //
-//   - Missing credentials: 401 with the bare challenge and no body.
+//   - Missing credentials: 401 with the Header challenge, which has no error
+//     parameter, and no body.
 //   - CodeUnavailable: 503 with Retry-After in whole seconds, rounded up and at
 //     least 1, no WWW-Authenticate header and no body.
 //   - An err that is not an *Error: 500 with no challenge and no body.
