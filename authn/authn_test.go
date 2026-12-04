@@ -1063,6 +1063,35 @@ func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	assert.NotNil(t, transport.DialContext, "the dial guard must be installed by default")
 }
 
+// TestDefaultClientHonoursProxyEnv pins that authn's default discovery/JWKS
+// client follows HTTPS_PROXY, so a resource server behind an egress proxy can
+// fetch keys without supplying its own client. It cannot run in parallel
+// because it sets process environment variables.
+func TestDefaultClientHonoursProxyEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://egress-proxy.example:3128")
+	// Clear both spellings: an empty NO_PROXY falls through to no_proxy.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	client, err := newHTTPClient(nil, false, "", "", RedirectsSameHost)
+	require.NoError(t, err)
+	capped, ok := client.Transport.(limitedTransport)
+	require.True(t, ok)
+	validating, ok := capped.base.(*networking.ValidatingTransport)
+	require.True(t, ok)
+	transport, ok := validating.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.NotNil(t, transport.Proxy, "the default client must honour proxy environment variables")
+
+	// A public IP literal, so the private-IP pre-flight check needs no DNS.
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://93.184.215.14/jwks.json", nil)
+	require.NoError(t, err)
+	proxyURL, err := transport.Proxy(req)
+	require.NoError(t, err)
+	require.NotNil(t, proxyURL, "a JWKS fetch must be routed through HTTPS_PROXY")
+	assert.Equal(t, "http://egress-proxy.example:3128", proxyURL.String())
+}
+
 // TestFailedConstructionDoesNotLeakGoroutines pins a property a consumer depends
 // on: NewValidator cancels its lifetime context before returning an error, so a
 // caller that retries construction in a loop — the recommended way to tolerate an
