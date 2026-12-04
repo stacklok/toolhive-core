@@ -122,7 +122,13 @@ func (g *guardedProxy) proxy(req *http.Request) (*url.URL, error) {
 	return proxyURL, nil
 }
 
+// isProxyAddr reports whether addr is a configured proxy's address. Host
+// names compare case-insensitively: http.Transport dials an ASCII host with
+// its case unchanged, while proxyAddrs holds lower-cased keys.
 func (g *guardedProxy) isProxyAddr(addr string) bool {
+	if host, port, err := net.SplitHostPort(addr); err == nil {
+		addr = net.JoinHostPort(strings.ToLower(host), port)
+	}
 	_, ok := g.proxyAddrs[addr]
 	return ok
 }

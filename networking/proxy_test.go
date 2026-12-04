@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -318,6 +319,14 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 		{
 			name:        "guard on: public target goes through private proxy",
 			env:         func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:      "http://" + publicTestIP + "/jwks.json",
+			wantProxied: true,
+		},
+		{
+			name: "guard on: mixed-case proxy hostname is still exempt from the dial guard",
+			env: func(p string) mapEnv {
+				return mapEnv{envHTTPProxy: strings.Replace(p, "127.0.0.1", "LocalHost", 1)}
+			},
 			target:      "http://" + publicTestIP + "/jwks.json",
 			wantProxied: true,
 		},
