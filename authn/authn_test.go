@@ -427,23 +427,44 @@ func TestValidatorCloseIdempotentAndConcurrent(t *testing.T) {
 func TestDefaultHTTPClientRefusesRedirects(t *testing.T) {
 	t.Parallel()
 
-	srv := newDiscoveryOnlyServer(t)
-	cfg := validConfig()
-	cfg.Issuer = srv.URL
-	cfg.InsecureAllowHTTP = true
-	cfg.AllowPrivateIP = true
-	v, err := NewValidator(context.Background(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(v.Close)
+	newV := func(t *testing.T, policy RedirectPolicy) *Validator {
+		t.Helper()
+		srv := newDiscoveryOnlyServer(t)
+		cfg := validConfig()
+		cfg.Issuer = srv.URL
+		cfg.InsecureAllowHTTP = true
+		cfg.AllowPrivateIP = true
+		cfg.Redirects = policy
+		v, err := NewValidator(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+		return v
+	}
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks.json", nil)
-	require.NoError(t, err)
-	err = v.httpClient.CheckRedirect(req, nil)
-	require.Error(t, err)
-	var refused *errRedirectRefused
-	assert.ErrorAs(t, err, &refused, "a refused redirect must be a real error, not http.ErrUseLastResponse")
-	assert.Contains(t, err.Error(), req.URL.String(), "the refused target must be named in the error")
-	assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	t.Run("RedirectsNone refuses with a real error", func(t *testing.T) {
+		t.Parallel()
+		v := newV(t, RedirectsNone)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks.json", nil)
+		require.NoError(t, err)
+		err = v.httpClient.CheckRedirect(req, nil)
+		require.Error(t, err)
+		var refused *errRedirectRefused
+		assert.ErrorAs(t, err, &refused, "a refused redirect must be a real error, not http.ErrUseLastResponse")
+		assert.Contains(t, err.Error(), req.URL.String(), "the refused target must be named in the error")
+		assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	})
+
+	t.Run("default refuses another host", func(t *testing.T) {
+		t.Parallel()
+		v := newV(t, RedirectsSameHost)
+		orig, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks", nil)
+		require.NoError(t, err)
+		next, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://evil.example.com/jwks", nil)
+		require.NoError(t, err)
+		err = v.httpClient.CheckRedirect(next, []*http.Request{orig})
+		require.ErrorIs(t, err, networking.ErrRedirectRefused)
+		assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	})
 }
 
 // TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout covers FIX 2: a
@@ -463,6 +484,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		cfg.InsecureAllowHTTP = true
 		cfg.AllowPrivateIP = true
 		cfg.HTTPClient = &http.Client{} // nil CheckRedirect, zero Timeout
+		cfg.Redirects = RedirectsNone
 		v, err := NewValidator(context.Background(), cfg)
 		require.NoError(t, err)
 		t.Cleanup(v.Close)
@@ -504,7 +526,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		t.Cleanup(redirector.Close)
 
 		// The bare supplied client must get the redirect-refusal policy applied.
-		client, err := newHTTPClient(&http.Client{}, false, "", "") // nil CheckRedirect, zero Timeout
+		client, err := newHTTPClient(&http.Client{}, false, "", "", RedirectsNone) // nil CheckRedirect, zero Timeout
 		require.NoError(t, err)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, redirector.URL+"/jwks.json", nil)
 		require.NoError(t, err)
@@ -1026,7 +1048,7 @@ func TestDisableLeewayValidation(t *testing.T) {
 func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	t.Parallel()
 
-	client, err := newHTTPClient(nil, false, "", "")
+	client, err := newHTTPClient(nil, false, "", "", RedirectsNone)
 	require.NoError(t, err)
 	// The default chain is limitedTransport (authn's body cap) ->
 	// networking.ValidatingTransport -> *http.Transport. Unwrap to the bottom.
