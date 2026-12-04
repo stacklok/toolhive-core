@@ -6,6 +6,7 @@ package networking
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -44,6 +45,10 @@ const (
 	testPrivateProxyURL = "http://10.0.0.5:3128"
 	testIdPHost         = "idp.example"
 	testPrivateTarget   = "http://10.1.2.3/jwks.json"
+	testPrivateIP       = "10.1.2.3"
+	testPrivateIP2      = "10.0.0.1"
+	testPunycodeHost    = "xn--bcher-kva.example"
+	testProxyAddr       = "proxy.example:3128"
 	testHTTPProxyVal    = "http://h.example:3128"
 	testHTTPSProxyVal   = "http://s.example:3128"
 )
@@ -110,7 +115,14 @@ func TestProxyConfigFromEnv(t *testing.T) {
 	}
 }
 
-func TestProxyDialAddr(t *testing.T) {
+func mustDialAddr(t *testing.T, u *url.URL) string {
+	t.Helper()
+	addr, err := dialAddr(u)
+	require.NoError(t, err)
+	return addr
+}
+
+func TestDialAddr(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
@@ -121,9 +133,12 @@ func TestProxyDialAddr(t *testing.T) {
 		{proxy: testHTTPSProxyURL, want: "proxy.example:443"},
 		{proxy: "socks5://proxy.example", want: "proxy.example:1080"},
 		{proxy: "socks5h://proxy.example", want: "proxy.example:1080"},
-		{proxy: "http://proxy.example:3128", want: "proxy.example:3128"},
+		{proxy: "http://proxy.example:3128", want: testProxyAddr},
 		{proxy: testPrivateProxyURL, want: "10.0.0.5:3128"},
 		{proxy: "http://[fd00::1]:3128", want: "[fd00::1]:3128"},
+		{proxy: "http://Proxy.Example:3128", want: testProxyAddr},
+		{proxy: "https://ｌｏｃａｌｈｏｓｔ:3129", want: "localhost:3129"},
+		{proxy: "http://Bücher.example", want: "xn--bcher-kva.example:80"},
 	}
 
 	for _, tt := range tests {
@@ -131,7 +146,38 @@ func TestProxyDialAddr(t *testing.T) {
 			t.Parallel()
 			u, err := url.Parse(tt.proxy)
 			require.NoError(t, err)
-			assert.Equal(t, tt.want, proxyDialAddr(u))
+			assert.Equal(t, tt.want, mustDialAddr(t, u))
+		})
+	}
+}
+
+func TestCanonicalHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		host    string
+		want    string
+		wantErr bool
+	}{
+		{host: testIdPHost, want: testIdPHost},
+		{host: "IdP.Example", want: "idp.example"},
+		{host: testPrivateIP2, want: testPrivateIP2},
+		{host: "ｌｏｃａｌｈｏｓｔ", want: "localhost"},
+		{host: "Bücher.example", want: testPunycodeHost},
+		{host: "１０.０.０.１", want: testPrivateIP2},
+		{host: "-ü-.example", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.host, func(t *testing.T) {
+			t.Parallel()
+			got, err := canonicalHost(tt.host)
+			if tt.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
 		})
 	}
 }
@@ -151,22 +197,23 @@ func TestGuardedProxy_CheckTarget(t *testing.T) {
 	errLookup := errors.New("no such host")
 
 	tests := []struct {
-		name       string
-		host       string
-		lookup     func(context.Context, string) ([]net.IPAddr, error)
-		wantErr    bool
-		wantPrivIP bool
+		name          string
+		host          string
+		proxyResolves bool
+		lookup        func(context.Context, string) ([]net.IPAddr, error)
+		wantErr       bool
+		wantPrivIP    bool
 	}{
 		{name: "public IPv4 literal", host: publicTestIP},
 		{name: "public IPv6 literal", host: "2606:4700::1"},
-		{name: "private IPv4 literal", host: "10.1.2.3", wantErr: true, wantPrivIP: true},
+		{name: "private IPv4 literal", host: testPrivateIP, wantErr: true, wantPrivIP: true},
 		{name: "loopback literal", host: "127.0.0.1", wantErr: true, wantPrivIP: true},
 		{name: "link-local metadata literal", host: "169.254.169.254", wantErr: true, wantPrivIP: true},
 		{name: "private IPv6 literal", host: "fd00::1", wantErr: true, wantPrivIP: true},
 		{name: "hostname resolving to public", host: testIdPHost, lookup: resolveTo(publicTestIP)},
 		{
 			name: "hostname resolving to private", host: testIdPHost,
-			lookup: resolveTo("10.0.0.1"), wantErr: true, wantPrivIP: true,
+			lookup: resolveTo(testPrivateIP2), wantErr: true, wantPrivIP: true,
 		},
 		{
 			name: "hostname with any private address", host: testIdPHost,
@@ -178,16 +225,32 @@ func TestGuardedProxy_CheckTarget(t *testing.T) {
 			wantErr: true,
 		},
 		{name: "no addresses fails closed", host: testIdPHost, lookup: resolveTo(), wantErr: true},
+		{
+			name: "Unicode hostname is resolved in its ASCII form", host: "Bücher.example",
+			lookup: func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if host != testPunycodeHost {
+					return nil, fmt.Errorf("resolved %q, want the punycode name", host)
+				}
+				return []net.IPAddr{{IP: net.ParseIP(publicTestIP)}}, nil
+			},
+		},
+		{name: "full-width IP literal is checked as an IP", host: "１０.０.０.１", wantErr: true, wantPrivIP: true},
+		{name: "invalid IDN fails closed", host: "-ü-.example", wantErr: true},
+		{name: "proxy resolves targets: hostname is not resolved", host: testIdPHost, proxyResolves: true},
+		{
+			name: "proxy resolves targets: private IP literal still refused", host: testPrivateIP,
+			proxyResolves: true, wantErr: true, wantPrivIP: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			g := newGuardedProxy(&httpproxy.Config{})
+			g := newGuardedProxy(&httpproxy.Config{}, tt.proxyResolves)
 			g.lookup = tt.lookup
 			if g.lookup == nil {
 				g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
-					t.Fatal("IP literals must not be resolved")
+					t.Fatal("this target must not be resolved")
 					return nil, nil
 				}
 			}
@@ -232,12 +295,16 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 			wantErr: errProxyAddressRefused,
 		},
 		{name: "direct request to another port on the proxy host is not refused here", target: "http://10.0.0.5:8080/"},
+		{
+			name: "full-width spelling of the proxy host is refused", target: "https://ｐｒｏｘｙ.example/",
+			wantErr: errProxyAddressRefused,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			g := newGuardedProxy(cfg)
+			g := newGuardedProxy(cfg, false)
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
 			require.NoError(t, err)
 
@@ -254,6 +321,44 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 			}
 			require.NotNil(t, got)
 			assert.Equal(t, tt.wantProxy, got.String())
+		})
+	}
+}
+
+func TestGuardedProxy_IDNProxyHosts(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		cfg    httpproxy.Config
+		target string
+	}{
+		{
+			name:   "full-width localhost proxy, ASCII direct request",
+			cfg:    httpproxy.Config{HTTPSProxy: "https://ｌｏｃａｌｈｏｓｔ:3129"},
+			target: "https://localhost:3129/",
+		},
+		{
+			name:   "ASCII localhost proxy, full-width direct request",
+			cfg:    httpproxy.Config{HTTPSProxy: "https://localhost:3129"},
+			target: "https://ｌｏｃａｌｈｏｓｔ:3129/",
+		},
+		{
+			name:   "punycode proxy, Unicode direct request",
+			cfg:    httpproxy.Config{HTTPSProxy: "http://xn--bcher-kva.example:3128", NoProxy: testPunycodeHost},
+			target: "http://bücher.example:3128/",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(&tt.cfg, false)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			got, err := g.proxy(req)
+			require.ErrorIs(t, err, errProxyAddressRefused)
+			assert.Nil(t, got)
 		})
 	}
 }
@@ -275,7 +380,7 @@ func TestNewGuardedProxy_ProxyAddrs(t *testing.T) {
 		{
 			name: "value without a scheme is treated as http",
 			cfg:  httpproxy.Config{HTTPSProxy: "Proxy.Example:3128"},
-			want: []string{"proxy.example:3128"},
+			want: []string{testProxyAddr},
 		},
 		{
 			name: "CGI ignores HTTP_PROXY",
@@ -288,7 +393,7 @@ func TestNewGuardedProxy_ProxyAddrs(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			g := newGuardedProxy(&tt.cfg)
+			g := newGuardedProxy(&tt.cfg, false)
 			got := make([]string, 0, len(g.proxyAddrs))
 			for addr := range g.proxyAddrs {
 				got = append(got, addr)
@@ -308,9 +413,10 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name         string
-		allowPrivate bool
-		env          func(proxyURL string) mapEnv
+		name          string
+		allowPrivate  bool
+		proxyResolves bool
+		env           func(proxyURL string) mapEnv
 		target       string
 		wantProxied  bool
 		wantErr      error
@@ -346,7 +452,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 		{
 			name: "guard on: NO_PROXY target is dialed directly and guarded",
 			env: func(p string) mapEnv {
-				return mapEnv{envHTTPProxy: p, "NO_PROXY": "10.1.2.3"}
+				return mapEnv{envHTTPProxy: p, "NO_PROXY": testPrivateIP}
 			},
 			target:  testPrivateTarget,
 			wantErr: ErrPrivateIPAddress,
@@ -357,6 +463,19 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			target:       proxySelf,
 			wantErr:      errProxyAddressRefused,
 			wantErrMatch: "refusing direct request to proxy address",
+		},
+		{
+			name:          "guard on, proxy resolves targets: unresolvable hostname goes through the proxy",
+			proxyResolves: true,
+			env:           func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:        "http://jwks.unresolvable.invalid/jwks.json",
+			wantProxied:   true,
+		},
+		{
+			name:         "guard on: unresolvable hostname is refused by default",
+			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:       "http://jwks.unresolvable.invalid/jwks.json",
+			wantErrMatch: "could not resolve host",
 		},
 		{
 			name:         "guard off: private target goes through the proxy",
@@ -382,6 +501,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			client, err := NewHttpClientBuilder().
 				WithEnvReader(tt.env(proxy.URL)).
 				WithPrivateIPs(tt.allowPrivate).
+				WithProxyResolvesTargets(tt.proxyResolves).
 				WithInsecureAllowHTTP(true).
 				Build()
 			require.NoError(t, err)
@@ -396,7 +516,9 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 
 			if !tt.wantProxied {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, tt.wantErr)
+				if tt.wantErr != nil {
+					assert.ErrorIs(t, err, tt.wantErr)
+				}
 				if tt.wantErrMatch != "" {
 					assert.Contains(t, err.Error(), tt.wantErrMatch)
 				} else {

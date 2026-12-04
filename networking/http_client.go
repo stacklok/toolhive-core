@@ -181,6 +181,7 @@ type HttpClientBuilder struct {
 	authTokenFile         string
 	allowPrivate          bool
 	insecureAllowHTTP     bool
+	proxyResolvesTargets  bool
 	envReader             env.Reader
 }
 
@@ -258,6 +259,20 @@ func (b *HttpClientBuilder) WithInsecureAllowHTTP(allow bool) *HttpClientBuilder
 	return b
 }
 
+// WithProxyResolvesTargets controls how a proxied request's hostname target is
+// checked when private IPs are disallowed. By default the client resolves the
+// name itself and refuses it if the lookup fails or returns a private
+// address, so a host with no DNS for external names cannot fetch from a
+// hostname through its egress proxy. With trust set, the client leaves name
+// resolution to the proxy and checks only IP-literal targets: the proxy is
+// then the only guard against a hostname that points at a private address,
+// so set this only when the proxy enforces its own egress policy. It has no
+// effect on requests that are not proxied, or when private IPs are allowed.
+func (b *HttpClientBuilder) WithProxyResolvesTargets(trust bool) *HttpClientBuilder {
+	b.proxyResolvesTargets = trust
+	return b
+}
+
 // WithTimeout sets the HTTP client timeout
 func (b *HttpClientBuilder) WithTimeout(timeout time.Duration) *HttpClientBuilder {
 	b.clientTimeout = timeout
@@ -331,7 +346,7 @@ func (b *HttpClientBuilder) Build() (*http.Client, error) {
 			return proxyFunc(req.URL)
 		}
 	} else {
-		guard := newGuardedProxy(proxyConfig)
+		guard := newGuardedProxy(proxyConfig, b.proxyResolvesTargets)
 		transport.Proxy = guard.proxy
 		transport.DialContext = guard.dialContext
 		transport.DisableKeepAlives = true

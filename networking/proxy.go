@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode/utf8"
 
 	"golang.org/x/net/http/httpproxy"
+	"golang.org/x/net/idna"
 
 	"github.com/stacklok/toolhive-core/env"
 )
@@ -63,16 +65,22 @@ type guardedProxy struct {
 	proxyFunc func(*url.URL) (*url.URL, error)
 	lookup    func(ctx context.Context, host string) ([]net.IPAddr, error)
 
+	// proxyResolvesTargets skips the local DNS check of a proxied hostname
+	// target; IP-literal targets are still checked. See
+	// HttpClientBuilder.WithProxyResolvesTargets.
+	proxyResolvesTargets bool
+
 	// proxyAddrs holds the host:port of each configured proxy, in the form
 	// the transport passes to DialContext. It is read-only after construction.
 	proxyAddrs map[string]struct{}
 }
 
-func newGuardedProxy(cfg *httpproxy.Config) *guardedProxy {
+func newGuardedProxy(cfg *httpproxy.Config, proxyResolvesTargets bool) *guardedProxy {
 	g := &guardedProxy{
-		proxyFunc:  cfg.ProxyFunc(),
-		lookup:     net.DefaultResolver.LookupIPAddr,
-		proxyAddrs: map[string]struct{}{},
+		proxyFunc:            cfg.ProxyFunc(),
+		lookup:               net.DefaultResolver.LookupIPAddr,
+		proxyResolvesTargets: proxyResolvesTargets,
+		proxyAddrs:           map[string]struct{}{},
 	}
 	proxies := []string{cfg.HTTPSProxy}
 	if !cfg.CGI {
@@ -80,28 +88,34 @@ func newGuardedProxy(cfg *httpproxy.Config) *guardedProxy {
 		proxies = append(proxies, cfg.HTTPProxy)
 	}
 	for _, p := range proxies {
-		if u := parseProxyURL(p); u != nil {
-			g.proxyAddrs[proxyDialAddr(u)] = struct{}{}
+		u := parseProxyURL(p)
+		if u == nil {
+			continue
+		}
+		// A proxy host that cannot be canonicalised is left out, so dialing it
+		// stays behind the guard (fail closed).
+		if addr, err := dialAddr(u); err == nil {
+			g.proxyAddrs[addr] = struct{}{}
 		}
 	}
 	return g
 }
 
-// parseProxyURL parses a proxy setting the way httpproxy does, treating a
-// value with no scheme as an http:// URL. It returns nil for an empty or
-// unparsable value; httpproxy then reports the error on each request.
+// parseProxyURL mirrors parseProxy in golang.org/x/net/http/httpproxy: a value
+// with no scheme or host is retried as an http:// URL. It returns nil for an
+// empty or unparsable value. httpproxy ignores such a value too, so requests
+// that would have used that proxy are dialed directly, behind the guard.
 func parseProxyURL(proxy string) *url.URL {
 	if proxy == "" {
 		return nil
 	}
-	u, err := url.Parse(proxy)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		if u, err := url.Parse("http://" + proxy); err == nil && u.Host != "" {
-			return u
-		}
-		return nil
+	if u, err := url.Parse(proxy); err == nil && u.Scheme != "" && u.Host != "" {
+		return u
 	}
-	return u
+	if u, err := url.Parse("http://" + proxy); err == nil && u.Host != "" {
+		return u
+	}
+	return nil
 }
 
 // proxy is installed as http.Transport.Proxy.
@@ -111,7 +125,11 @@ func (g *guardedProxy) proxy(req *http.Request) (*url.URL, error) {
 		return nil, err
 	}
 	if proxyURL == nil {
-		if addr := proxyDialAddr(req.URL); g.isProxyAddr(addr) {
+		addr, err := dialAddr(req.URL)
+		if err != nil {
+			return nil, fmt.Errorf("refusing direct request: %w", err)
+		}
+		if g.isProxyAddr(addr) {
 			return nil, fmt.Errorf("refusing direct request to proxy address %q: %w", addr, errProxyAddressRefused)
 		}
 		return nil, nil
@@ -122,24 +140,40 @@ func (g *guardedProxy) proxy(req *http.Request) (*url.URL, error) {
 	return proxyURL, nil
 }
 
-// isProxyAddr reports whether addr is a configured proxy's address. Host
-// names compare case-insensitively: http.Transport dials an ASCII host with
-// its case unchanged, while proxyAddrs holds lower-cased keys.
+// isProxyAddr reports whether addr is a configured proxy's address. The host
+// is canonicalised first: http.Transport dials an ASCII host with its case
+// unchanged, while proxyAddrs holds canonical keys. An address that cannot
+// be canonicalised is not a proxy address, so its dial stays guarded.
 func (g *guardedProxy) isProxyAddr(addr string) bool {
-	if host, port, err := net.SplitHostPort(addr); err == nil {
-		addr = net.JoinHostPort(strings.ToLower(host), port)
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
 	}
-	_, ok := g.proxyAddrs[addr]
+	host, err = canonicalHost(host)
+	if err != nil {
+		return false
+	}
+	_, ok := g.proxyAddrs[net.JoinHostPort(host, port)]
 	return ok
 }
 
 // checkTarget refuses a target that is, or resolves to, a private address.
-// It fails closed: a name that does not resolve is refused.
-func (g *guardedProxy) checkTarget(ctx context.Context, host string) error {
+// It fails closed: a name that cannot be canonicalised or does not resolve is
+// refused. The name is canonicalised first so the check sees the same ASCII
+// name the transport sends to the proxy. With proxyResolvesTargets set, a
+// hostname is not resolved here; only IP literals are checked.
+func (g *guardedProxy) checkTarget(ctx context.Context, rawHost string) error {
+	host, err := canonicalHost(rawHost)
+	if err != nil {
+		return fmt.Errorf("refusing to proxy request to %q: %w", rawHost, err)
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		if IsPrivateIP(ip) {
 			return fmt.Errorf("refusing to proxy request to %q: %w", host, ErrPrivateIPAddress)
 		}
+		return nil
+	}
+	if g.proxyResolvesTargets {
 		return nil
 	}
 	addrs, err := g.lookup(ctx, host)
@@ -166,10 +200,14 @@ func (g *guardedProxy) dialContext(ctx context.Context, network, addr string) (n
 	return NewPrivateIPBlockingDialContext()(ctx, network, addr)
 }
 
-// proxyDialAddr returns the address http.Transport dials for u: its
-// lower-cased host with the scheme's default port filled in when none is
-// given. It applies to proxy URLs and to directly dialed request URLs alike.
-func proxyDialAddr(u *url.URL) string {
+// dialAddr returns the address http.Transport dials for u: its canonical host
+// (see canonicalHost) with the scheme's default port filled in when none is
+// given.
+func dialAddr(u *url.URL) (string, error) {
+	host, err := canonicalHost(u.Hostname())
+	if err != nil {
+		return "", err
+	}
 	port := u.Port()
 	if port == "" {
 		switch u.Scheme {
@@ -181,5 +219,30 @@ func proxyDialAddr(u *url.URL) string {
 			port = "80"
 		}
 	}
-	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
+	return net.JoinHostPort(host, port), nil
+}
+
+// canonicalHost returns host in the form used to compare and resolve it:
+// lower-cased, with a non-ASCII name converted by idna.Lookup.ToASCII as
+// http.Transport and httpproxy do. Without this, a full-width or Unicode
+// spelling of a proxy host would not match its configured address, although
+// the transport dials the same ASCII name.
+func canonicalHost(host string) (string, error) {
+	if isASCII(host) {
+		return strings.ToLower(host), nil
+	}
+	ascii, err := idna.Lookup.ToASCII(host)
+	if err != nil {
+		return "", fmt.Errorf("invalid host name %q: %w", host, err)
+	}
+	return strings.ToLower(ascii), nil
+}
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
 }
