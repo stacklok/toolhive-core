@@ -210,7 +210,12 @@ type Config struct {
 	// dial guard, 15s timeout, redirects refused, 1 MiB body cap). It honours
 	// HTTPS_PROXY, HTTP_PROXY and NO_PROXY, so discovery and JWKS fetches work
 	// behind an egress proxy; see networking.HttpClientBuilder.Build for how
-	// the private-IP guard applies to proxied requests.
+	// the private-IP guard applies to proxied requests. Unless AllowPrivateIP
+	// is set, a proxied hostname must still resolve from this host, because
+	// the default client checks where it points before handing it to the
+	// proxy. A host with no DNS for external names can supply a client built
+	// with networking.NewHttpClientBuilder().WithProxyResolvesTargets(true),
+	// which leaves resolution to a proxy that enforces its own egress policy.
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
@@ -247,7 +252,10 @@ type Config struct {
 	// (169.254.169.254) or an in-cluster address.
 	//
 	// The check runs on the resolved address at dial time, so it also defends
-	// against DNS rebinding and re-applies per redirect hop. Set it only for an
+	// against DNS rebinding and re-applies per redirect hop. A request sent
+	// through HTTPS_PROXY or HTTP_PROXY is instead checked before it is handed
+	// to the proxy, and DNS rebinding is not covered there; see
+	// networking.HttpClientBuilder.Build. Set it only for an
 	// issuer that legitimately lives on a private network — an in-cluster OIDC
 	// provider, or a test server on localhost.
 	//

@@ -219,7 +219,8 @@ func NewHostScopedClientBuilder(host string, allowPrivateIPs, insecureAllowHTTP 
 // but takes the env.Reader used to evaluate INSECURE_DISABLE_URL_VALIDATION
 // explicitly, so callers can inject a fake reader for tests instead of relying
 // on a later WithEnvReader call, which would be too late to affect this
-// constructor's own allowInsecure computation.
+// constructor's own allowInsecure computation. The reader stays installed on
+// the builder, so Build also reads the proxy variables through it.
 func NewHostScopedClientBuilderWithReader(
 	host string, allowPrivateIPs, insecureAllowHTTP bool, reader env.Reader,
 ) *HttpClientBuilder {
@@ -279,8 +280,9 @@ func (b *HttpClientBuilder) WithTimeout(timeout time.Duration) *HttpClientBuilde
 	return b
 }
 
-// WithEnvReader sets the env.Reader used to read INSECURE_DISABLE_URL_VALIDATION.
-// Defaults to the real OS environment; inject a fake reader in tests to avoid
+// WithEnvReader sets the env.Reader used to read INSECURE_DISABLE_URL_VALIDATION
+// and, when Build runs, HTTPS_PROXY, HTTP_PROXY, NO_PROXY (and their lower-case
+// forms) and REQUEST_METHOD. Defaults to the real OS environment; inject a fake reader in tests to avoid
 // mutating process-wide state. A nil reader is normalized to &env.OSReader{}
 // so callers (including NewHostScopedClientBuilderWithReader) can't panic on
 // a nil-interface method call.
@@ -331,8 +333,19 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // The proxy resolves the name again, so a target whose DNS changes between
 // the two lookups (DNS rebinding) can still reach a private address through
 // the proxy. Configure the proxy to enforce its own egress policy as well;
-// the client cannot fully guard a proxied request on its own. Requests that
-// NO_PROXY excludes are dialed directly and keep the dial-time guard.
+// the client cannot fully guard a proxied request on its own.
+//
+// A proxied hostname must resolve from the client host for that check to
+// pass. WithProxyResolvesTargets(true) skips the lookup and leaves
+// resolution to the proxy; IP-literal targets are still checked.
+//
+// Requests that NO_PROXY excludes are dialed directly and keep the dial-time
+// guard. A request that is dialed directly but whose address is a configured
+// proxy's host:port is refused, so the proxy's exemption from the dial guard
+// cannot be used to reach the proxy as an origin server. When private IPs are
+// allowed, the proxy settings are used with no target check. A proxy value
+// that does not parse is ignored, as in http.ProxyFromEnvironment, and
+// requests are then dialed directly.
 func (b *HttpClientBuilder) Build() (*http.Client, error) {
 	transport := &http.Transport{
 		TLSHandshakeTimeout:   b.tlsHandshakeTimeout,
