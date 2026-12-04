@@ -87,9 +87,11 @@
 //     a []any. An object is a map[string]any.
 //   - Map errors to responses. Use (*Error).HTTPStatus, not Code.HTTPStatus:
 //     only the method on *Error answers missing credentials with 401. When
-//     (*Error).MissingCredentials reports true, send a bare
-//     "WWW-Authenticate: Bearer" challenge with no error, error_description
-//     or scope parameter (RFC 6750 §3.1). CodeUnavailable is not an OAuth2
+//     (*Error).MissingCredentials reports true, send a "WWW-Authenticate:
+//     Bearer" challenge with no error or error_description parameter (RFC
+//     6750 §3.1). It may carry the configured scope, which the MCP
+//     authorization specification asks for. Challenge.WriteError does all of
+//     this. CodeUnavailable is not an OAuth2
 //     error value: return a plain 503. Use PossiblyOpaque to find a token
 //     that may be opaque and need introspection.
 //   - Add rules with Config.Checks when the built-in rules are not enough.
