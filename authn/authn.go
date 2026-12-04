@@ -162,8 +162,8 @@ type Config struct {
 	// padded `typ` never matches.
 	//
 	// Empty (the default) accepts any `typ`, including none, except ID-JAG,
-	// logout, security event, DPoP and token introspection JWTs, which are
-	// refused with ReasonTokenKind unless listed here. It cannot default
+	// WAG, logout, security event, DPoP and token introspection JWTs, which
+	// are refused with ReasonTokenKind unless listed here. It cannot default
 	// to requiring RFC 9068's "at+jwt": that is a SHOULD, and many IdPs emit
 	// "JWT" or omit the header entirely, so a default would reject conformant
 	// tokens.

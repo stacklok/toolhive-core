@@ -24,6 +24,7 @@ const (
 // can share an access token's issuer, subject and key.
 var defaultDeniedTypes = []string{
 	jose.JWTTypeIDJAG,
+	jose.JWTTypeWAG,
 	jose.JWTTypeLogout,
 	jose.JWTTypeSecEvent,
 	jose.JWTTypeDPoP,
