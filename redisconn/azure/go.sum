@@ -32,8 +32,8 @@ github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c h1:+mdjkGKdHQG3305AYmd
 github.com/pkg/browser v0.0.0-20240102092130-5ac0b6a4141c/go.mod h1:7rwL4CYBLnjLxUqIJNnCWiEdr3bn6IUYi15bNlnbCCU=
 github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj/Z0=
 github.com/redis/go-redis/v9 v9.24.1/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
-github.com/stacklok/toolhive-core/redisconn v0.0.63 h1:J9ZCn61MkpphMNwTIi9tXToaqMNbJecv05YubibU9pE=
-github.com/stacklok/toolhive-core/redisconn v0.0.63/go.mod h1:HGcr8rCS3a8O4VCnFuWbQOQws5Iq9JEGOkU/H7TRpC0=
+github.com/stacklok/toolhive-core/redisconn v0.0.64 h1:9fPHCNDZEYhgSlDhsLQdtvoQM54VYfYll1pb+qZK43U=
+github.com/stacklok/toolhive-core/redisconn v0.0.64/go.mod h1:HGcr8rCS3a8O4VCnFuWbQOQws5Iq9JEGOkU/H7TRpC0=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/yuin/gopher-lua v1.1.2 h1:yF/FjE3hD65tBbt0VXLE13HWS9h34fdzJmrWRXwobGA=
