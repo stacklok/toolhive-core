@@ -6,6 +6,7 @@ package authn
 import (
 	"context"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/lestrrat-go/httprc/v3"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
@@ -96,15 +98,30 @@ func (r keyRejection) String() string {
 	}
 }
 
+// algEdDSA is the JWS alg for EdDSA (RFC 8037).
+const algEdDSA = "EdDSA"
+
 // allowedAlgs is the hardcoded signature-algorithm allowlist. `none` and all
 // HMAC algs are excluded (RFC 8725 §3.1/§3.2 — HMAC with a public JWKS is the
-// algorithm-confusion attack). Excluding EdDSA (Ed25519/Ed448) is a policy
-// choice, not a spec requirement: none of the current consumers have an
-// EdDSA-issuing IdP, and widening later is purely additive.
+// algorithm-confusion attack). EdDSA is verified with Ed25519 keys only, so an
+// EdDSA token cannot verify unless the issuer publishes an Ed25519 key.
 var allowedAlgs = []string{
 	"RS256", "RS384", "RS512",
 	"PS256", "PS384", "PS512",
 	"ES256", "ES384", "ES512",
+	algEdDSA,
+}
+
+// DefaultAlgs returns the signature algorithms accepted when Config.Algs is
+// empty: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512 and
+// EdDSA, in that order. Each call returns a new slice that the caller may
+// change, for example to build a narrower Config.Algs:
+//
+//	cfg.Algs = slices.DeleteFunc(authn.DefaultAlgs(), func(a string) bool {
+//		return strings.HasPrefix(a, "PS")
+//	})
+func DefaultAlgs() []string {
+	return slices.Clone(allowedAlgs)
 }
 
 // Principal is the verified identity carried by a token. It never carries
@@ -839,6 +856,8 @@ func keyEligible(key jwk.Key, alg string) keyRejection {
 // the rejection cause so an empty candidate set stays diagnosable.
 func keyTypeMatchesAlg(key jwk.Key, alg string) keyRejection {
 	switch {
+	case alg == algEdDSA:
+		return ed25519KeyEligible(key)
 	case strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"):
 		if key.KeyType().String() != "RSA" {
 			return rejectKeyType
@@ -882,13 +901,34 @@ func keyTypeMatchesAlg(key jwk.Key, alg string) keyRejection {
 		return rejectNone
 	default:
 		// Unreachable via Validate: the alg gate rejects any alg off the
-		// allowlist (RS/PS/ES only) before a keyfunc runs.
+		// configured allowlist before a keyfunc runs, and every alg it can
+		// admit has a case above.
 		return rejectKeyType
 	}
 }
 
+// ed25519KeyEligible accepts only an OKP key on Ed25519: Ed448 and the X*
+// curves are refused by curve, before any export.
+func ed25519KeyEligible(key jwk.Key) keyRejection {
+	if key.KeyType().String() != "OKP" {
+		return rejectKeyType
+	}
+	okp, ok := key.(jwk.OKPPublicKey)
+	if !ok {
+		return rejectKeyType
+	}
+	if crv, has := okp.Crv(); !has || crv != jwa.Ed25519() {
+		return rejectCurve
+	}
+	raw, err := jwk.Export[ed25519.PublicKey](key)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return rejectExport
+	}
+	return rejectNone
+}
+
 // curveMatchesAlg maps the ES* alg to its required NIST curve. It is only
-// called with ES* algs (keyTypeMatchesAlg dispatches on the alg prefix), so
+// called with ES* algs (keyTypeMatchesAlg dispatches on the alg), so
 // the default branch is defensive, not reachable from Validate.
 func curveMatchesAlg(curveName, alg string) bool {
 	switch alg {
@@ -918,10 +958,16 @@ func exportCandidates(keys []jwk.Key, alg string) (any, error) {
 	return set, nil
 }
 
-// exportKey converts a single JWK to the *rsa.PublicKey or *ecdsa.PublicKey
-// appropriate for the token alg.
+// exportKey converts a single JWK to the *rsa.PublicKey, *ecdsa.PublicKey or
+// ed25519.PublicKey appropriate for the token alg.
 func exportKey(key jwk.Key, alg string) (any, error) {
 	switch {
+	case alg == algEdDSA:
+		raw, err := jwk.Export[ed25519.PublicKey](key)
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
 	case strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"):
 		raw, err := jwk.Export[*rsa.PublicKey](key)
 		if err != nil {
@@ -935,7 +981,7 @@ func exportKey(key jwk.Key, alg string) (any, error) {
 		}
 		return raw, nil
 	default:
-		// Unreachable via Validate: the alg gate admits only RS/PS/ES algs.
+		// Unreachable via Validate: the alg gate admits only the allow-listed algs.
 		return nil, fmt.Errorf("unsupported alg %q", alg)
 	}
 }

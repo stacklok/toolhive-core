@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"fmt"
 	"strings"
@@ -54,9 +55,9 @@ type PublicKey struct {
 	// JWKS keys.
 	Alg string
 
-	// Key is the public key itself: *rsa.PublicKey or *ecdsa.PublicKey. Any
-	// other type is rejected, since the algorithm allow-list admits only RSA
-	// and ECDSA families.
+	// Key is the public key itself: *rsa.PublicKey, *ecdsa.PublicKey or
+	// ed25519.PublicKey (for EdDSA). Any other type is
+	// rejected.
 	Key crypto.PublicKey
 }
 
@@ -108,6 +109,15 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 // keyTypeMatchesAlg, which does the same job for a jwk.Key.
 func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 	switch {
+	case alg == algEdDSA:
+		pub, ok := key.(ed25519.PublicKey)
+		if !ok {
+			return rejectKeyType
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			return rejectExport
+		}
+		return rejectNone
 	case strings.HasPrefix(alg, "RS"), strings.HasPrefix(alg, "PS"):
 		pub, ok := key.(*rsa.PublicKey)
 		// Guard the dereferences: a nil pointer or nil modulus panics in
@@ -145,7 +155,7 @@ func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 		}
 		return rejectNone
 	default:
-		// Unreachable via Validate: the alg gate admits only RS/PS/ES.
+		// Unreachable via Validate: the alg gate admits only the allow-listed algs.
 		return rejectKeyType
 	}
 }
