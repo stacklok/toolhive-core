@@ -280,7 +280,7 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // Build creates the configured HTTP client.
 //
 // When private IPs are disallowed, Build installs the per-dial SSRF guard
-// (NewPrivateIPBlockingDialContext's underlying check) AND disables HTTP
+// (NewPrivateIPBlockingDialContext's check) AND disables HTTP
 // keep-alives in the same branch. The guard validates the address on each new
 // dial; a pooled, kept-alive connection skips that dial entirely on
 // subsequent requests, silently bypassing the check. Pairing the two in one
@@ -299,16 +299,41 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // custom RoundTripper that adds its own headers) should layer
 // SameHostRedirectPolicy themselves if they need the same protection; Build
 // otherwise stays redirect-policy-neutral by default.
+//
+// The client honours HTTPS_PROXY, HTTP_PROXY and NO_PROXY (and their
+// lower-case forms), read through the builder's env.Reader when Build runs,
+// with the same rules as http.ProxyFromEnvironment: requests to localhost and
+// loopback addresses are never proxied. When private IPs are disallowed, the
+// dial guard would otherwise see the proxy's address rather than the
+// target's, so a proxied request is handled differently:
+//   - The operator-configured proxy may be dialed even if it is on a private
+//     address.
+//   - Before the request goes to the proxy, its target host is checked: an IP
+//     literal must be public, and a hostname is resolved and refused if it
+//     does not resolve or if any address it resolves to is private.
+//
+// That pre-flight check cannot see the address the proxy itself connects to.
+// The proxy resolves the name again, so a target whose DNS changes between
+// the two lookups (DNS rebinding) can still reach a private address through
+// the proxy. Configure the proxy to enforce its own egress policy as well;
+// the client cannot fully guard a proxied request on its own. Requests that
+// NO_PROXY excludes are dialed directly and keep the dial-time guard.
 func (b *HttpClientBuilder) Build() (*http.Client, error) {
 	transport := &http.Transport{
 		TLSHandshakeTimeout:   b.tlsHandshakeTimeout,
 		ResponseHeaderTimeout: b.responseHeaderTimeout,
 	}
 
-	if !b.allowPrivate {
-		transport.DialContext = (&net.Dialer{
-			Control: protectedDialerControl,
-		}).DialContext
+	proxyConfig := proxyConfigFromEnv(b.envReader)
+	if b.allowPrivate {
+		proxyFunc := proxyConfig.ProxyFunc()
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			return proxyFunc(req.URL)
+		}
+	} else {
+		guard := newGuardedProxy(proxyConfig)
+		transport.Proxy = guard.proxy
+		transport.DialContext = guard.dialContext
 		transport.DisableKeepAlives = true
 	}
 

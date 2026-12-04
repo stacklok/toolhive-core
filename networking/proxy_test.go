@@ -1,0 +1,385 @@
+// SPDX-FileCopyrightText: Copyright 2026 Stacklok, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+package networking
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http/httpproxy"
+)
+
+// mapEnv is an env.Reader backed by a map, so proxy tests never touch the
+// process environment.
+type mapEnv map[string]string
+
+func (m mapEnv) Getenv(key string) string { return m[key] }
+
+func (m mapEnv) LookupEnv(key string) (string, bool) {
+	v, ok := m[key]
+	return v, ok
+}
+
+// publicTestIP is a public address used only as a request target. Requests to
+// it go to the test proxy, which answers without forwarding, so it is never
+// actually contacted.
+const publicTestIP = "93.184.215.14"
+
+const (
+	envHTTPProxy        = "HTTP_PROXY"
+	envHTTPSProxy       = "HTTPS_PROXY"
+	testNoProxyHost     = "internal.example"
+	testHTTPSProxyURL   = "https://proxy.example"
+	testPrivateProxyURL = "http://10.0.0.5:3128"
+	testIdPHost         = "idp.example"
+	testPrivateTarget   = "http://10.1.2.3/jwks.json"
+	testHTTPProxyVal    = "http://h.example:3128"
+	testHTTPSProxyVal   = "http://s.example:3128"
+)
+
+func TestProxyConfigFromEnv(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		env  mapEnv
+		want httpproxy.Config
+	}{
+		{
+			name: "nothing set",
+			env:  mapEnv{},
+			want: httpproxy.Config{},
+		},
+		{
+			name: "upper-case names",
+			env: mapEnv{
+				envHTTPProxy:  testHTTPProxyVal,
+				envHTTPSProxy: testHTTPSProxyVal,
+				"NO_PROXY":    testNoProxyHost,
+			},
+			want: httpproxy.Config{
+				HTTPProxy:  testHTTPProxyVal,
+				HTTPSProxy: testHTTPSProxyVal,
+				NoProxy:    testNoProxyHost,
+			},
+		},
+		{
+			name: "lower-case names",
+			env: mapEnv{
+				"http_proxy":  testHTTPProxyVal,
+				"https_proxy": testHTTPSProxyVal,
+				"no_proxy":    testNoProxyHost,
+			},
+			want: httpproxy.Config{
+				HTTPProxy:  testHTTPProxyVal,
+				HTTPSProxy: testHTTPSProxyVal,
+				NoProxy:    testNoProxyHost,
+			},
+		},
+		{
+			name: "upper-case wins over lower-case",
+			env: mapEnv{
+				envHTTPSProxy: "http://upper.example:3128",
+				"https_proxy": "http://lower.example:3128",
+			},
+			want: httpproxy.Config{HTTPSProxy: "http://upper.example:3128"},
+		},
+		{
+			name: "CGI request disables HTTP_PROXY",
+			env:  mapEnv{"REQUEST_METHOD": "GET"},
+			want: httpproxy.Config{CGI: true},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, *proxyConfigFromEnv(tt.env))
+		})
+	}
+}
+
+func TestProxyDialAddr(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		proxy string
+		want  string
+	}{
+		{proxy: "http://proxy.example", want: "proxy.example:80"},
+		{proxy: testHTTPSProxyURL, want: "proxy.example:443"},
+		{proxy: "socks5://proxy.example", want: "proxy.example:1080"},
+		{proxy: "socks5h://proxy.example", want: "proxy.example:1080"},
+		{proxy: "http://proxy.example:3128", want: "proxy.example:3128"},
+		{proxy: testPrivateProxyURL, want: "10.0.0.5:3128"},
+		{proxy: "http://[fd00::1]:3128", want: "[fd00::1]:3128"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.proxy, func(t *testing.T) {
+			t.Parallel()
+			u, err := url.Parse(tt.proxy)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, proxyDialAddr(u))
+		})
+	}
+}
+
+func TestGuardedProxy_CheckTarget(t *testing.T) {
+	t.Parallel()
+
+	resolveTo := func(ips ...string) func(context.Context, string) ([]net.IPAddr, error) {
+		return func(context.Context, string) ([]net.IPAddr, error) {
+			addrs := make([]net.IPAddr, 0, len(ips))
+			for _, ip := range ips {
+				addrs = append(addrs, net.IPAddr{IP: net.ParseIP(ip)})
+			}
+			return addrs, nil
+		}
+	}
+	errLookup := errors.New("no such host")
+
+	tests := []struct {
+		name       string
+		host       string
+		lookup     func(context.Context, string) ([]net.IPAddr, error)
+		wantErr    bool
+		wantPrivIP bool
+	}{
+		{name: "public IPv4 literal", host: publicTestIP},
+		{name: "public IPv6 literal", host: "2606:4700::1"},
+		{name: "private IPv4 literal", host: "10.1.2.3", wantErr: true, wantPrivIP: true},
+		{name: "loopback literal", host: "127.0.0.1", wantErr: true, wantPrivIP: true},
+		{name: "link-local metadata literal", host: "169.254.169.254", wantErr: true, wantPrivIP: true},
+		{name: "private IPv6 literal", host: "fd00::1", wantErr: true, wantPrivIP: true},
+		{name: "hostname resolving to public", host: testIdPHost, lookup: resolveTo(publicTestIP)},
+		{
+			name: "hostname resolving to private", host: testIdPHost,
+			lookup: resolveTo("10.0.0.1"), wantErr: true, wantPrivIP: true,
+		},
+		{
+			name: "hostname with any private address", host: testIdPHost,
+			lookup: resolveTo(publicTestIP, "192.168.1.1"), wantErr: true, wantPrivIP: true,
+		},
+		{
+			name: "lookup failure fails closed", host: testIdPHost,
+			lookup:  func(context.Context, string) ([]net.IPAddr, error) { return nil, errLookup },
+			wantErr: true,
+		},
+		{name: "no addresses fails closed", host: testIdPHost, lookup: resolveTo(), wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(&httpproxy.Config{})
+			g.lookup = tt.lookup
+			if g.lookup == nil {
+				g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+					t.Fatal("IP literals must not be resolved")
+					return nil, nil
+				}
+			}
+
+			err := g.checkTarget(t.Context(), tt.host)
+			if !tt.wantErr {
+				assert.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Equal(t, tt.wantPrivIP, errors.Is(err, ErrPrivateIPAddress))
+		})
+	}
+}
+
+func TestGuardedProxy_Proxy(t *testing.T) {
+	t.Parallel()
+
+	cfg := &httpproxy.Config{
+		HTTPProxy:  testPrivateProxyURL,
+		HTTPSProxy: testHTTPSProxyURL,
+		NoProxy:    "direct.example",
+	}
+
+	tests := []struct {
+		name         string
+		target       string
+		wantProxy    string
+		wantErr      bool
+		wantRecorded string
+	}{
+		{
+			name: "http target uses HTTP_PROXY", target: "http://" + publicTestIP + "/",
+			wantProxy: testPrivateProxyURL, wantRecorded: "10.0.0.5:3128",
+		},
+		{
+			name: "https target uses HTTPS_PROXY", target: "https://" + publicTestIP + "/",
+			wantProxy: testHTTPSProxyURL, wantRecorded: "proxy.example:443",
+		},
+		{name: "NO_PROXY target is not proxied", target: "https://direct.example/"},
+		{name: "loopback target is not proxied", target: "http://127.0.0.1:8080/"},
+		{name: "private target is refused", target: "http://10.9.9.9/", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(cfg)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+
+			got, err := g.proxy(req)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrPrivateIPAddress)
+				assert.Nil(t, got)
+				assertNoRecordedProxy(t, g)
+				return
+			}
+			require.NoError(t, err)
+			if tt.wantProxy == "" {
+				assert.Nil(t, got)
+				assertNoRecordedProxy(t, g)
+				return
+			}
+			require.NotNil(t, got)
+			assert.Equal(t, tt.wantProxy, got.String())
+			_, recorded := g.proxyAddrs.Load(tt.wantRecorded)
+			assert.True(t, recorded, "the selected proxy must be exempt from the dial guard")
+		})
+	}
+}
+
+func assertNoRecordedProxy(t *testing.T, g *guardedProxy) {
+	t.Helper()
+	g.proxyAddrs.Range(func(k, _ any) bool {
+		t.Errorf("no proxy address should be exempt from the dial guard, found %v", k)
+		return true
+	})
+}
+
+// TestHttpClientBuilder_Build_Proxy drives real requests through a test proxy
+// listening on loopback, which is itself a private address: with the guard on,
+// reaching it proves the configured proxy is exempt from the dial guard.
+func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		allowPrivate bool
+		env          func(proxyURL string) mapEnv
+		target       string
+		wantProxied  bool
+		wantErrMatch string
+	}{
+		{
+			name:        "guard on: public target goes through private proxy",
+			env:         func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:      "http://" + publicTestIP + "/jwks.json",
+			wantProxied: true,
+		},
+		{
+			name:        "guard on: lower-case http_proxy is honoured",
+			env:         func(p string) mapEnv { return mapEnv{"http_proxy": p} },
+			target:      "http://" + publicTestIP + "/jwks.json",
+			wantProxied: true,
+		},
+		{
+			name:         "guard on: private target is refused before reaching the proxy",
+			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:       testPrivateTarget,
+			wantErrMatch: "refusing to proxy",
+		},
+		{
+			name: "guard on: NO_PROXY target is dialed directly and guarded",
+			env: func(p string) mapEnv {
+				return mapEnv{envHTTPProxy: p, "NO_PROXY": "10.1.2.3"}
+			},
+			target: testPrivateTarget,
+		},
+		{
+			name:         "guard off: private target goes through the proxy",
+			allowPrivate: true,
+			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:       testPrivateTarget,
+			wantProxied:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits atomic.Int32
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hits.Add(1)
+				// A forward proxy receives the absolute target URL.
+				_, _ = io.WriteString(w, "proxied "+r.URL.String())
+			}))
+			t.Cleanup(proxy.Close)
+
+			client, err := NewHttpClientBuilder().
+				WithEnvReader(tt.env(proxy.URL)).
+				WithPrivateIPs(tt.allowPrivate).
+				WithInsecureAllowHTTP(true).
+				Build()
+			require.NoError(t, err)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+
+			if !tt.wantProxied {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, ErrPrivateIPAddress)
+				if tt.wantErrMatch != "" {
+					assert.Contains(t, err.Error(), tt.wantErrMatch)
+				} else {
+					assert.NotContains(t, err.Error(), "refusing to proxy",
+						"a NO_PROXY target must be refused by the dial guard, not the proxy check")
+				}
+				assert.Zero(t, hits.Load(), "the proxy must not be contacted")
+				return
+			}
+
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, "proxied "+tt.target, string(body))
+			assert.Equal(t, int32(1), hits.Load())
+		})
+	}
+}
+
+// TestHttpClientBuilder_Build_HTTPSProxySelection checks that an https target
+// selects HTTPS_PROXY on the built transport, without needing a CONNECT tunnel.
+func TestHttpClientBuilder_Build_HTTPSProxySelection(t *testing.T) {
+	t.Parallel()
+
+	for _, allowPrivate := range []bool{false, true} {
+		client, err := NewHttpClientBuilder().
+			WithEnvReader(mapEnv{envHTTPSProxy: "http://proxy.example:3128"}).
+			WithPrivateIPs(allowPrivate).
+			Build()
+		require.NoError(t, err)
+
+		transport := client.Transport.(*ValidatingTransport).Transport.(*http.Transport)
+		require.NotNil(t, transport.Proxy)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+publicTestIP+"/jwks.json", nil)
+		require.NoError(t, err)
+		got, err := transport.Proxy(req)
+		require.NoError(t, err)
+		require.NotNil(t, got, "allowPrivate=%v", allowPrivate)
+		assert.Equal(t, "http://proxy.example:3128", got.String())
+	}
+}

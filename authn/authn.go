@@ -207,7 +207,10 @@ type Config struct {
 	// HTTPClient is used for discovery and JWKS fetches. Leave it nil unless you
 	// need something the default cannot express: the default is built by
 	// toolhive-core's networking package and is secure by default (private-IP
-	// dial guard, 15s timeout, redirects refused, 1 MiB body cap).
+	// dial guard, 15s timeout, redirects refused, 1 MiB body cap). It honours
+	// HTTPS_PROXY, HTTP_PROXY and NO_PROXY, so discovery and JWKS fetches work
+	// behind an egress proxy; see networking.HttpClientBuilder.Build for how
+	// the private-IP guard applies to proxied requests.
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
