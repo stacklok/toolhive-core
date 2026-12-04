@@ -15,8 +15,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/golang-jwt/jwt/v5"
 )
 
 const (
@@ -258,7 +256,11 @@ func (s *TrustSet) Close() {
 //
 // A token that is not a JWT is CodeInvalidToken with ReasonMalformed, so
 // PossiblyOpaque works. A JWT whose `iss` no trust routes is ReasonUnknownIssuer
-// and no key is tried, so a caller can safely pass it to another verifier. A
+// and no key is tried, so a caller can safely pass it to another verifier. The
+// issuer peek decodes the payload before the chosen trust's alg gate runs, so
+// a token with a disallowed alg and a payload that fails the strict checks is
+// ReasonMalformed from Verify, while Validator.Validate reports
+// ReasonUnsupportedAlg for it. No key material is used before either check. A
 // trust past its NotAfter is CodeUnavailable with ReasonTrustStale. Otherwise
 // the result is what the trust's Validator would return. One clock reading
 // serves every temporal check.
@@ -289,11 +291,13 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 	return p, nil
 }
 
-// unverifiedIssuer applies the structural checks every token gets and reads the
-// `iss` claim from the unverified payload, as a string only. The value is not
-// trusted: it only picks the trust whose validator then verifies the token,
-// including that the verified `iss` equals the trust's issuer. A missing or
-// non-string `iss` returns "", which no trust routes.
+// unverifiedIssuer reads the `iss` claim from the unverified token, as a string
+// only. The header and payload pass the same strict checks Validate applies
+// (unverifiedAlg and unverifiedPayload), so a repeated `iss`, or any other
+// repeated name, is refused before routing and no trust is chosen. The value
+// is not trusted: it only picks the trust whose validator then verifies the
+// token, including that the verified `iss` equals the trust's issuer. A
+// missing or non-string `iss` returns "", which no trust routes.
 func unverifiedIssuer(token string) (string, error) {
 	malformed := func(err error) error {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
@@ -304,13 +308,12 @@ func unverifiedIssuer(token string) (string, error) {
 	if len(token) > maxTokenLength {
 		return "", malformed(fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength))
 	}
-	if _, err := unverifiedAlg(token); err != nil {
-		return "", malformed(err)
+	if _, hdrErr := unverifiedAlg(token); hdrErr != nil {
+		return "", hdrErr
 	}
-	// unverifiedAlg has checked that there are three segments.
-	raw, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(strings.Split(token, ".")[1])
-	if err != nil {
-		return "", malformed(fmt.Errorf("failed to decode payload segment: %w", err))
+	raw, payErr := unverifiedPayload(token)
+	if payErr != nil {
+		return "", payErr
 	}
 	// A map keeps the match on "iss" exact: decoding into a struct would also
 	// match "ISS" and let it override "iss".
