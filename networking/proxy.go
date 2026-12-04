@@ -5,16 +5,23 @@ package networking
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
-	"sync"
+	"strings"
 
 	"golang.org/x/net/http/httpproxy"
 
 	"github.com/stacklok/toolhive-core/env"
 )
+
+// errProxyAddressRefused is returned, wrapped, when the private-IP guard is on
+// and a request that is not proxied would be dialed directly to the address of
+// a configured proxy. The proxy is exempt from the dial guard only when it is
+// used as a proxy.
+var errProxyAddressRefused = errors.New("direct request to a configured proxy address refused")
 
 // proxyConfigFromEnv reads the proxy settings the way httpproxy.FromEnvironment
 // does (upper-case name first, then lower-case), but through reader so tests can
@@ -47,35 +54,77 @@ func getEnvAny(reader env.Reader, names ...string) string {
 //     on a private address, while guarding every other dial as before
 //     (dialContext).
 //
-// Only addresses that the proxy configuration itself returned are exempt from
-// the dial guard; nothing derived from a request URL is added to that set.
+// The proxy addresses are taken from the configuration once, so the dial
+// exemption never depends on request order. A request that is dialed
+// directly (excluded by NO_PROXY, or a loopback target, which is never
+// proxied) but whose dial address is a proxy address is refused: it would
+// otherwise reach the proxy as an origin server without the dial guard.
 type guardedProxy struct {
 	proxyFunc func(*url.URL) (*url.URL, error)
 	lookup    func(ctx context.Context, host string) ([]net.IPAddr, error)
 
-	// proxyAddrs holds the host:port of each proxy the config has selected,
-	// in the form the transport passes to DialContext.
-	proxyAddrs sync.Map
+	// proxyAddrs holds the host:port of each configured proxy, in the form
+	// the transport passes to DialContext. It is read-only after construction.
+	proxyAddrs map[string]struct{}
 }
 
 func newGuardedProxy(cfg *httpproxy.Config) *guardedProxy {
-	return &guardedProxy{
-		proxyFunc: cfg.ProxyFunc(),
-		lookup:    net.DefaultResolver.LookupIPAddr,
+	g := &guardedProxy{
+		proxyFunc:  cfg.ProxyFunc(),
+		lookup:     net.DefaultResolver.LookupIPAddr,
+		proxyAddrs: map[string]struct{}{},
 	}
+	proxies := []string{cfg.HTTPSProxy}
+	if !cfg.CGI {
+		// httpproxy ignores HTTP_PROXY in a CGI process.
+		proxies = append(proxies, cfg.HTTPProxy)
+	}
+	for _, p := range proxies {
+		if u := parseProxyURL(p); u != nil {
+			g.proxyAddrs[proxyDialAddr(u)] = struct{}{}
+		}
+	}
+	return g
+}
+
+// parseProxyURL parses a proxy setting the way httpproxy does, treating a
+// value with no scheme as an http:// URL. It returns nil for an empty or
+// unparsable value; httpproxy then reports the error on each request.
+func parseProxyURL(proxy string) *url.URL {
+	if proxy == "" {
+		return nil
+	}
+	u, err := url.Parse(proxy)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		if u, err := url.Parse("http://" + proxy); err == nil && u.Host != "" {
+			return u
+		}
+		return nil
+	}
+	return u
 }
 
 // proxy is installed as http.Transport.Proxy.
 func (g *guardedProxy) proxy(req *http.Request) (*url.URL, error) {
 	proxyURL, err := g.proxyFunc(req.URL)
-	if err != nil || proxyURL == nil {
-		return proxyURL, err
+	if err != nil {
+		return nil, err
+	}
+	if proxyURL == nil {
+		if addr := proxyDialAddr(req.URL); g.isProxyAddr(addr) {
+			return nil, fmt.Errorf("refusing direct request to proxy address %q: %w", addr, errProxyAddressRefused)
+		}
+		return nil, nil
 	}
 	if err := g.checkTarget(req.Context(), req.URL.Hostname()); err != nil {
 		return nil, err
 	}
-	g.proxyAddrs.Store(proxyDialAddr(proxyURL), struct{}{})
 	return proxyURL, nil
+}
+
+func (g *guardedProxy) isProxyAddr(addr string) bool {
+	_, ok := g.proxyAddrs[addr]
+	return ok
 }
 
 // checkTarget refuses a target that is, or resolves to, a private address.
@@ -105,18 +154,19 @@ func (g *guardedProxy) checkTarget(ctx context.Context, host string) error {
 // dialContext is installed as http.Transport.DialContext. It dials a selected
 // proxy without the private-IP check and guards every other address.
 func (g *guardedProxy) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if _, ok := g.proxyAddrs.Load(addr); ok {
+	if g.isProxyAddr(addr) {
 		return (&net.Dialer{}).DialContext(ctx, network, addr)
 	}
 	return NewPrivateIPBlockingDialContext()(ctx, network, addr)
 }
 
-// proxyDialAddr returns the address http.Transport dials for proxyURL: its
-// host with the scheme's default port filled in when none is given.
-func proxyDialAddr(proxyURL *url.URL) string {
-	port := proxyURL.Port()
+// proxyDialAddr returns the address http.Transport dials for u: its
+// lower-cased host with the scheme's default port filled in when none is
+// given. It applies to proxy URLs and to directly dialed request URLs alike.
+func proxyDialAddr(u *url.URL) string {
+	port := u.Port()
 	if port == "" {
-		switch proxyURL.Scheme {
+		switch u.Scheme {
 		case "https":
 			port = "443"
 		case "socks5", "socks5h":
@@ -125,5 +175,5 @@ func proxyDialAddr(proxyURL *url.URL) string {
 			port = "80"
 		}
 	}
-	return net.JoinHostPort(proxyURL.Hostname(), port)
+	return net.JoinHostPort(strings.ToLower(u.Hostname()), port)
 }

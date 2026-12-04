@@ -208,27 +208,29 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 	cfg := &httpproxy.Config{
 		HTTPProxy:  testPrivateProxyURL,
 		HTTPSProxy: testHTTPSProxyURL,
-		NoProxy:    "direct.example",
+		NoProxy:    "direct.example,10.0.0.5,proxy.example",
 	}
 
 	tests := []struct {
-		name         string
-		target       string
-		wantProxy    string
-		wantErr      bool
-		wantRecorded string
+		name      string
+		target    string
+		wantProxy string
+		wantErr   error
 	}{
-		{
-			name: "http target uses HTTP_PROXY", target: "http://" + publicTestIP + "/",
-			wantProxy: testPrivateProxyURL, wantRecorded: "10.0.0.5:3128",
-		},
-		{
-			name: "https target uses HTTPS_PROXY", target: "https://" + publicTestIP + "/",
-			wantProxy: testHTTPSProxyURL, wantRecorded: "proxy.example:443",
-		},
+		{name: "http target uses HTTP_PROXY", target: "http://" + publicTestIP + "/", wantProxy: testPrivateProxyURL},
+		{name: "https target uses HTTPS_PROXY", target: "https://" + publicTestIP + "/", wantProxy: testHTTPSProxyURL},
 		{name: "NO_PROXY target is not proxied", target: "https://direct.example/"},
 		{name: "loopback target is not proxied", target: "http://127.0.0.1:8080/"},
-		{name: "private target is refused", target: "http://10.9.9.9/", wantErr: true},
+		{name: "private target is refused", target: "http://10.9.9.9/", wantErr: ErrPrivateIPAddress},
+		{
+			name: "direct request to the HTTP proxy address is refused", target: "http://10.0.0.5:3128/",
+			wantErr: errProxyAddressRefused,
+		},
+		{
+			name: "direct request to the HTTPS proxy default port is refused", target: "https://PROXY.example/",
+			wantErr: errProxyAddressRefused,
+		},
+		{name: "direct request to another port on the proxy host is not refused here", target: "http://10.0.0.5:8080/"},
 	}
 
 	for _, tt := range tests {
@@ -239,33 +241,64 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 			require.NoError(t, err)
 
 			got, err := g.proxy(req)
-			if tt.wantErr {
-				require.ErrorIs(t, err, ErrPrivateIPAddress)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, got)
-				assertNoRecordedProxy(t, g)
 				return
 			}
 			require.NoError(t, err)
 			if tt.wantProxy == "" {
 				assert.Nil(t, got)
-				assertNoRecordedProxy(t, g)
 				return
 			}
 			require.NotNil(t, got)
 			assert.Equal(t, tt.wantProxy, got.String())
-			_, recorded := g.proxyAddrs.Load(tt.wantRecorded)
-			assert.True(t, recorded, "the selected proxy must be exempt from the dial guard")
 		})
 	}
 }
 
-func assertNoRecordedProxy(t *testing.T, g *guardedProxy) {
-	t.Helper()
-	g.proxyAddrs.Range(func(k, _ any) bool {
-		t.Errorf("no proxy address should be exempt from the dial guard, found %v", k)
-		return true
-	})
+func TestNewGuardedProxy_ProxyAddrs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		cfg  httpproxy.Config
+		want []string
+	}{
+		{name: "no proxies", cfg: httpproxy.Config{}, want: []string{}},
+		{
+			name: "both proxies",
+			cfg:  httpproxy.Config{HTTPProxy: testPrivateProxyURL, HTTPSProxy: testHTTPSProxyURL},
+			want: []string{"10.0.0.5:3128", "proxy.example:443"},
+		},
+		{
+			name: "value without a scheme is treated as http",
+			cfg:  httpproxy.Config{HTTPSProxy: "Proxy.Example:3128"},
+			want: []string{"proxy.example:3128"},
+		},
+		{
+			name: "CGI ignores HTTP_PROXY",
+			cfg:  httpproxy.Config{HTTPProxy: testPrivateProxyURL, CGI: true},
+			want: []string{},
+		},
+		{name: "unparsable value is skipped", cfg: httpproxy.Config{HTTPSProxy: "%zz"}, want: []string{}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(&tt.cfg)
+			got := make([]string, 0, len(g.proxyAddrs))
+			for addr := range g.proxyAddrs {
+				got = append(got, addr)
+			}
+			assert.ElementsMatch(t, tt.want, got)
+		})
+	}
 }
+
+// proxySelf stands in for the test proxy's own URL as a request target.
+const proxySelf = "<proxy itself>"
 
 // TestHttpClientBuilder_Build_Proxy drives real requests through a test proxy
 // listening on loopback, which is itself a private address: with the guard on,
@@ -279,6 +312,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 		env          func(proxyURL string) mapEnv
 		target       string
 		wantProxied  bool
+		wantErr      error
 		wantErrMatch string
 	}{
 		{
@@ -297,6 +331,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			name:         "guard on: private target is refused before reaching the proxy",
 			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
 			target:       testPrivateTarget,
+			wantErr:      ErrPrivateIPAddress,
 			wantErrMatch: "refusing to proxy",
 		},
 		{
@@ -304,7 +339,15 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			env: func(p string) mapEnv {
 				return mapEnv{envHTTPProxy: p, "NO_PROXY": "10.1.2.3"}
 			},
-			target: testPrivateTarget,
+			target:  testPrivateTarget,
+			wantErr: ErrPrivateIPAddress,
+		},
+		{
+			name:         "guard on: direct request to the proxy's own address is refused",
+			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:       proxySelf,
+			wantErr:      errProxyAddressRefused,
+			wantErrMatch: "refusing direct request to proxy address",
 		},
 		{
 			name:         "guard off: private target goes through the proxy",
@@ -334,17 +377,21 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 				Build()
 			require.NoError(t, err)
 
-			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			target := tt.target
+			if target == proxySelf {
+				target = proxy.URL + "/jwks.json"
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
 			require.NoError(t, err)
 			resp, err := client.Do(req)
 
 			if !tt.wantProxied {
 				require.Error(t, err)
-				assert.ErrorIs(t, err, ErrPrivateIPAddress)
+				assert.ErrorIs(t, err, tt.wantErr)
 				if tt.wantErrMatch != "" {
 					assert.Contains(t, err.Error(), tt.wantErrMatch)
 				} else {
-					assert.NotContains(t, err.Error(), "refusing to proxy",
+					assert.NotContains(t, err.Error(), "refusing",
 						"a NO_PROXY target must be refused by the dial guard, not the proxy check")
 				}
 				assert.Zero(t, hits.Load(), "the proxy must not be contacted")
@@ -382,4 +429,37 @@ func TestHttpClientBuilder_Build_HTTPSProxySelection(t *testing.T) {
 		require.NotNil(t, got, "allowPrivate=%v", allowPrivate)
 		assert.Equal(t, "http://proxy.example:3128", got.String())
 	}
+}
+
+// TestHttpClientBuilder_Build_ProxyExemptionIsOrderIndependent pins that a
+// proxied request does not open the dial-guard exemption to a later direct
+// request aimed at the proxy's own address.
+func TestHttpClientBuilder_Build_ProxyExemptionIsOrderIndependent(t *testing.T) {
+	t.Parallel()
+
+	var hits atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	t.Cleanup(proxy.Close)
+
+	client, err := NewHttpClientBuilder().
+		WithEnvReader(mapEnv{envHTTPProxy: proxy.URL}).
+		WithInsecureAllowHTTP(true).
+		Build()
+	require.NoError(t, err)
+
+	proxied, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+publicTestIP+"/", nil)
+	require.NoError(t, err)
+	resp, err := client.Do(proxied)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, int32(1), hits.Load())
+
+	direct, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxy.URL+"/", nil)
+	require.NoError(t, err)
+	_, err = client.Do(direct) //nolint:bodyclose // the request is refused, so there is no body
+	require.ErrorIs(t, err, errProxyAddressRefused)
+	assert.Equal(t, int32(1), hits.Load(), "the direct request must not reach the proxy")
 }
