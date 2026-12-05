@@ -83,6 +83,17 @@
 //     with no scopes fails every RequireScopes call that names a scope.
 //   - Choose your own identity claim. Principal.Subject is the sub claim. It
 //     is unique only within one issuer, and some issuers need another claim.
+//   - Check the client when the audience cannot identify it. Some issuers
+//     give every client the same aud. Add the ClientCheck that RequireClient
+//     returns to Config.Checks to allow only named clients. Read the client
+//     later with ClientCheck.ClientID, which reads the claims the check
+//     used. Checks are combined with AND, so a second RequireClient check
+//     narrows access. To allow several clients, use one allowed list. For
+//     different clients per issuer, set a check on each Trust. Wrap the
+//     check in a CheckFunc to exempt tokens such as delegated ones carrying
+//     act. That is safe only when the issuer alone mints act. If a client
+//     can influence act, for example through token-exchange parameters, it
+//     can skip the allow-list.
 //   - Qualify every claim by Principal.Trust. A claim such as email or groups
 //     means something only for the issuer that signed it. Never compare a
 //     claim from one trust with a claim from another.
