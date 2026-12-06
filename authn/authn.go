@@ -270,11 +270,11 @@ type Config struct {
 	//
 	// The check runs on the resolved address at dial time, so it also defends
 	// against DNS rebinding and re-applies per redirect hop. A request sent
-	// through HTTPS_PROXY or HTTP_PROXY is instead checked before it is handed
-	// to the proxy, and DNS rebinding is not covered there; see
-	// networking.HttpClientBuilder.Build. Set it only for an
-	// issuer that legitimately lives on a private network — an in-cluster OIDC
-	// provider, or a test server on localhost.
+	// through HTTPS_PROXY or HTTP_PROXY is instead checked before it is
+	// handed to the proxy, and DNS rebinding is not covered there; see
+	// networking.HttpClientBuilder.Build. Set it only for an issuer that
+	// legitimately lives on a private network — an in-cluster OIDC provider,
+	// or a test server on localhost.
 	//
 	// It applies ONLY to the default client. A caller-supplied HTTPClient brings
 	// its own dial policy; see that field.
