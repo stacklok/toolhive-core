@@ -254,21 +254,26 @@ func TestNewTrustSetRefusesTrusts(t *testing.T) {
 		name   string
 		trusts []Trust
 		bad    []string
+		// code and reason are what Verify must answer for a token from issuer a.
+		code   Code
+		reason Reason
 	}{
-		{"empty ID", []Trust{mod(func(t *Trust) { t.ID = "" })}, []string{""}},
-		{"control character in ID", []Trust{mod(func(t *Trust) { t.ID = "a\nb" })}, []string{"a\nb"}},
+		{"empty ID", []Trust{mod(func(t *Trust) { t.ID = "" })}, []string{""}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"control character in ID", []Trust{mod(func(t *Trust) { t.ID = "a\nb" })}, []string{"a\nb"}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"long ID", []Trust{mod(func(t *Trust) { t.ID = strings.Repeat("a", maxTrustIDLength+1) })},
-			[]string{strings.Repeat("a", maxTrustIDLength+1)}},
-		{"no issuer", []Trust{mod(func(t *Trust) { t.Config.Issuer = "" })}, []string{bad}},
+			[]string{strings.Repeat("a", maxTrustIDLength+1)}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"no issuer", []Trust{mod(func(t *Trust) { t.Config.Issuer = "" })}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"templated issuer", []Trust{mod(func(t *Trust) {
 			t.Config.Issuer = templatedIssuer
-		})}, []string{bad}},
-		{"invalid config", []Trust{mod(func(t *Trust) { t.Config.Audiences = nil })}, []string{bad}},
-		{"unreachable keys", []Trust{mod(func(t *Trust) { t.Config.JWKSURL = unreachableJWKSURL })}, []string{bad}},
-		{"shared ID refuses both", []Trust{a.trust("x"), b.trust("x")}, []string{"x", "x"}},
+		})}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"invalid config", []Trust{mod(func(t *Trust) { t.Config.Audiences = nil })}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
+		// A transient build failure keeps a placeholder that answers unavailable.
+		{"unreachable keys", []Trust{mod(func(t *Trust) { t.Config.JWKSURL = unreachableJWKSURL })}, []string{bad},
+			CodeUnavailable, ReasonKeysUnavailable},
+		{"shared ID refuses both", []Trust{a.trust("x"), b.trust("x")}, []string{"x", "x"}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"shared issuer refuses both, ignoring trailing slashes", []Trust{
 			a.trust("one"), mod(func(t *Trust) { t.ID = "two"; t.Config.Issuer = a.url() + "/" }),
-		}, []string{"one", "two"}},
+		}, []string{"one", "two"}, CodeInvalidToken, ReasonUnknownIssuer},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -286,7 +291,7 @@ func TestNewTrustSetRefusesTrusts(t *testing.T) {
 			}
 			assert.Equal(t, tt.bad, ids)
 			_, err := s.Verify(context.Background(), a.mint(t))
-			requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+			requireAuthnError(t, err, tt.code, tt.reason)
 			_, err = s.Verify(context.Background(), other.mint(t))
 			require.NoError(t, err, "the valid trust is installed")
 		})
@@ -417,8 +422,9 @@ func TestNewTrustSetCanceledContext(t *testing.T) {
 	s, errs := NewTrustSet(ctx, []Trust{a.trust("a")})
 	t.Cleanup(s.Close)
 	require.Len(t, errs, 1)
+	// A cancelled build ctx leaves the trust as a placeholder that answers unavailable.
 	_, err := s.Verify(context.Background(), a.mint(t))
-	requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
 }
 
 func TestTrustSetClose(t *testing.T) {

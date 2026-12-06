@@ -44,7 +44,9 @@ type Trust struct {
 	Tag any
 }
 
-// TrustError reports a trust NewTrustSet did not install, and why.
+// TrustError reports a trust that failed to build, and why. A TrustError that
+// wraps ErrTrustUnavailable is installed in the set as a placeholder; any other
+// is not installed.
 type TrustError struct {
 	ID  string
 	Err error
@@ -75,6 +77,10 @@ type trustEntry struct {
 	ref      TrustRef
 	v        *Validator
 	notAfter time.Time
+	// unavailable marks a placeholder: the trust failed to build for a
+	// transient reason and has no validator. Verify answers its tokens with
+	// CodeUnavailable and ReasonKeysUnavailable and makes no request.
+	unavailable bool
 }
 
 // SetOption configures a TrustSet.
@@ -116,12 +122,33 @@ func WithProviderOnly() SetOption {
 }
 
 // NewTrustSet validates the trusts, builds a validator for each valid one and
-// returns a set holding every trust that built. Each trust that did not is
-// reported in the returned errors, in input order; a caller that needs all of
-// them treats any error as fatal. A trust that failed to build is absent from
-// the set, so its tokens get ReasonUnknownIssuer from Verify, not
-// CodeUnavailable. A caller that must not fall through to another verifier
-// when a trust is missing treats the returned errors as fatal.
+// returns a set holding every trust that built. Each trust that failed is
+// reported in the returned errors, in input order, so a caller that needs every
+// trust treats any error as fatal.
+//
+// A trust whose build fails for a reason that may pass is kept in the set as a
+// placeholder. Such a failure is a network error, a timeout, a cancelled or
+// expired ctx, a TLS alert sent by the server, a discovery answer of 5xx, 408
+// or 429, or, on the first JWKS fetch, any failure that is not a refusal by the
+// egress policy. That includes a TLS certificate error, an unresolvable host, a
+// 404 and a key set that does not parse. A misconfigured JWKSURL (wrong host,
+// wrong path, bad certificate) therefore answers 503 on every request until the
+// set is rebuilt, and is not refused at build time. A caller should alert on
+// placeholders that persist across rebuilds. Verify answers the tokens of a
+// placeholder with CodeUnavailable and ReasonKeysUnavailable, which carries the
+// default retry hint, so it is a 503 with Retry-After. Its TrustError wraps
+// ErrTrustUnavailable and the cause. A caller that wants to start while an
+// issuer is down checks errors.Is(&te, ErrTrustUnavailable) on each TrustError
+// and builds a new set later. The set never retries a placeholder, and a
+// placeholder makes no request when Verify runs.
+//
+// Every other failure leaves the trust out of the set, so its tokens get
+// ReasonUnknownIssuer from Verify. These are the refusals below, a bad
+// discovery document, a discovery answer of 4xx other than 408 and 429, a
+// refusal by the egress policy (a private address or a refused redirect), and
+// during discovery an error not known to be transient, such as a TLS
+// certificate error. A ProviderOnly trust does no I/O, so it is never a
+// placeholder.
 //
 // A trust is refused when its ID is empty, too long or has control
 // characters; when its Config is invalid or has no Issuer; when
@@ -139,9 +166,15 @@ func WithProviderOnly() SetOption {
 // must reject collisions when trusts are registered.
 //
 // ctx bounds construction, including discovery and the first JWKS fetch,
-// which run in parallel. The validators' background JWKS refresh lives until
-// Close. A set whose trusts are all ProviderOnly holds no goroutines and needs
-// no Close.
+// which run in parallel. Each stage can take up to 30 seconds, but only when an
+// endpoint hangs; discovery, with its retries, and the first JWKS fetch run one
+// after the other. An issuer that refuses connections or answers 5xx fails in
+// about a second, because discovery makes 3 attempts about 0.75 seconds apart.
+// At most 16 trusts build at once, so many hanging trusts can take longer. A
+// caller that must start fast passes a ctx with a short deadline; once ctx has
+// expired, every trust without a KeyProvider normally becomes a placeholder.
+// The validators' background JWKS refresh lives until Close. A set whose trusts
+// are all ProviderOnly holds no goroutines and needs no Close.
 func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*TrustSet, []TrustError) {
 	sc := setConfig{clock: time.Now}
 	for _, o := range opts {
@@ -165,6 +198,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 	refuseShared(trusts, errs, "issuer", func(t Trust) string { return strings.TrimRight(t.Config.Issuer, "/") })
 
 	built := make([]*Validator, len(trusts))
+	buildFailed := make([]bool, len(trusts))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxParallelBuilds)
 	for i := range trusts {
@@ -177,6 +211,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 			defer wg.Done()
 			defer func() { <-sem }()
 			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i])
+			buildFailed[i] = errs[i] != nil
 		}()
 	}
 	wg.Wait()
@@ -184,7 +219,21 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 	var report []TrustError
 	for i, t := range trusts {
 		if errs[i] != nil {
-			report = append(report, TrustError{ID: t.ID, Err: errs[i]})
+			// Only a build error can make a placeholder: every earlier
+			// refusal is permanent.
+			placeholder := buildFailed[i] && isTransientBuild(errs[i])
+			err := errs[i]
+			if placeholder {
+				err = fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+			}
+			report = append(report, TrustError{ID: t.ID, Err: err})
+			if placeholder {
+				s.routes[t.Config.Issuer] = &trustEntry{
+					ref:         TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag},
+					unavailable: true,
+					notAfter:    t.NotAfter,
+				}
+			}
 			continue
 		}
 		built[i].policy.trustID = t.ID
@@ -261,9 +310,14 @@ func (s *TrustSet) Close() {
 // a token with a disallowed alg and a payload that fails the strict checks is
 // ReasonMalformed from Verify, while Validator.Validate reports
 // ReasonUnsupportedAlg for it. No key material is used before either check. A
-// trust past its NotAfter is CodeUnavailable with ReasonTrustStale. Otherwise
-// the result is what the trust's Validator would return. One clock reading
-// serves every temporal check.
+// trust past its NotAfter is CodeUnavailable with ReasonTrustStale, also when
+// it is a placeholder. A token for a placeholder trust is CodeUnavailable with
+// ReasonKeysUnavailable. Otherwise the result is what the trust's Validator
+// would return. One clock reading serves every temporal check.
+//
+// Only ReasonUnknownIssuer is safe to pass on to another verifier. Do not pass
+// a token that failed with CodeUnavailable to another verifier: its issuer is
+// known, and its trust is stale or its keys are not available.
 func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 	if s.closed.Load() {
 		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
@@ -282,6 +336,9 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 	if !e.notAfter.IsZero() && !now.Before(e.notAfter) {
 		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonTrustStale,
 			err: fmt.Errorf("trust %q is past its NotAfter %s", e.ref.ID, e.notAfter.UTC().Format(time.RFC3339))}
+	}
+	if e.unavailable {
+		return Principal{}, unavailableError(e.ref.ID)
 	}
 	p, err := e.v.validateAt(ctx, raw, now)
 	if err != nil {

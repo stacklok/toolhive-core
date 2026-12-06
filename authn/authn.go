@@ -996,7 +996,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// the fetch synchronously and returns the underlying error (unlike waiting
 	// on readiness, which would only report context deadline after background
 	// retries).
-	return refreshErr
+	return markTransient(refreshErr)
 }
 
 // errRedirectRefused is returned by the refuse-all CheckRedirect policy that
