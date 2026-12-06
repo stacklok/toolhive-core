@@ -183,6 +183,10 @@ type HttpClientBuilder struct {
 	insecureAllowHTTP     bool
 	proxyResolvesTargets  bool
 	envReader             env.Reader
+
+	// proxyTargetLookup replaces the resolver used by the pre-flight check of
+	// proxied hostnames. Tests set it; nil means net.DefaultResolver.
+	proxyTargetLookup func(ctx context.Context, host string) ([]net.IPAddr, error)
 }
 
 // NewHttpClientBuilder returns a new HttpClientBuilder
@@ -360,6 +364,9 @@ func (b *HttpClientBuilder) Build() (*http.Client, error) {
 		}
 	} else {
 		guard := newGuardedProxy(proxyConfig, b.proxyResolvesTargets)
+		if b.proxyTargetLookup != nil {
+			guard.lookup = b.proxyTargetLookup
+		}
 		transport.Proxy = guard.proxy
 		transport.DialContext = guard.dialContext
 		transport.DisableKeepAlives = true

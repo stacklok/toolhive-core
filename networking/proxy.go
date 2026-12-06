@@ -167,7 +167,7 @@ func (g *guardedProxy) checkTarget(ctx context.Context, rawHost string) error {
 	if err != nil {
 		return fmt.Errorf("refusing to proxy request to %q: %w", rawHost, err)
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseIPLiteral(host); ip != nil {
 		if IsPrivateIP(ip) {
 			return fmt.Errorf("refusing to proxy request to %q: %w", host, ErrPrivateIPAddress)
 		}
@@ -189,6 +189,17 @@ func (g *guardedProxy) checkTarget(ctx context.Context, rawHost string) error {
 		}
 	}
 	return nil
+}
+
+// parseIPLiteral parses host as an IP address, ignoring an IPv6 zone
+// ("fe80::1%eth0"), which net.ParseIP rejects. Without this, a zoned literal
+// would be treated as a hostname, and skip the IP check when the proxy
+// resolves targets. It returns nil when host is not an IP literal.
+func parseIPLiteral(host string) net.IP {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	return net.ParseIP(host)
 }
 
 // dialContext is installed as http.Transport.DialContext. It dials a selected

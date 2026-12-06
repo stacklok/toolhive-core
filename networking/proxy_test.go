@@ -5,6 +5,7 @@ package networking
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -59,6 +60,7 @@ const (
 	testIdPHost          = "idp.example"
 	testNoProxyHost      = "internal.example"
 	testPunycodeHost     = "xn--bcher-kva.example"
+	testInvalidIDNHost   = "-ü-.example"
 	testProxyAddr        = "proxy.example:3128"
 	testHTTPProxyURL     = "http://h.example:3128"
 	testHTTPSProxyURL    = "http://s.example:3128"
@@ -139,8 +141,9 @@ func TestDialAddr(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		proxy string
-		want  string
+		proxy   string
+		want    string
+		wantErr bool
 	}{
 		{proxy: "http://proxy.example", want: "proxy.example:80"},
 		{proxy: testTLSProxyURL, want: "proxy.example:443"},
@@ -152,6 +155,7 @@ func TestDialAddr(t *testing.T) {
 		{proxy: "http://Proxy.Example:3128", want: testProxyAddr},
 		{proxy: "https://ｌｏｃａｌｈｏｓｔ:3129", want: "localhost:3129"},
 		{proxy: "http://Bücher.example", want: "xn--bcher-kva.example:80"},
+		{proxy: "http://" + testInvalidIDNHost, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -159,6 +163,11 @@ func TestDialAddr(t *testing.T) {
 			t.Parallel()
 			u, err := url.Parse(tt.proxy)
 			require.NoError(t, err)
+			if tt.wantErr {
+				_, err := dialAddr(u)
+				assert.Error(t, err)
+				return
+			}
 			assert.Equal(t, tt.want, mustDialAddr(t, u))
 		})
 	}
@@ -178,7 +187,7 @@ func TestCanonicalHost(t *testing.T) {
 		{host: "ｌｏｃａｌｈｏｓｔ", want: "localhost"},
 		{host: "Bücher.example", want: testPunycodeHost},
 		{host: "１０.０.０.１", want: testOtherPrivateIP},
-		{host: "-ü-.example", wantErr: true},
+		{host: testInvalidIDNHost, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -248,12 +257,22 @@ func TestGuardedProxy_CheckTarget(t *testing.T) {
 			},
 		},
 		{name: "full-width IP literal is checked as an IP", host: "１０.０.０.１", wantErr: true, wantPrivIP: true},
-		{name: "invalid IDN fails closed", host: "-ü-.example", wantErr: true},
+		{name: "invalid IDN fails closed", host: testInvalidIDNHost, wantErr: true},
 		{name: "proxy resolves targets: hostname is not resolved", host: testIdPHost, proxyResolves: true},
 		{
 			name: "proxy resolves targets: private IP literal still refused", host: testPrivateIP,
 			proxyResolves: true, wantErr: true, wantPrivIP: true,
 		},
+		{name: "zoned link-local literal", host: "fe80::1%eth0", wantErr: true, wantPrivIP: true},
+		{
+			name: "proxy resolves targets: zoned link-local literal still refused", host: "fe80::1%eth0",
+			proxyResolves: true, wantErr: true, wantPrivIP: true,
+		},
+		{
+			name: "proxy resolves targets: zoned IPv4-mapped metadata literal still refused",
+			host: "::ffff:169.254.169.254%eth0", proxyResolves: true, wantErr: true, wantPrivIP: true,
+		},
+		{name: "proxy resolves targets: zoned public literal is allowed", host: "2606:4700::1%eth0", proxyResolves: true},
 	}
 
 	for _, tt := range tests {
@@ -338,6 +357,61 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 	}
 }
 
+// TestGuardedProxy_Proxy_InvalidHost pins that a host name that cannot be
+// canonicalised is refused on both the direct and the proxied path.
+func TestGuardedProxy_Proxy_InvalidHost(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		cfg       httpproxy.Config
+		wantMatch string
+	}{
+		{name: "direct request", cfg: httpproxy.Config{}, wantMatch: "refusing direct request"},
+		{name: "proxied request", cfg: httpproxy.Config{HTTPProxy: testHTTPProxyURL}, wantMatch: "refusing to proxy"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(&tt.cfg, false)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+testInvalidIDNHost+"/", nil)
+			require.NoError(t, err)
+			got, err := g.proxy(req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantMatch)
+			assert.Contains(t, err.Error(), "invalid host name")
+			assert.Nil(t, got)
+		})
+	}
+}
+
+func TestGuardedProxy_IsProxyAddr(t *testing.T) {
+	t.Parallel()
+
+	g := newGuardedProxy(&httpproxy.Config{HTTPSProxy: "http://" + testProxyAddr}, false)
+
+	tests := []struct {
+		addr string
+		want bool
+	}{
+		{addr: testProxyAddr, want: true},
+		{addr: "PROXY.Example:3128", want: true},
+		{addr: "ｐｒｏｘｙ.example:3128", want: true},
+		{addr: "proxy.example:80"},
+		{addr: "other.example:3128"},
+		{addr: "proxy.example"},
+		{addr: testInvalidIDNHost + ":3128"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, g.isProxyAddr(tt.addr))
+		})
+	}
+}
+
 func TestGuardedProxy_IDNProxyHosts(t *testing.T) {
 	t.Parallel()
 
@@ -346,6 +420,8 @@ func TestGuardedProxy_IDNProxyHosts(t *testing.T) {
 		cfg    httpproxy.Config
 		target string
 	}{
+		// Each request is direct: httpproxy never proxies localhost, and the
+		// punycode case is an http:// target with only HTTPS_PROXY set.
 		{
 			name:   "full-width localhost proxy, ASCII direct request",
 			cfg:    httpproxy.Config{HTTPSProxy: "https://ｌｏｃａｌｈｏｓｔ:3129"},
@@ -358,7 +434,7 @@ func TestGuardedProxy_IDNProxyHosts(t *testing.T) {
 		},
 		{
 			name:   "punycode proxy, Unicode direct request",
-			cfg:    httpproxy.Config{HTTPSProxy: "http://xn--bcher-kva.example:3128", NoProxy: testPunycodeHost},
+			cfg:    httpproxy.Config{HTTPSProxy: "http://xn--bcher-kva.example:3128"},
 			target: "http://bücher.example:3128/",
 		},
 	}
@@ -401,6 +477,11 @@ func TestNewGuardedProxy_ProxyAddrs(t *testing.T) {
 			want: []string{},
 		},
 		{name: "unparsable value is skipped", cfg: httpproxy.Config{HTTPSProxy: "%zz"}, want: []string{}},
+		{
+			name: "host that cannot be canonicalised is skipped",
+			cfg:  httpproxy.Config{HTTPSProxy: "http://" + testInvalidIDNHost + ":3128"},
+			want: []string{},
+		},
 	}
 
 	for _, tt := range tests {
@@ -431,6 +512,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 		proxyResolves bool
 		env           func(proxyURL string) mapEnv
 		target        string
+		lookupErr     error
 		wantProxied   bool
 		wantErr       error
 		wantErrMatch  string
@@ -478,7 +560,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			wantErrMatch: "refusing direct request to proxy address",
 		},
 		{
-			name:          "guard on, proxy resolves targets: unresolvable hostname goes through the proxy",
+			name:          "guard on, proxy resolves targets: hostname goes through the proxy unresolved",
 			proxyResolves: true,
 			env:           func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
 			target:        "http://jwks.unresolvable.invalid/jwks.json",
@@ -488,7 +570,23 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			name:         "guard on: unresolvable hostname is refused by default",
 			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
 			target:       "http://jwks.unresolvable.invalid/jwks.json",
+			lookupErr:    errors.New("no such host"),
 			wantErrMatch: "could not resolve host",
+		},
+		{
+			name:          "guard on, proxy resolves targets: loopback target is still dialed directly and guarded",
+			proxyResolves: true,
+			env:           func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:        "http://localhost/jwks.json",
+			wantErr:       ErrPrivateIPAddress,
+		},
+		{
+			name:          "guard on, proxy resolves targets: direct request to the proxy's own address is refused",
+			proxyResolves: true,
+			env:           func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:        proxySelf,
+			wantErr:       errProxyAddressRefused,
+			wantErrMatch:  "refusing direct request to proxy address",
 		},
 		{
 			name:         "guard off: private target goes through the proxy",
@@ -511,12 +609,21 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			}))
 			t.Cleanup(proxy.Close)
 
-			client, err := NewHttpClientBuilder().
+			builder := NewHttpClientBuilder().
 				WithEnvReader(tt.env(proxy.URL)).
 				WithPrivateIPs(tt.allowPrivate).
 				WithProxyResolvesTargets(tt.proxyResolves).
-				WithInsecureAllowHTTP(true).
-				Build()
+				WithInsecureAllowHTTP(true)
+			// Never consult the host's resolver: a case that expects a lookup
+			// sets lookupErr, and any other lookup fails the test.
+			builder.proxyTargetLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
+				if tt.lookupErr != nil {
+					return nil, tt.lookupErr
+				}
+				t.Errorf("unexpected lookup of %q", host)
+				return nil, errors.New("unexpected lookup")
+			}
+			client, err := builder.Build()
 			require.NoError(t, err)
 
 			target := tt.target
@@ -730,9 +837,9 @@ func TestHttpClientBuilder_Build_HTTPSThroughConnectProxy(t *testing.T) {
 			case tt.wantErr != nil:
 				require.ErrorIs(t, err, tt.wantErr)
 			default:
-				require.Error(t, err)
-				assert.NotErrorIs(t, err, ErrPrivateIPAddress)
-				assert.NotErrorIs(t, err, errProxyAddressRefused)
+				// The tunnel was set up and TLS then rejected the certificate.
+				var hostErr x509.HostnameError
+				require.ErrorAs(t, err, &hostErr)
 			}
 			assert.Equal(t, tt.wantConnect, connects())
 		})
