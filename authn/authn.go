@@ -229,11 +229,9 @@ type Config struct {
 	// HTTPS_PROXY, HTTP_PROXY and NO_PROXY, so discovery and JWKS fetches work
 	// behind an egress proxy; see networking.HttpClientBuilder.Build for how
 	// the private-IP guard applies to proxied requests. Unless AllowPrivateIP
-	// is set, a proxied hostname must still resolve from this host, because
-	// the default client checks where it points before handing it to the
-	// proxy. A host with no DNS for external names can supply a client built
-	// with networking.NewHttpClientBuilder().WithProxyResolvesTargets(true),
-	// which leaves resolution to a proxy that enforces its own egress policy.
+	// or ProxyResolvesTargets is set, a proxied hostname must still resolve
+	// from this host, because the default client checks where it points
+	// before handing it to the proxy.
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
@@ -281,6 +279,18 @@ type Config struct {
 	// It applies ONLY to the default client. A caller-supplied HTTPClient brings
 	// its own dial policy; see that field.
 	AllowPrivateIP bool
+
+	// ProxyResolvesTargets lets a proxied discovery or JWKS request go to the
+	// egress proxy without first resolving its hostname on this host, for a
+	// host with no DNS for external names. The proxy then resolves the name,
+	// so set it only when the proxy enforces its own egress policy. IP-literal
+	// targets are still checked. It has no effect on requests that are not
+	// proxied, or when AllowPrivateIP is set; see
+	// networking.HttpClientBuilder.WithProxyResolvesTargets.
+	//
+	// It applies ONLY to the default client, for the same reason as
+	// AllowPrivateIP.
+	ProxyResolvesTargets bool
 
 	// CACertPath optionally points at a PEM CA bundle used to verify the
 	// discovery and JWKS endpoints, for an issuer fronted by a private CA.
@@ -350,7 +360,8 @@ type Config struct {
 	// keys, for example keys taken from a directory service, so that the
 	// issuer URL is never contacted. It requires KeyProvider, and the settings
 	// that only configure fetching (JWKSURL, HTTPClient, CACertPath,
-	// AuthTokenFile, AllowPrivateIP and MaxJWKSStaleness) must be unset.
+	// AuthTokenFile, AllowPrivateIP, ProxyResolvesTargets and
+	// MaxJWKSStaleness) must be unset.
 	ProviderOnly bool
 }
 
@@ -492,7 +503,13 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	// A ProviderOnly validator never fetches, so it gets no client.
 	var httpClient *http.Client
 	if !cfg.ProviderOnly {
-		httpClient, err = newHTTPClient(cfg.HTTPClient, cfg.AllowPrivateIP, cfg.CACertPath, cfg.AuthTokenFile, cfg.Redirects)
+		httpClient, err = newHTTPClient(cfg.HTTPClient, httpClientOptions{
+			allowPrivateIP:       cfg.AllowPrivateIP,
+			proxyResolvesTargets: cfg.ProxyResolvesTargets,
+			caCertPath:           cfg.CACertPath,
+			authTokenFile:        cfg.AuthTokenFile,
+			redirects:            cfg.Redirects,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -638,6 +655,7 @@ func (c *Config) validateProviderOnly() error {
 		{"ca_cert_path", c.CACertPath != ""},
 		{"auth_token_file", c.AuthTokenFile != ""},
 		{"allow_private_ip", c.AllowPrivateIP},
+		{"proxy_resolves_targets", c.ProxyResolvesTargets},
 		{"max_jwks_staleness", c.MaxJWKSStaleness != 0},
 	} {
 		if f.set {
@@ -981,6 +999,16 @@ func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error
 	return refuseRedirects
 }
 
+// httpClientOptions are the Config settings that build the default client.
+// Except for redirects, they are ignored for a supplied client.
+type httpClientOptions struct {
+	allowPrivateIP       bool
+	proxyResolvesTargets bool
+	caCertPath           string
+	authTokenFile        string
+	redirects            RedirectPolicy
+}
+
 // newHTTPClient returns base when non-nil, else a secure-by-default client
 // built by the networking package. In both cases the transport is wrapped so
 // response bodies are capped at maxResponseBody.
@@ -992,7 +1020,7 @@ func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error
 // is why the default path must not be the weak one — the https scheme check and
 // redirect refusal alone do not classify the address a name resolves to.
 //
-// authTokenFile, when non-empty, attaches a bearer token (re-read from the
+// opts.authTokenFile, when non-empty, attaches a bearer token (re-read from the
 // file on each request by networking) to outbound discovery/JWKS requests,
 // for an IdP whose own endpoints are gated. networking.Build() installs
 // SameHostRedirectPolicy whenever a token file is set, so the token is not
@@ -1001,19 +1029,19 @@ func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error
 // a different host under either policy.
 //
 // For a SUPPLIED client, a nil CheckRedirect is replaced with the policy that
-// redirects selects (same host by default) and a zero Timeout with
+// opts.redirects selects (same host by default) and a zero Timeout with
 // defaultHTTPTimeout, so a bare &http.Client{} cannot silently drop the
 // redirect policy or the fetch bound. Explicit caller values for either field
 // are preserved. The dial guard and AuthTokenFile CANNOT be retrofitted onto a
 // supplied client's transport, though: see the Config.HTTPClient docs.
-func newHTTPClient(
-	base *http.Client, allowPrivateIP bool, caCertPath, authTokenFile string, redirects RedirectPolicy,
-) (*http.Client, error) {
+func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, error) {
+	redirects := opts.redirects
 	if base == nil {
 		built, err := networking.NewHttpClientBuilder().
-			WithPrivateIPs(allowPrivateIP).
-			WithCABundle(caCertPath).
-			WithTokenFromFile(authTokenFile).
+			WithPrivateIPs(opts.allowPrivateIP).
+			WithProxyResolvesTargets(opts.proxyResolvesTargets).
+			WithCABundle(opts.caCertPath).
+			WithTokenFromFile(opts.authTokenFile).
 			WithInsecureAllowHTTP(true). // scheme policy is enforced by validateHTTPSURI
 			WithTimeout(defaultHTTPTimeout).
 			Build()

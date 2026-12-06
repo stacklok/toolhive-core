@@ -416,7 +416,7 @@ func TestRedirectPolicyHTTPClient(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			start, other := tt.build(t)
-			client, err := newHTTPClient(nil, true, "", "", tt.policy)
+			client, err := newHTTPClient(nil, httpClientOptions{allowPrivateIP: true, redirects: tt.policy})
 			require.NoError(t, err)
 
 			resp, err := client.Get(start)
@@ -482,7 +482,7 @@ func TestRedirectSchemeDowngrade(t *testing.T) {
 	require.NoError(t, os.WriteFile(pemPath, pem.EncodeToMemory(&pem.Block{
 		Type: "CERTIFICATE", Bytes: tlsSrv.Certificate().Raw}), 0o600))
 
-	client, err := newHTTPClient(nil, true, pemPath, "", RedirectsSameHost)
+	client, err := newHTTPClient(nil, httpClientOptions{allowPrivateIP: true, caCertPath: pemPath, redirects: RedirectsSameHost})
 	require.NoError(t, err)
 
 	_, err = client.Get(tlsSrv.URL + "/downgrade")
@@ -532,7 +532,7 @@ func TestRedirectsWithSuppliedClient(t *testing.T) {
 				}
 				okHandler(w, r)
 			})
-			client, err := newHTTPClient(&http.Client{CheckRedirect: tt.check}, false, "", "", tt.policy)
+			client, err := newHTTPClient(&http.Client{CheckRedirect: tt.check}, httpClientOptions{redirects: tt.policy})
 			require.NoError(t, err)
 
 			resp, err := client.Get(self.srv.URL + startPath)
@@ -568,7 +568,7 @@ func TestAuthTokenFileAcrossRedirects(t *testing.T) {
 			}
 			okHandler(w, r)
 		})
-		client, err := newHTTPClient(nil, true, "", tokenFile(t, secret), RedirectsSameHost)
+		client, err := newHTTPClient(nil, httpClientOptions{allowPrivateIP: true, authTokenFile: tokenFile(t, secret), redirects: RedirectsSameHost})
 		require.NoError(t, err)
 		resp, err := client.Get(self.srv.URL + startPath)
 		require.NoError(t, err)
@@ -587,7 +587,7 @@ func TestAuthTokenFileAcrossRedirects(t *testing.T) {
 			t.Parallel()
 			other := newRecorder(t, okHandler)
 			self := newRecorder(t, redirectTo(other.srv.URL))
-			client, err := newHTTPClient(nil, true, "", tokenFile(t, secret), tc.policy)
+			client, err := newHTTPClient(nil, httpClientOptions{allowPrivateIP: true, authTokenFile: tokenFile(t, secret), redirects: tc.policy})
 			require.NoError(t, err)
 			_, err = client.Get(self.srv.URL)
 			require.Error(t, err)

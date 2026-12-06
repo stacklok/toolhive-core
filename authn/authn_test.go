@@ -526,7 +526,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		t.Cleanup(redirector.Close)
 
 		// The bare supplied client must get the redirect-refusal policy applied.
-		client, err := newHTTPClient(&http.Client{}, false, "", "", RedirectsNone) // nil CheckRedirect, zero Timeout
+		client, err := newHTTPClient(&http.Client{}, httpClientOptions{redirects: RedirectsNone}) // nil CheckRedirect, zero Timeout
 		require.NoError(t, err)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, redirector.URL+"/jwks.json", nil)
 		require.NoError(t, err)
@@ -1048,7 +1048,7 @@ func TestDisableLeewayValidation(t *testing.T) {
 func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	t.Parallel()
 
-	client, err := newHTTPClient(nil, false, "", "", RedirectsNone)
+	client, err := newHTTPClient(nil, httpClientOptions{redirects: RedirectsNone})
 	require.NoError(t, err)
 	// The default chain is limitedTransport (authn's body cap) ->
 	// networking.ValidatingTransport -> *http.Transport. Unwrap to the bottom.
@@ -1073,23 +1073,48 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 	t.Setenv("NO_PROXY", "")
 	t.Setenv("no_proxy", "")
 
-	client, err := newHTTPClient(nil, false, "", "", RedirectsSameHost)
-	require.NoError(t, err)
-	capped, ok := client.Transport.(limitedTransport)
-	require.True(t, ok)
-	validating, ok := capped.base.(*networking.ValidatingTransport)
-	require.True(t, ok)
-	transport, ok := validating.Transport.(*http.Transport)
-	require.True(t, ok)
-	require.NotNil(t, transport.Proxy, "the default client must honour proxy environment variables")
+	tests := []struct {
+		name                 string
+		proxyResolvesTargets bool
+		target               string
+	}{
+		{
+			// A public IP literal, so the private-IP pre-flight check needs no DNS.
+			name:   "IP literal target",
+			target: "https://93.184.215.14/jwks.json",
+		},
+		{
+			// With ProxyResolvesTargets the hostname is not resolved here, so
+			// a name this host cannot resolve is still routed to the proxy.
+			name:                 "hostname left to the proxy",
+			proxyResolvesTargets: true,
+			target:               "https://idp.unresolvable.invalid/jwks.json",
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newHTTPClient(nil, httpClientOptions{
+				proxyResolvesTargets: tt.proxyResolvesTargets,
+				redirects:            RedirectsSameHost,
+			})
+			require.NoError(t, err)
+			capped, ok := client.Transport.(limitedTransport)
+			require.True(t, ok)
+			validating, ok := capped.base.(*networking.ValidatingTransport)
+			require.True(t, ok)
+			transport, ok := validating.Transport.(*http.Transport)
+			require.True(t, ok)
+			require.NotNil(t, transport.Proxy, "the default client must honour proxy environment variables")
 
-	// A public IP literal, so the private-IP pre-flight check needs no DNS.
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://93.184.215.14/jwks.json", nil)
-	require.NoError(t, err)
-	proxyURL, err := transport.Proxy(req)
-	require.NoError(t, err)
-	require.NotNil(t, proxyURL, "a JWKS fetch must be routed through HTTPS_PROXY")
-	assert.Equal(t, "http://egress-proxy.example:3128", proxyURL.String())
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			proxyURL, err := transport.Proxy(req)
+			require.NoError(t, err)
+			require.NotNil(t, proxyURL, "a JWKS fetch must be routed through HTTPS_PROXY")
+			assert.Equal(t, "http://egress-proxy.example:3128", proxyURL.String())
+		})
+	}
 }
 
 // TestFailedConstructionDoesNotLeakGoroutines pins a property a consumer depends
