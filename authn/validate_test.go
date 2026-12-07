@@ -992,8 +992,23 @@ func TestValidateWrongTypedClaim(t *testing.T) {
 			requireAuthnError(t, err, CodeInvalidToken, ReasonInvalidClaims)
 			assert.NotEqual(t, ReasonMalformed, err.(*Error).Reason,
 				"a wrong-typed claim on a signed JWT must NOT map to ReasonMalformed (introspection trigger)")
+			assert.Contains(t, err.Error(), "token claims are invalid: \"",
+				"parser text must be quoted")
 		})
 	}
+}
+
+// TestMapParseErrorMalformedIsQuoted checks that the malformed arm quotes
+// parser text, which can carry attacker-controlled bytes, and does not expose
+// the upstream sentinel to callers.
+func TestMapParseErrorMalformedIsQuoted(t *testing.T) {
+	t.Parallel()
+
+	err := mapParseError(fmt.Errorf("a\nb: %w", jwt.ErrTokenMalformed), false)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.Contains(t, err.Error(), `token payload is not a valid claim set: "a\nb`)
+	assert.False(t, errors.Is(err, jwt.ErrTokenMalformed))
 }
 
 // --- H1 unknown-kid recovery ----------------------------------------------

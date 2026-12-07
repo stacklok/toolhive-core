@@ -488,7 +488,10 @@ func mapParseError(err error, kidSeen bool) error {
 	}
 	switch {
 	case errors.Is(err, jwt.ErrTokenMalformed):
-		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
+		// Parser errors may include attacker-controlled token text. Quote it
+		// before returning because authn errors can reach logs.
+		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: fmt.Errorf("token payload is not a valid claim set: %s", quoteUntrusted(err.Error()))}
 	case errors.Is(err, jwt.ErrTokenSignatureInvalid):
 		return &Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: err}
 	case errors.Is(err, jwt.ErrTokenUnverifiable):
@@ -535,7 +538,10 @@ func mapParseError(err error, kidSeen bool) error {
 		// a numeric iss. That must not be ReasonMalformed: doing so would
 		// silently route every unenumerated golang-jwt error into ToolHive's
 		// introspection fallback.
-		return &Error{Code: CodeInvalidToken, Reason: ReasonInvalidClaims, err: err}
+		// Any other parser error may include attacker-controlled token text.
+		// Quote it before returning because authn errors can reach logs.
+		return &Error{Code: CodeInvalidToken, Reason: ReasonInvalidClaims,
+			err: fmt.Errorf("token claims are invalid: %s", quoteUntrusted(err.Error()))}
 	}
 }
 
