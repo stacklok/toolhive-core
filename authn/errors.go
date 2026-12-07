@@ -160,9 +160,10 @@ const (
 	// but different urgency — a revocation may already have been published.
 	ReasonKeysStale Reason = "keys_stale"
 	// ReasonTokenType indicates the "typ" header does not match any entry in
-	// Config.AcceptedTokenTypes (e.g. an ID token presented as an access
-	// token), or is present but not a string. The non-string case applies even
-	// when AcceptedTokenTypes is empty.
+	// Config.AcceptedTokenTypes (e.g. an ID token presented as an access token),
+	// or is present but not a string. A missing "typ" is refused only when
+	// AcceptedTokenTypes is non-empty and Config.AllowMissingTokenType is false;
+	// a present but empty "typ" is not missing.
 	ReasonTokenType Reason = "token_type"
 	// ReasonInvalidClaims indicates the token parsed as a structurally valid
 	// JWT but its claim set was rejected by golang-jwt for a reason this
@@ -173,8 +174,8 @@ const (
 	// introspecting, no matter which claim check subsequently failed it.
 	ReasonInvalidClaims Reason = "invalid_claims"
 	// ReasonTokenKind indicates the token is not an access token for this
-	// endpoint: its `typ` is on the default deny list, or it carries a `cnf`
-	// claim and Config.AllowCNF is not set.
+	// endpoint: its `typ` is on the default deny list or Config.DeniedTokenTypes,
+	// or it carries a `cnf` claim and Config.AllowCNF is not set.
 	ReasonTokenKind Reason = "token_kind"
 	// ReasonCheck indicates a Check rejected the token, returned an error or
 	// panicked.

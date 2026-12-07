@@ -309,6 +309,71 @@ func TestValidateConfigAgreesWithNewValidator(t *testing.T) {
 	}
 }
 
+func TestValidateConfigTokenTypeOptions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		accepted     []string
+		denied       []string
+		allowMissing bool
+		wantErr      string
+	}{
+		{name: "valid denied types", denied: []string{typExtraDenied, "application/bar+jwt"}},
+		{name: "empty denied type", denied: []string{""}, wantErr: "authn: denied_token_types[0] must not be empty"},
+		{name: "padded denied type", denied: []string{typExtraDenied, " bar+jwt "}, wantErr: "authn: denied_token_types[1] must not have leading or trailing whitespace"},
+		{name: "prefix only denied type", denied: []string{"APPLICATION/"}, wantErr: "authn: denied_token_types[0] must not be empty"},
+		{name: "overlapping different spellings", accepted: []string{typAccessToken}, denied: []string{typExtraDenied, typApplicationUpperAccessToken}, wantErr: "authn: denied_token_types[1] overlaps with accepted_token_types"},
+		{name: "overlapping reverse spellings", accepted: []string{"APPLICATION/AT+JWT"}, denied: []string{typAccessToken}, wantErr: "authn: denied_token_types[0] overlaps with accepted_token_types"},
+		{name: "distinct allow and deny", accepted: []string{typAccessToken}, denied: []string{typExtraDenied}},
+		{name: "allow default denied type", accepted: []string{"oauth-wag+jwt"}},
+		{name: "allow missing without allow list", allowMissing: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validConfig()
+			cfg.AcceptedTokenTypes = tt.accepted
+			cfg.DeniedTokenTypes = tt.denied
+			cfg.AllowMissingTokenType = tt.allowMissing
+
+			_, err := ValidateConfig(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateConfigDeniedTokenTypesCloned(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	cfg := js.configFor()
+	cfg.DeniedTokenTypes = []string{typExtraDenied}
+	got, err := ValidateConfig(cfg)
+	require.NoError(t, err)
+	v, err := NewValidator(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	cfg.DeniedTokenTypes[0] = "bar+jwt"
+	assert.Equal(t, []string{typExtraDenied}, got.DeniedTokenTypes)
+	got.DeniedTokenTypes[0] = "baz+jwt"
+	assert.Equal(t, []string{"bar+jwt"}, cfg.DeniedTokenTypes)
+
+	token := rsaKey.mint(t, js.srv.URL, withHeader("typ", typExtraDenied))
+	_, err = v.Validate(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonTokenKind)
+
+	token = rsaKey.mint(t, js.srv.URL, withHeader("typ", "bar+jwt"))
+	_, err = v.Validate(context.Background(), token)
+	require.NoError(t, err)
+}
+
 // TestValidateConfigNormalizesWithoutTouchingTheCaller covers the two promises a
 // caller relies on when holding a validated Config: the defaults are actually
 // applied, and neither the caller's struct nor its slice backing arrays are

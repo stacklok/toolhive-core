@@ -161,12 +161,17 @@ type Config struct {
 	// trimmed from either side: a padded entry is a configuration error, and a
 	// padded `typ` never matches.
 	//
-	// Empty (the default) accepts any `typ`, including none, except ID-JAG,
-	// WAG, logout, security event, DPoP and token introspection JWTs, which
-	// are refused with ReasonTokenKind unless listed here. It cannot default
-	// to requiring RFC 9068's "at+jwt": that is a SHOULD, and many IdPs emit
-	// "JWT" or omit the header entirely, so a default would reject conformant
-	// tokens.
+	// When AcceptedTokenTypes is empty, a missing `typ` is accepted, as is any
+	// string `typ` that is on neither the default deny list nor DeniedTokenTypes,
+	// including an empty string. A present non-string `typ` is refused. A
+	// default-denied type can be re-allowed by listing it in AcceptedTokenTypes.
+	// DeniedTokenTypes adds further types to this deny list. With a non-empty
+	// allow list, a missing `typ` is refused unless AllowMissingTokenType is set.
+	// RFC 9068 says `typ`
+	// MUST identify the access-token media type "application/at+jwt" and SHOULD
+	// use its short form "at+jwt". This is not required by default because many
+	// IdPs emit "JWT" or omit the header entirely, rather than issuing RFC 9068
+	// tokens. Allowing an absent `typ` limits its ability to distinguish JWT kinds.
 	//
 	// This guards against ID-token substitution — an ID token sharing the
 	// issuer, audience, subject and expiry of an access token. Note the AUDIENCE
@@ -176,6 +181,17 @@ type Config struct {
 	// resource audience, because in those cases the audience check cannot tell
 	// the two kinds of token apart.
 	AcceptedTokenTypes []string
+
+	// AllowMissingTokenType permits a token with no `typ` header when
+	// AcceptedTokenTypes is non-empty. A present but empty `typ` is not missing.
+	// With no allow list, missing `typ` is already accepted, so this has no effect.
+	AllowMissingTokenType bool
+
+	// DeniedTokenTypes adds types to the default deny list; matching tokens are
+	// refused with ReasonTokenKind. Entries use the same comparison and validation
+	// as AcceptedTokenTypes and must not overlap with that list. A default-denied
+	// type may still be re-allowed through AcceptedTokenTypes alone.
+	DeniedTokenTypes []string
 
 	// AllowCNF accepts tokens that carry a `cnf` claim. By default they are
 	// refused with ReasonTokenKind: they are bound to a key this package does
@@ -485,6 +501,7 @@ func ValidateConfig(cfg Config) (Config, error) {
 	// cloning first is equivalent to cloning after, and safer to keep that way.
 	cfg.Audiences = slices.Clone(cfg.Audiences)
 	cfg.AcceptedTokenTypes = slices.Clone(cfg.AcceptedTokenTypes)
+	cfg.DeniedTokenTypes = slices.Clone(cfg.DeniedTokenTypes)
 	cfg.Checks = slices.Clone(cfg.Checks)
 	cfg.Algs = slices.Clone(cfg.Algs)
 	if err := cfg.validate(); err != nil {
@@ -714,7 +731,18 @@ func (c *Config) validateAcceptance() error {
 	if slices.Contains(c.Checks, nil) {
 		return errors.New("authn: checks must not contain a nil entry")
 	}
-	return validateTypeEntries("accepted_token_types", c.AcceptedTokenTypes)
+	if err := validateTypeEntries("accepted_token_types", c.AcceptedTokenTypes); err != nil {
+		return err
+	}
+	if err := validateTypeEntries("denied_token_types", c.DeniedTokenTypes); err != nil {
+		return err
+	}
+	for i, denied := range c.DeniedTokenTypes {
+		if matchesType(denied, c.AcceptedTokenTypes) {
+			return fmt.Errorf("authn: denied_token_types[%d] overlaps with accepted_token_types", i)
+		}
+	}
+	return nil
 }
 
 // validateLeeway checks the clock-skew tolerance policy and fills in the

@@ -140,6 +140,49 @@ func TestTrustSetPerTrustPolicy(t *testing.T) {
 	}
 }
 
+func TestTrustSetPerTrustTokenTypes(t *testing.T) {
+	t.Parallel()
+
+	a, b := newTSIssuer(t), newTSIssuer(t)
+	ta, tb := a.trust("a"), b.trust("b")
+	ta.Config.AcceptedTokenTypes = []string{typAccessToken}
+	ta.Config.AllowMissingTokenType = true
+	tb.Config.AcceptedTokenTypes = []string{typAccessToken}
+	tb.Config.DeniedTokenTypes = []string{typExtraDenied}
+	s := newSet(t, []Trust{ta, tb})
+
+	tests := []struct {
+		name   string
+		issuer tsIssuer
+		header string
+		want   Reason
+		wantID string
+	}{
+		{"a missing typ", a, testHeaderWithoutTyp, "", "a"},
+		{"b missing typ", b, testHeaderWithoutTyp, ReasonTokenType, ""},
+		{"a extra typ", a, testHeaderExtraDeniedTyp, ReasonTokenType, ""},
+		{"b extra typ", b, testHeaderExtraDeniedTyp, ReasonTokenKind, ""},
+		{"a listed typ", a, testHeaderAccessTokenTyp, "", "a"},
+		{"b listed typ", b, testHeaderAccessTokenTyp, "", "b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			payload, err := json.Marshal(defaultClaims(tt.issuer.url()))
+			require.NoError(t, err)
+			token := signRaw(t, jwt.SigningMethodRS256, tt.issuer.key.priv, []byte(tt.header), payload)
+			p, err := s.Verify(context.Background(), token)
+			if tt.want != "" {
+				requireAuthnError(t, err, CodeInvalidToken, tt.want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, p.Trust.ID)
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
+}
+
 func TestTrustSetStrictHeader(t *testing.T) {
 	t.Parallel()
 

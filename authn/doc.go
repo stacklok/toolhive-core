@@ -45,7 +45,9 @@
 //     mTLS) is not checked.
 //   - A token whose typ is an ID-JAG, Workload Authorization Grant, logout,
 //     security event, DPoP or token introspection type is refused with
-//     ReasonTokenKind.
+//     ReasonTokenKind. DeniedTokenTypes adds types to that deny list.
+//     AllowMissingTokenType accepts a token without a typ when an allow list is
+//     set.
 //   - The default HTTP client refuses private addresses. It stops after 15
 //     seconds and reads at most 1 MiB. A client that you supply in
 //     Config.HTTPClient does not get the private-address check.
