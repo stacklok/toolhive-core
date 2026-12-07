@@ -1135,6 +1135,69 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 	}
 }
 
+// TestNewValidatorThroughTrustedProxy drives NewValidator through a local
+// forward proxy with an issuer this host cannot resolve, so the Config fields
+// are pinned through the public constructor rather than newHTTPClient. It
+// cannot run in parallel because it sets process environment variables.
+func TestNewValidatorThroughTrustedProxy(t *testing.T) {
+	const issuer = "http://idp.unresolvable.invalid"
+	var jwksHits, proxyHits atomic.Int32
+	discovery := serveDiscovery(issuer, issuer+"/jwks.json", &jwksHits)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		discovery(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tests := []struct {
+		name                 string
+		trustedProxy         bool
+		proxyResolvesTargets bool
+		wantErr              bool
+	}{
+		{name: "trusted proxy resolving targets: discovery and JWKS go through the proxy", trustedProxy: true, proxyResolvesTargets: true},
+		{
+			// The issuer is not resolved locally, so the pre-flight check fails
+			// closed before the proxy is contacted.
+			name:         "trusted proxy, targets resolved locally: refused",
+			trustedProxy: true,
+			wantErr:      true,
+		},
+		{
+			// The proxy variables are ignored, so the issuer is dialed directly
+			// and the proxy is never contacted.
+			name:    "proxy not trusted: proxy ignored",
+			wantErr: true,
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jwksHits.Store(0)
+			proxyHits.Store(0)
+			cfg := validConfig()
+			cfg.Issuer = issuer
+			cfg.InsecureAllowHTTP = true
+			cfg.TrustedProxy = tt.trustedProxy
+			cfg.ProxyResolvesTargets = tt.proxyResolvesTargets
+
+			v, err := NewValidator(t.Context(), cfg)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Zero(t, proxyHits.Load(), "the proxy must not be contacted")
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			assert.Positive(t, jwksHits.Load(), "the JWKS must be fetched through the proxy")
+		})
+	}
+}
+
 // TestFailedConstructionDoesNotLeakGoroutines pins a property a consumer depends
 // on: NewValidator cancels its lifetime context before returning an error, so a
 // caller that retries construction in a loop — the recommended way to tolerate an

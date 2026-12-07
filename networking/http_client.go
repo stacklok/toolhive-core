@@ -234,7 +234,12 @@ func NewHostScopedClientBuilderWithReader(
 		WithPrivateIPs(allowInsecure || allowPrivateIPs)
 }
 
-// WithCABundle sets the CA certificate bundle path
+// WithCABundle sets the path of a PEM CA bundle that replaces the system
+// roots for TLS verification. The same roots verify the TLS connection to an
+// https:// proxy (HTTPS_PROXY=https://...), so when such a proxy is used the
+// bundle must authenticate both the proxy and the origin servers; a bundle
+// holding only a private origin CA fails the handshake with a publicly
+// trusted proxy.
 func (b *HttpClientBuilder) WithCABundle(path string) *HttpClientBuilder {
 	b.caCertPath = path
 	return b

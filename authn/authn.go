@@ -231,11 +231,16 @@ type Config struct {
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
-	// retrofit onto a client it did not build; AllowPrivateIP and CACertPath are
-	// likewise ignored. Build your client with
-	// networking.NewHttpClientBuilder() (or install
-	// networking.NewPrivateIPBlockingDialContext yourself) or you will have a
-	// weaker configuration than the default.
+	// retrofit onto a client it did not build; AllowPrivateIP, TrustedProxy,
+	// ProxyResolvesTargets and CACertPath are likewise ignored. Build your
+	// client with networking.NewHttpClientBuilder() or you will have a weaker
+	// configuration than the default. Installing
+	// networking.NewPrivateIPBlockingDialContext yourself is equivalent only
+	// for a transport that does not use a proxy: with Proxy set, that dialer
+	// checks the proxy's address, never the discovery or JWKS endpoint. A
+	// proxied client must check each target before handing it to the proxy,
+	// as the builder does with WithTrustedProxy, and the proxy itself must
+	// enforce destination-IP policy.
 	//
 	// What IS still enforced for a supplied client: the 1 MiB response-body cap
 	// (its Transport is wrapped), plus the Redirects policy and the 15s timeout
@@ -308,7 +313,10 @@ type Config struct {
 	TrustedProxy bool
 
 	// CACertPath optionally points at a PEM CA bundle used to verify the
-	// discovery and JWKS endpoints, for an issuer fronted by a private CA.
+	// discovery and JWKS endpoints, for an issuer fronted by a private CA. It
+	// replaces the system roots. With TrustedProxy (or AllowPrivateIP) and an
+	// https:// proxy, the same bundle also verifies the proxy, so it must
+	// hold the proxy's CA as well as the issuer's.
 	//
 	// It applies ONLY to the default client, for the same reason as
 	// AllowPrivateIP.

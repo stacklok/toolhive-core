@@ -5,12 +5,18 @@ package networking
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +27,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -70,6 +77,7 @@ const (
 	testPrivateProxyURL  = "http://10.0.0.5:3128"
 	testMetadataIP       = "169.254.169.254"
 	testEgressProxyURL   = "http://proxy.example:3128"
+	testTunnelTarget     = "example.com:443"
 
 	errMatchRefusingToProxy = "refusing to proxy"
 )
@@ -873,11 +881,14 @@ func TestHttpClientBuilder_Build_ProxyExemptionIsOrderIndependent(t *testing.T) 
 // newConnectProxy starts a forward proxy on loopback that answers CONNECT by
 // tunnelling to backendAddr, whatever target the client named, and records
 // each CONNECT target.
-func newConnectProxy(t *testing.T, backendAddr string) (*httptest.Server, func() []string) {
+//
+// With proxyCert set, the proxy listens over TLS with that certificate, as an
+// https:// proxy.
+func newConnectProxy(t *testing.T, backendAddr string, proxyCert *tls.Certificate) (*httptest.Server, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	targets := []string{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodConnect {
 			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
 			return
@@ -910,6 +921,14 @@ func newConnectProxy(t *testing.T, backendAddr string) (*httptest.Server, func()
 		_ = client.Close()
 		_ = backend.Close()
 	}))
+	if proxyCert == nil {
+		srv.Start()
+	} else {
+		srv.TLS = &tls.Config{Certificates: []tls.Certificate{*proxyCert}, MinVersion: tls.VersionTLS12}
+		// Cases that fail the handshake on purpose would log it.
+		srv.Config.ErrorLog = log.New(io.Discard, "", 0)
+		srv.StartTLS()
+	}
 	t.Cleanup(srv.Close)
 	return srv, func() []string {
 		mu.Lock()
@@ -949,7 +968,7 @@ func TestHttpClientBuilder_Build_HTTPSThroughConnectProxy(t *testing.T) {
 			name:          "hostname target is tunnelled end to end",
 			target:        "https://example.com/jwks.json",
 			proxyResolves: true,
-			wantConnect:   []string{"example.com:443"},
+			wantConnect:   []string{testTunnelTarget},
 			wantBody:      "tunnelled",
 		},
 		{
@@ -970,7 +989,7 @@ func TestHttpClientBuilder_Build_HTTPSThroughConnectProxy(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			proxy, connects := newConnectProxy(t, backend.Listener.Addr().String())
+			proxy, connects := newConnectProxy(t, backend.Listener.Addr().String(), nil)
 
 			client, err := NewHttpClientBuilder().
 				WithEnvReader(mapEnv{envHTTPSProxy: proxy.URL}).
@@ -1049,6 +1068,142 @@ func TestHttpClientBuilder_Build_RedirectThroughProxy(t *testing.T) {
 			_, err = client.Do(req) //nolint:bodyclose // the redirect is refused, so there is no body
 			require.ErrorIs(t, err, tt.wantErr)
 			assert.Equal(t, int32(1), hits.Load(), "only the first hop may reach the proxy")
+		})
+	}
+}
+
+// testCA is a throwaway certificate authority for TLS tests that need
+// certificates from distinct issuers.
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+}
+
+func newTestCA(t *testing.T, name string) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: name},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return &testCA{cert: cert, key: key}
+}
+
+// issue returns a server certificate for host, an IP literal or a DNS name.
+func (ca *testCA) issue(t *testing.T, host string) tls.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{host}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &key.PublicKey, ca.key)
+	require.NoError(t, err)
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+func (ca *testCA) pem() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw})
+}
+
+// TestHttpClientBuilder_Build_HTTPSProxyCABundle pins that WithCABundle also
+// verifies an https:// proxy: the bundle must hold the proxy's CA as well as
+// the origin's.
+func TestHttpClientBuilder_Build_HTTPSProxyCABundle(t *testing.T) {
+	t.Parallel()
+
+	originCA := newTestCA(t, "origin CA")
+	proxyCA := newTestCA(t, "proxy CA")
+
+	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "tunnelled")
+	}))
+	backend.TLS = &tls.Config{
+		Certificates: []tls.Certificate{originCA.issue(t, "example.com")},
+		MinVersion:   tls.VersionTLS12,
+	}
+	backend.Config.ErrorLog = log.New(io.Discard, "", 0)
+	backend.StartTLS()
+	t.Cleanup(backend.Close)
+	proxyCert := proxyCA.issue(t, "127.0.0.1")
+
+	tests := []struct {
+		name        string
+		bundle      [][]byte
+		wantBody    bool
+		wantConnect []string
+	}{
+		{
+			name:        "origin CA only: the proxy handshake fails",
+			bundle:      [][]byte{originCA.pem()},
+			wantConnect: []string{},
+		},
+		{
+			name:        "proxy CA only: the origin handshake fails inside the tunnel",
+			bundle:      [][]byte{proxyCA.pem()},
+			wantConnect: []string{testTunnelTarget},
+		},
+		{
+			name:        "both CAs: the request succeeds",
+			bundle:      [][]byte{originCA.pem(), proxyCA.pem()},
+			wantBody:    true,
+			wantConnect: []string{testTunnelTarget},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			proxy, connects := newConnectProxy(t, backend.Listener.Addr().String(), &proxyCert)
+			caPath := filepath.Join(t.TempDir(), "ca.pem")
+			var bundle []byte
+			for _, b := range tt.bundle {
+				bundle = append(bundle, b...)
+			}
+			require.NoError(t, os.WriteFile(caPath, bundle, 0o600))
+
+			client, err := NewHttpClientBuilder().
+				WithEnvReader(mapEnv{envHTTPSProxy: proxy.URL}).
+				WithCABundle(caPath).
+				WithTrustedProxy(true).
+				WithProxyResolvesTargets(true).
+				Build()
+			require.NoError(t, err)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/jwks.json", nil)
+			require.NoError(t, err)
+			resp, err := client.Do(req)
+			if tt.wantBody {
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				body, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				assert.Equal(t, "tunnelled", string(body))
+			} else {
+				var unknownCA x509.UnknownAuthorityError
+				require.ErrorAs(t, err, &unknownCA)
+			}
+			assert.Equal(t, tt.wantConnect, connects())
 		})
 	}
 }
