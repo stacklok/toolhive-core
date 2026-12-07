@@ -1636,6 +1636,19 @@ func TestPrincipalNeverContainsRawToken(t *testing.T) {
 	p, err := v.Validate(context.Background(), token)
 	require.NoError(t, err)
 
+	segments := strings.Split(token, ".")
+	require.Len(t, segments, 3)
+	decodedPayload, err := base64.RawURLEncoding.DecodeString(segments[1])
+	require.NoError(t, err)
+	decodedHeader, err := base64.RawURLEncoding.DecodeString(segments[0])
+	require.NoError(t, err)
+	require.NotNil(t, p.payload)
+	assert.Equal(t, decodedPayload, *p.payload.data)
+	assert.NotContains(t, string(*p.payload.data), token)
+	assert.NotContains(t, string(*p.payload.data), segments[0])
+	assert.NotContains(t, string(*p.payload.data), string(decodedHeader))
+	assert.NotContains(t, string(*p.payload.data), segments[2])
+
 	// The struct fields never carry the token.
 	assert.NotContains(t, p.Issuer, token)
 	assert.NotContains(t, p.Subject, token)
