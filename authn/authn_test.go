@@ -75,6 +75,11 @@ func TestNewValidatorConfigValidation(t *testing.T) {
 			},
 		},
 		{
+			name:    "proxy resolves targets without trusted proxy",
+			mutate:  func(c *Config) { c.ProxyResolvesTargets = true },
+			wantErr: "proxy_resolves_targets requires trusted_proxy",
+		},
+		{
 			name:    "issuer with fragment",
 			mutate:  func(c *Config) { c.Issuer = "https://issuer.example.com#frag" },
 			wantErr: "fragment",
@@ -526,7 +531,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		t.Cleanup(redirector.Close)
 
 		// The bare supplied client must get the redirect-refusal policy applied.
-		client, err := newHTTPClient(&http.Client{}, false, "", "", RedirectsNone) // nil CheckRedirect, zero Timeout
+		client, err := newHTTPClient(&http.Client{}, httpClientOptions{redirects: RedirectsNone}) // nil CheckRedirect, zero Timeout
 		require.NoError(t, err)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, redirector.URL+"/jwks.json", nil)
 		require.NoError(t, err)
@@ -1048,7 +1053,7 @@ func TestDisableLeewayValidation(t *testing.T) {
 func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	t.Parallel()
 
-	client, err := newHTTPClient(nil, false, "", "", RedirectsNone)
+	client, err := newHTTPClient(nil, httpClientOptions{redirects: RedirectsNone})
 	require.NoError(t, err)
 	// The default chain is limitedTransport (authn's body cap) ->
 	// networking.ValidatingTransport -> *http.Transport. Unwrap to the bottom.
@@ -1061,6 +1066,136 @@ func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	assert.True(t, transport.DisableKeepAlives,
 		"keep-alives must be disabled whenever the dial guard is installed")
 	assert.NotNil(t, transport.DialContext, "the dial guard must be installed by default")
+}
+
+// TestDefaultClientHonoursProxyEnv pins that authn's default discovery/JWKS
+// client follows HTTPS_PROXY only when TrustedProxy is set, so a resource
+// server behind an egress proxy can fetch keys without supplying its own
+// client, and an ambient proxy variable alone changes nothing. It cannot run
+// in parallel because it sets process environment variables.
+func TestDefaultClientHonoursProxyEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://egress-proxy.example:3128")
+	// Clear both spellings: an empty NO_PROXY falls through to no_proxy.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tests := []struct {
+		name                 string
+		trustedProxy         bool
+		proxyResolvesTargets bool
+		target               string
+	}{
+		{
+			name:   "proxy not trusted: environment ignored",
+			target: "https://93.184.215.14/jwks.json",
+		},
+		{
+			// A public IP literal, so the private-IP pre-flight check needs no DNS.
+			name:         "trusted proxy, IP literal target",
+			trustedProxy: true,
+			target:       "https://93.184.215.14/jwks.json",
+		},
+		{
+			// With ProxyResolvesTargets the hostname is not resolved here, so
+			// a name this host cannot resolve is still routed to the proxy.
+			name:                 "trusted proxy, hostname left to the proxy",
+			trustedProxy:         true,
+			proxyResolvesTargets: true,
+			target:               "https://idp.unresolvable.invalid/jwks.json",
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newHTTPClient(nil, httpClientOptions{
+				trustedProxy:         tt.trustedProxy,
+				proxyResolvesTargets: tt.proxyResolvesTargets,
+				redirects:            RedirectsSameHost,
+			})
+			require.NoError(t, err)
+			capped, ok := client.Transport.(limitedTransport)
+			require.True(t, ok)
+			validating, ok := capped.base.(*networking.ValidatingTransport)
+			require.True(t, ok)
+			transport, ok := validating.Transport.(*http.Transport)
+			require.True(t, ok)
+			if !tt.trustedProxy {
+				assert.Nil(t, transport.Proxy, "without TrustedProxy the proxy environment must be ignored")
+				return
+			}
+			require.NotNil(t, transport.Proxy, "with TrustedProxy the default client must honour proxy environment variables")
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			proxyURL, err := transport.Proxy(req)
+			require.NoError(t, err)
+			require.NotNil(t, proxyURL, "a JWKS fetch must be routed through HTTPS_PROXY")
+			assert.Equal(t, "http://egress-proxy.example:3128", proxyURL.String())
+		})
+	}
+}
+
+// TestNewValidatorThroughTrustedProxy drives NewValidator through a local
+// forward proxy with an issuer this host cannot resolve, so the Config fields
+// are pinned through the public constructor rather than newHTTPClient. It
+// cannot run in parallel because it sets process environment variables.
+func TestNewValidatorThroughTrustedProxy(t *testing.T) {
+	const issuer = "http://idp.unresolvable.invalid"
+	var jwksHits, proxyHits atomic.Int32
+	discovery := serveDiscovery(issuer, issuer+"/jwks.json", &jwksHits)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		discovery(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tests := []struct {
+		name                 string
+		trustedProxy         bool
+		proxyResolvesTargets bool
+		wantErr              bool
+	}{
+		{name: "trusted proxy resolving targets: discovery and JWKS go through the proxy", trustedProxy: true, proxyResolvesTargets: true},
+		{
+			// The issuer is not resolved locally, so the pre-flight check fails
+			// closed before the proxy is contacted.
+			name:         "trusted proxy, targets resolved locally: refused",
+			trustedProxy: true,
+			wantErr:      true,
+		},
+		{
+			// The proxy variables are ignored, so the issuer is dialed directly
+			// and the proxy is never contacted.
+			name:    "proxy not trusted: proxy ignored",
+			wantErr: true,
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jwksHits.Store(0)
+			proxyHits.Store(0)
+			cfg := validConfig()
+			cfg.Issuer = issuer
+			cfg.InsecureAllowHTTP = true
+			cfg.TrustedProxy = tt.trustedProxy
+			cfg.ProxyResolvesTargets = tt.proxyResolvesTargets
+
+			v, err := NewValidator(t.Context(), cfg)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Zero(t, proxyHits.Load(), "the proxy must not be contacted")
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			assert.Positive(t, jwksHits.Load(), "the JWKS must be fetched through the proxy")
+		})
+	}
 }
 
 // TestFailedConstructionDoesNotLeakGoroutines pins a property a consumer depends

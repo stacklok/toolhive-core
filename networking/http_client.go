@@ -181,6 +181,8 @@ type HttpClientBuilder struct {
 	authTokenFile         string
 	allowPrivate          bool
 	insecureAllowHTTP     bool
+	trustedProxy          bool
+	proxyResolvesTargets  bool
 	envReader             env.Reader
 }
 
@@ -218,7 +220,8 @@ func NewHostScopedClientBuilder(host string, allowPrivateIPs, insecureAllowHTTP 
 // but takes the env.Reader used to evaluate INSECURE_DISABLE_URL_VALIDATION
 // explicitly, so callers can inject a fake reader for tests instead of relying
 // on a later WithEnvReader call, which would be too late to affect this
-// constructor's own allowInsecure computation.
+// constructor's own allowInsecure computation. The reader stays installed on
+// the builder, so Build also reads the proxy variables through it.
 func NewHostScopedClientBuilderWithReader(
 	host string, allowPrivateIPs, insecureAllowHTTP bool, reader env.Reader,
 ) *HttpClientBuilder {
@@ -231,7 +234,12 @@ func NewHostScopedClientBuilderWithReader(
 		WithPrivateIPs(allowInsecure || allowPrivateIPs)
 }
 
-// WithCABundle sets the CA certificate bundle path
+// WithCABundle sets the path of a PEM CA bundle that replaces the system
+// roots for TLS verification. The same roots verify the TLS connection to an
+// https:// proxy (HTTPS_PROXY=https://...), so when such a proxy is used the
+// bundle must authenticate both the proxy and the origin servers; a bundle
+// holding only a private origin CA fails the handshake with a publicly
+// trusted proxy.
 func (b *HttpClientBuilder) WithCABundle(path string) *HttpClientBuilder {
 	b.caCertPath = path
 	return b
@@ -258,17 +266,50 @@ func (b *HttpClientBuilder) WithInsecureAllowHTTP(allow bool) *HttpClientBuilder
 	return b
 }
 
+// WithTrustedProxy lets a client that disallows private IPs use the proxy
+// named by HTTPS_PROXY or HTTP_PROXY. Without it, such a client ignores the
+// proxy environment variables and dials every target directly, behind the
+// dial guard. A client that allows private IPs always honours them.
+//
+// Set it only when the proxy enforces destination-IP policy itself. The
+// client checks a proxied target before handing it to the proxy, but the
+// proxy resolves the name again and can get a different answer, through
+// split-horizon DNS or DNS rebinding, so the client alone cannot keep a
+// proxied request off a private address. See Build.
+func (b *HttpClientBuilder) WithTrustedProxy(trust bool) *HttpClientBuilder {
+	b.trustedProxy = trust
+	return b
+}
+
+// WithProxyResolvesTargets controls how a proxied request's hostname target is
+// checked when private IPs are disallowed and WithTrustedProxy is set. By
+// default the client resolves the
+// name itself and refuses it if the lookup fails or returns a private
+// address, so a host with no DNS for external names cannot fetch from a
+// hostname through its egress proxy. With trust set, the client leaves name
+// resolution to the proxy and checks only IP-literal targets: the proxy is
+// then the only guard against a hostname that points at a private address,
+// so set this only when the proxy enforces its own egress policy. It has no
+// effect on requests that are not proxied, without WithTrustedProxy, or when
+// private IPs are allowed.
+func (b *HttpClientBuilder) WithProxyResolvesTargets(trust bool) *HttpClientBuilder {
+	b.proxyResolvesTargets = trust
+	return b
+}
+
 // WithTimeout sets the HTTP client timeout
 func (b *HttpClientBuilder) WithTimeout(timeout time.Duration) *HttpClientBuilder {
 	b.clientTimeout = timeout
 	return b
 }
 
-// WithEnvReader sets the env.Reader used to read INSECURE_DISABLE_URL_VALIDATION.
-// Defaults to the real OS environment; inject a fake reader in tests to avoid
-// mutating process-wide state. A nil reader is normalized to &env.OSReader{}
-// so callers (including NewHostScopedClientBuilderWithReader) can't panic on
-// a nil-interface method call.
+// WithEnvReader sets the env.Reader used to read INSECURE_DISABLE_URL_VALIDATION
+// and, when Build runs, HTTPS_PROXY, HTTP_PROXY, NO_PROXY (and their
+// lower-case forms) and REQUEST_METHOD. Defaults to the real OS environment;
+// inject a fake reader in tests to avoid mutating process-wide state. A nil
+// reader is normalized to &env.OSReader{} so callers (including
+// NewHostScopedClientBuilderWithReader) can't panic on a nil-interface method
+// call.
 func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder {
 	if reader == nil {
 		reader = &env.OSReader{}
@@ -280,12 +321,13 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // Build creates the configured HTTP client.
 //
 // When private IPs are disallowed, Build installs the per-dial SSRF guard
-// (NewPrivateIPBlockingDialContext's underlying check) AND disables HTTP
+// (NewPrivateIPBlockingDialContext's check) AND disables HTTP
 // keep-alives in the same branch. The guard validates the address on each new
 // dial; a pooled, kept-alive connection skips that dial entirely on
-// subsequent requests, silently bypassing the check. Pairing the two in one
-// branch makes "guard installed with keep-alives left on" structurally
-// unreachable rather than merely discouraged in documentation. When private
+// subsequent requests, silently bypassing the check. Pairing the two in each
+// branch that installs the guard makes "guard installed with keep-alives left
+// on" structurally unreachable rather than merely discouraged in
+// documentation. When private
 // IPs are allowed, no guard is installed, so keep-alives may remain enabled.
 //
 // When WithTokenFromFile configures an auth token, the returned client
@@ -299,16 +341,86 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // custom RoundTripper that adds its own headers) should layer
 // SameHostRedirectPolicy themselves if they need the same protection; Build
 // otherwise stays redirect-policy-neutral by default.
+//
+// The client honours HTTPS_PROXY, HTTP_PROXY and NO_PROXY (and their
+// lower-case forms), read through the builder's env.Reader when Build runs,
+// with the same rules as http.ProxyFromEnvironment: requests to localhost and
+// loopback addresses are never proxied. A proxy value that does not parse is
+// ignored, as in http.ProxyFromEnvironment, and requests are then dialed
+// directly.
+//
+// When private IPs are allowed, the proxy settings are used with no target
+// check. When they are disallowed, the proxy settings are ignored unless
+// WithTrustedProxy(true) is set, and every request is dialed directly behind
+// the dial guard. The rest of this comment applies to a client that
+// disallows private IPs and trusts the proxy.
+//
+// The dial guard would see the proxy's address rather than the target's, so
+// a proxied request is handled differently:
+//   - The operator-configured proxy may be dialed even if it is on a private
+//     address.
+//   - Before the request goes to the proxy, its target host is checked: an IP
+//     literal must be public, and a hostname is resolved and refused if it
+//     does not resolve or if any address it resolves to is private.
+//     WithProxyResolvesTargets(true) skips the lookup and leaves resolution to
+//     the proxy; IP-literal targets are still checked.
+//   - A plain-HTTP request whose Host override names a different host:port
+//     than its URL, or whose URL is opaque, is refused: the proxy would be
+//     sent to that host rather than the one checked.
+//
+// That pre-flight check cannot see the address the proxy itself connects to.
+// The proxy resolves the name again and can get a different answer: through
+// split-horizon DNS, with no attack needed, or through DNS rebinding. A
+// proxied request can therefore still reach a private address. The proxy
+// must enforce destination-IP policy itself; that is what WithTrustedProxy
+// asserts.
+//
+// Requests that NO_PROXY excludes are dialed directly and keep the dial-time
+// guard. A request that is dialed directly but whose address is a configured
+// proxy's host:port is refused, so the proxy's exemption from the dial guard
+// cannot be used to reach the proxy as an origin server.
+//
+// Hosts are compared and resolved in canonical form: lower-cased, with
+// non-ASCII names converted by IDNA as http.Transport does. A host name that
+// cannot be converted is refused, for direct requests as well as proxied
+// ones.
 func (b *HttpClientBuilder) Build() (*http.Client, error) {
+	return b.build(net.DefaultResolver.LookupIPAddr)
+}
+
+// build is Build with the resolver used by the pre-flight check of proxied
+// hostnames passed in, so tests can replace it without a builder field.
+func (b *HttpClientBuilder) build(
+	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
+) (*http.Client, error) {
+	// A zero-value builder has no reader; fall back to the OS environment as
+	// WithEnvReader(nil) does.
+	reader := b.envReader
+	if reader == nil {
+		reader = &env.OSReader{}
+	}
+
 	transport := &http.Transport{
 		TLSHandshakeTimeout:   b.tlsHandshakeTimeout,
 		ResponseHeaderTimeout: b.responseHeaderTimeout,
 	}
 
-	if !b.allowPrivate {
-		transport.DialContext = (&net.Dialer{
-			Control: protectedDialerControl,
-		}).DialContext
+	switch {
+	case b.allowPrivate:
+		proxyFunc := proxyConfigFromEnv(reader).ProxyFunc()
+		transport.Proxy = func(req *http.Request) (*url.URL, error) {
+			return proxyFunc(req.URL)
+		}
+	case b.trustedProxy:
+		guard := newGuardedProxy(proxyConfigFromEnv(reader), b.proxyResolvesTargets)
+		guard.lookup = lookup
+		transport.Proxy = guard.proxy
+		transport.DialContext = guard.dialContext
+		transport.DisableKeepAlives = true
+	default:
+		// No Proxy: the proxy environment is ignored, and every dial is
+		// guarded.
+		transport.DialContext = NewPrivateIPBlockingDialContext()
 		transport.DisableKeepAlives = true
 	}
 
@@ -335,7 +447,7 @@ func (b *HttpClientBuilder) Build() (*http.Client, error) {
 	var clientTransport http.RoundTripper = &ValidatingTransport{
 		Transport:         transport,
 		InsecureAllowHTTP: b.insecureAllowHTTP,
-		EnvReader:         b.envReader,
+		EnvReader:         reader,
 	}
 
 	// Add auth transport if token file is provided using oauth2.Transport
