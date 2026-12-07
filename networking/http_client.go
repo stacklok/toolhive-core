@@ -341,6 +341,9 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 //     does not resolve or if any address it resolves to is private.
 //     WithProxyResolvesTargets(true) skips the lookup and leaves resolution to
 //     the proxy; IP-literal targets are still checked.
+//   - A plain-HTTP request whose Host override names a different host:port
+//     than its URL, or whose URL is opaque, is refused: the proxy would be
+//     sent to that host rather than the one checked.
 //
 // That pre-flight check cannot see the address the proxy itself connects to.
 // The proxy resolves the name again, so a target whose DNS changes between

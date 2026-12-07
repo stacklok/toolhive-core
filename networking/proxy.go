@@ -25,6 +25,12 @@ import (
 // used as a proxy.
 var errProxyAddressRefused = errors.New("direct request to a configured proxy address refused")
 
+// errProxyTargetMismatch is returned, wrapped, when the private-IP guard is on
+// and a proxied request could name a host to the proxy other than the one the
+// pre-flight check judged: a Host override on a plain-HTTP request, or an
+// opaque URL.
+var errProxyTargetMismatch = errors.New("proxied request names a host other than its URL host")
+
 // proxyConfigFromEnv reads the proxy settings the way httpproxy.FromEnvironment
 // does (upper-case name first, then lower-case), but through reader so tests can
 // inject them without touching the process environment.
@@ -134,10 +140,38 @@ func (g *guardedProxy) proxy(req *http.Request) (*url.URL, error) {
 		}
 		return nil, nil
 	}
+	if err := checkProxiedRequestLine(req); err != nil {
+		return nil, err
+	}
 	if err := g.checkTarget(req.Context(), req.URL.Hostname()); err != nil {
 		return nil, err
 	}
 	return proxyURL, nil
+}
+
+// checkProxiedRequestLine refuses a proxied request whose request line could
+// send the proxy to a host other than req.URL's, which is the host checkTarget
+// judges. For a plain-HTTP request, http.Transport writes the absolute-form
+// request line from req.Host when it is set, so a Host override would
+// redirect the proxy. An opaque URL is written as is and is refused outright.
+// An https request is tunnelled with CONNECT to req.URL's host, so its Host
+// header only reaches the origin, inside the tunnel.
+func checkProxiedRequestLine(req *http.Request) error {
+	if req.URL.Opaque != "" {
+		return fmt.Errorf("refusing to proxy request with an opaque URL: %w", errProxyTargetMismatch)
+	}
+	if req.Host == "" || req.URL.Scheme != "http" {
+		return nil
+	}
+	want, err := dialAddr(req.URL)
+	if err != nil {
+		return fmt.Errorf("refusing to proxy request: %w", err)
+	}
+	got, err := dialAddr(&url.URL{Scheme: req.URL.Scheme, Host: req.Host})
+	if err != nil || got != want {
+		return fmt.Errorf("refusing to proxy request to %q with Host %q: %w", req.URL.Host, req.Host, errProxyTargetMismatch)
+	}
+	return nil
 }
 
 // isProxyAddr reports whether addr is a configured proxy's address. The host

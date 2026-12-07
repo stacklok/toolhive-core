@@ -66,6 +66,9 @@ const (
 	testHTTPSProxyURL    = "http://s.example:3128"
 	testTLSProxyURL      = "https://proxy.example"
 	testPrivateProxyURL  = "http://10.0.0.5:3128"
+	testMetadataIP       = "169.254.169.254"
+
+	errMatchRefusingToProxy = "refusing to proxy"
 )
 
 func TestProxyConfigFromEnv(t *testing.T) {
@@ -230,7 +233,7 @@ func TestGuardedProxy_CheckTarget(t *testing.T) {
 		{name: "public IPv6 literal", host: "2606:4700::1"},
 		{name: "private IPv4 literal", host: testPrivateIP, wantErr: true, wantPrivIP: true},
 		{name: "loopback literal", host: "127.0.0.1", wantErr: true, wantPrivIP: true},
-		{name: "link-local metadata literal", host: "169.254.169.254", wantErr: true, wantPrivIP: true},
+		{name: "link-local metadata literal", host: testMetadataIP, wantErr: true, wantPrivIP: true},
 		{name: "private IPv6 literal", host: "fd00::1", wantErr: true, wantPrivIP: true},
 		{name: "hostname resolving to public", host: testIdPHost, lookup: resolveTo(testPublicIP)},
 		{
@@ -357,6 +360,58 @@ func TestGuardedProxy_Proxy(t *testing.T) {
 	}
 }
 
+// TestGuardedProxy_ProxiedRequestLine pins that a proxied request cannot name
+// a host to the proxy other than the one the pre-flight check judged.
+func TestGuardedProxy_ProxiedRequestLine(t *testing.T) {
+	t.Parallel()
+
+	cfg := &httpproxy.Config{HTTPProxy: testHTTPProxyURL, HTTPSProxy: testHTTPSProxyURL}
+	publicURL := "http://" + testPublicIP + "/jwks.json"
+
+	tests := []struct {
+		name    string
+		target  string
+		host    string
+		opaque  string
+		wantErr bool
+	}{
+		{name: "no Host override", target: publicURL},
+		{name: "Host equal to the URL host", target: publicURL, host: testPublicIP},
+		{name: "Host equal with the default port spelled out", target: publicURL, host: testPublicIP + ":80"},
+		{name: "Host differing only in case", target: "http://93.184.215.14.nip.example/", host: "93.184.215.14.NIP.example"},
+		{name: "Host naming a private address", target: publicURL, host: testMetadataIP, wantErr: true},
+		{name: "Host naming another port", target: publicURL, host: testPublicIP + ":8080", wantErr: true},
+		{name: "Host that cannot be canonicalised", target: publicURL, host: testInvalidIDNHost, wantErr: true},
+		{name: "https Host override stays inside the tunnel", target: "https://" + testPublicIP + "/", host: testMetadataIP},
+		{name: "opaque URL", target: publicURL, opaque: "//169.254.169.254/jwks.json", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			g := newGuardedProxy(cfg, false)
+			g.lookup = func(context.Context, string) ([]net.IPAddr, error) {
+				return []net.IPAddr{{IP: net.ParseIP(testPublicIP)}}, nil
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			req.Host = tt.host
+			if tt.opaque != "" {
+				req.URL.Opaque = tt.opaque
+			}
+
+			got, err := g.proxy(req)
+			if tt.wantErr {
+				require.ErrorIs(t, err, errProxyTargetMismatch)
+				assert.Nil(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotNil(t, got)
+		})
+	}
+}
+
 // TestGuardedProxy_Proxy_InvalidHost pins that a host name that cannot be
 // canonicalised is refused on both the direct and the proxied path.
 func TestGuardedProxy_Proxy_InvalidHost(t *testing.T) {
@@ -368,7 +423,7 @@ func TestGuardedProxy_Proxy_InvalidHost(t *testing.T) {
 		wantMatch string
 	}{
 		{name: "direct request", cfg: httpproxy.Config{}, wantMatch: "refusing direct request"},
-		{name: "proxied request", cfg: httpproxy.Config{HTTPProxy: testHTTPProxyURL}, wantMatch: "refusing to proxy"},
+		{name: "proxied request", cfg: httpproxy.Config{HTTPProxy: testHTTPProxyURL}, wantMatch: errMatchRefusingToProxy},
 	}
 
 	for _, tt := range tests {
@@ -512,6 +567,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 		proxyResolves bool
 		env           func(proxyURL string) mapEnv
 		target        string
+		host          string
 		lookupErr     error
 		wantProxied   bool
 		wantErr       error
@@ -542,7 +598,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
 			target:       testPrivateTargetURL,
 			wantErr:      ErrPrivateIPAddress,
-			wantErrMatch: "refusing to proxy",
+			wantErrMatch: errMatchRefusingToProxy,
 		},
 		{
 			name: "guard on: NO_PROXY target is dialed directly and guarded",
@@ -572,6 +628,16 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			target:       "http://jwks.unresolvable.invalid/jwks.json",
 			lookupErr:    errors.New("no such host"),
 			wantErrMatch: "could not resolve host",
+		},
+		{
+			// http.Transport writes the proxy request line from req.Host, so
+			// a Host override would otherwise send the proxy to this address.
+			name:         "guard on: Host override naming a private address never reaches the proxy",
+			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:       "http://" + testPublicIP + "/jwks.json",
+			host:         testMetadataIP,
+			wantErr:      errProxyTargetMismatch,
+			wantErrMatch: errMatchRefusingToProxy,
 		},
 		{
 			name:          "guard on, proxy resolves targets: loopback target is still dialed directly and guarded",
@@ -632,6 +698,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			}
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
 			require.NoError(t, err)
+			req.Host = tt.host
 			resp, err := client.Do(req)
 
 			if !tt.wantProxied {
