@@ -25,6 +25,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http/httpproxy"
+
+	"github.com/stacklok/toolhive-core/env"
 )
 
 // mapEnv is an env.Reader backed by a map, so proxy tests never touch the
@@ -67,6 +69,7 @@ const (
 	testTLSProxyURL      = "https://proxy.example"
 	testPrivateProxyURL  = "http://10.0.0.5:3128"
 	testMetadataIP       = "169.254.169.254"
+	testEgressProxyURL   = "http://proxy.example:3128"
 
 	errMatchRefusingToProxy = "refusing to proxy"
 )
@@ -152,7 +155,7 @@ func TestDialAddr(t *testing.T) {
 		{proxy: testTLSProxyURL, want: "proxy.example:443"},
 		{proxy: "socks5://proxy.example", want: "proxy.example:1080"},
 		{proxy: "socks5h://proxy.example", want: "proxy.example:1080"},
-		{proxy: "http://proxy.example:3128", want: testProxyAddr},
+		{proxy: testEgressProxyURL, want: testProxyAddr},
 		{proxy: testPrivateProxyURL, want: "10.0.0.5:3128"},
 		{proxy: "http://[fd00::1]:3128", want: "[fd00::1]:3128"},
 		{proxy: "http://Proxy.Example:3128", want: testProxyAddr},
@@ -562,16 +565,17 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name          string
-		allowPrivate  bool
-		proxyResolves bool
-		env           func(proxyURL string) mapEnv
-		target        string
-		host          string
-		lookupErr     error
-		wantProxied   bool
-		wantErr       error
-		wantErrMatch  string
+		name           string
+		allowPrivate   bool
+		proxyUntrusted bool
+		proxyResolves  bool
+		env            func(proxyURL string) mapEnv
+		target         string
+		host           string
+		lookupErr      error
+		wantProxied    bool
+		wantErr        error
+		wantErrMatch   string
 	}{
 		{
 			name:        "guard on: public target goes through private proxy",
@@ -655,6 +659,21 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			wantErrMatch:  "refusing direct request to proxy address",
 		},
 		{
+			name:           "guard on, proxy not trusted: proxy env is ignored and the target dial is guarded",
+			proxyUntrusted: true,
+			env:            func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:         testPrivateTargetURL,
+			wantErr:        ErrPrivateIPAddress,
+		},
+		{
+			name:           "guard off, proxy not trusted: private target still goes through the proxy",
+			allowPrivate:   true,
+			proxyUntrusted: true,
+			env:            func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
+			target:         testPrivateTargetURL,
+			wantProxied:    true,
+		},
+		{
 			name:         "guard off: private target goes through the proxy",
 			allowPrivate: true,
 			env:          func(p string) mapEnv { return mapEnv{envHTTPProxy: p} },
@@ -675,21 +694,21 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 			}))
 			t.Cleanup(proxy.Close)
 
-			builder := NewHttpClientBuilder().
-				WithEnvReader(tt.env(proxy.URL)).
-				WithPrivateIPs(tt.allowPrivate).
-				WithProxyResolvesTargets(tt.proxyResolves).
-				WithInsecureAllowHTTP(true)
 			// Never consult the host's resolver: a case that expects a lookup
 			// sets lookupErr, and any other lookup fails the test.
-			builder.proxyTargetLookup = func(_ context.Context, host string) ([]net.IPAddr, error) {
-				if tt.lookupErr != nil {
-					return nil, tt.lookupErr
-				}
-				t.Errorf("unexpected lookup of %q", host)
-				return nil, errors.New("unexpected lookup")
-			}
-			client, err := builder.Build()
+			client, err := NewHttpClientBuilder().
+				WithEnvReader(tt.env(proxy.URL)).
+				WithPrivateIPs(tt.allowPrivate).
+				WithTrustedProxy(!tt.proxyUntrusted).
+				WithProxyResolvesTargets(tt.proxyResolves).
+				WithInsecureAllowHTTP(true).
+				build(func(_ context.Context, host string) ([]net.IPAddr, error) {
+					if tt.lookupErr != nil {
+						return nil, tt.lookupErr
+					}
+					t.Errorf("unexpected lookup of %q", host)
+					return nil, errors.New("unexpected lookup")
+				})
 			require.NoError(t, err)
 
 			target := tt.target
@@ -733,8 +752,9 @@ func TestHttpClientBuilder_Build_HTTPSProxySelection(t *testing.T) {
 
 	for _, allowPrivate := range []bool{false, true} {
 		client, err := NewHttpClientBuilder().
-			WithEnvReader(mapEnv{envHTTPSProxy: "http://proxy.example:3128"}).
+			WithEnvReader(mapEnv{envHTTPSProxy: testEgressProxyURL}).
 			WithPrivateIPs(allowPrivate).
+			WithTrustedProxy(true).
 			Build()
 		require.NoError(t, err)
 
@@ -745,9 +765,76 @@ func TestHttpClientBuilder_Build_HTTPSProxySelection(t *testing.T) {
 		got, err := transport.Proxy(req)
 		require.NoError(t, err)
 		require.NotNil(t, got, "allowPrivate=%v", allowPrivate)
-		assert.Equal(t, "http://proxy.example:3128", got.String())
+		assert.Equal(t, testEgressProxyURL, got.String())
 	}
 }
+
+// TestHttpClientBuilder_Build_ProxyTrust pins which clients read the proxy
+// environment: one that allows private IPs always does, and one that
+// disallows them only with WithTrustedProxy.
+func TestHttpClientBuilder_Build_ProxyTrust(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		allowPrivate bool
+		trusted      bool
+		wantProxy    bool
+	}{
+		{name: "guard on, not trusted", wantProxy: false},
+		{name: "guard on, trusted", trusted: true, wantProxy: true},
+		{name: "guard off, not trusted", allowPrivate: true, wantProxy: true},
+		{name: "guard off, trusted", allowPrivate: true, trusted: true, wantProxy: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			client, err := NewHttpClientBuilder().
+				WithEnvReader(mapEnv{envHTTPSProxy: testEgressProxyURL}).
+				WithPrivateIPs(tt.allowPrivate).
+				WithTrustedProxy(tt.trusted).
+				Build()
+			require.NoError(t, err)
+
+			transport := client.Transport.(*ValidatingTransport).Transport.(*http.Transport)
+			if !tt.allowPrivate {
+				assert.NotNil(t, transport.DialContext, "the dial guard must be installed")
+				assert.True(t, transport.DisableKeepAlives)
+			}
+			if !tt.wantProxy {
+				assert.Nil(t, transport.Proxy, "the proxy environment must be ignored")
+				return
+			}
+			require.NotNil(t, transport.Proxy)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+testPublicIP+"/", nil)
+			require.NoError(t, err)
+			got, err := transport.Proxy(req)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+			assert.Equal(t, testEgressProxyURL, got.String())
+		})
+	}
+}
+
+// TestHttpClientBuilder_Build_ZeroValue pins that a zero-value builder builds
+// a client, reading the proxy environment from the OS as WithEnvReader(nil)
+// does.
+func TestHttpClientBuilder_Build_ZeroValue(t *testing.T) {
+	t.Parallel()
+
+	for _, trusted := range []bool{false, true} {
+		b := HttpClientBuilder{trustedProxy: trusted}
+		client, err := b.Build()
+		require.NoError(t, err, "trusted=%v", trusted)
+		require.NotNil(t, client)
+		assert.Equal(t, &env.OSReader{}, client.Transport.(*ValidatingTransport).EnvReader)
+	}
+}
+
+// HttpClientBuilder must stay comparable: callers may compare builders or use
+// them as map keys. This fails to compile if a non-comparable field is added.
+var _ = map[HttpClientBuilder]struct{}{}
 
 // TestHttpClientBuilder_Build_ProxyExemptionIsOrderIndependent pins that a
 // proxied request does not open the dial-guard exemption to a later direct
@@ -764,6 +851,7 @@ func TestHttpClientBuilder_Build_ProxyExemptionIsOrderIndependent(t *testing.T) 
 
 	client, err := NewHttpClientBuilder().
 		WithEnvReader(mapEnv{envHTTPProxy: proxy.URL}).
+		WithTrustedProxy(true).
 		WithInsecureAllowHTTP(true).
 		Build()
 	require.NoError(t, err)
@@ -887,6 +975,7 @@ func TestHttpClientBuilder_Build_HTTPSThroughConnectProxy(t *testing.T) {
 			client, err := NewHttpClientBuilder().
 				WithEnvReader(mapEnv{envHTTPSProxy: proxy.URL}).
 				WithCABundle(caPath).
+				WithTrustedProxy(true).
 				WithProxyResolvesTargets(tt.proxyResolves).
 				Build()
 			require.NoError(t, err)
@@ -950,6 +1039,7 @@ func TestHttpClientBuilder_Build_RedirectThroughProxy(t *testing.T) {
 
 			client, err := NewHttpClientBuilder().
 				WithEnvReader(mapEnv{envHTTPProxy: proxy.URL}).
+				WithTrustedProxy(true).
 				WithInsecureAllowHTTP(true).
 				Build()
 			require.NoError(t, err)

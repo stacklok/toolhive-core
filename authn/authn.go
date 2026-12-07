@@ -225,13 +225,9 @@ type Config struct {
 	// HTTPClient is used for discovery and JWKS fetches. Leave it nil unless you
 	// need something the default cannot express: the default is built by
 	// toolhive-core's networking package and is secure by default (private-IP
-	// dial guard, 15s timeout, the Redirects policy, 1 MiB body cap). It honours
-	// HTTPS_PROXY, HTTP_PROXY and NO_PROXY, so discovery and JWKS fetches work
-	// behind an egress proxy; see networking.HttpClientBuilder.Build for how
-	// the private-IP guard applies to proxied requests. Unless AllowPrivateIP
-	// or ProxyResolvesTargets is set, a proxied hostname must still resolve
-	// from this host, because the default client checks where it points
-	// before handing it to the proxy.
+	// dial guard, 15s timeout, the Redirects policy, 1 MiB body cap). It
+	// ignores HTTPS_PROXY, HTTP_PROXY and NO_PROXY unless TrustedProxy or
+	// AllowPrivateIP is set; see TrustedProxy.
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
@@ -289,8 +285,27 @@ type Config struct {
 	// networking.HttpClientBuilder.WithProxyResolvesTargets.
 	//
 	// It applies ONLY to the default client, for the same reason as
-	// AllowPrivateIP.
+	// AllowPrivateIP. It requires TrustedProxy.
 	ProxyResolvesTargets bool
+
+	// TrustedProxy lets the default client send discovery and JWKS fetches
+	// through the proxy named by HTTPS_PROXY or HTTP_PROXY (NO_PROXY is
+	// honoured). Without it, the default client ignores those variables and
+	// dials every endpoint directly, behind the private-IP dial guard, unless
+	// AllowPrivateIP is set, in which case the proxy variables are always
+	// honoured.
+	//
+	// Set it only when the proxy enforces destination-IP policy itself. The
+	// client checks a proxied endpoint before handing it to the proxy: an IP
+	// literal must be public, and a hostname must resolve from this host to
+	// public addresses only (see ProxyResolvesTargets). But the proxy resolves
+	// the name again and can get a different answer, through split-horizon DNS
+	// or DNS rebinding, so only the proxy can keep the fetch off a private
+	// address. See networking.HttpClientBuilder.WithTrustedProxy.
+	//
+	// It applies ONLY to the default client, for the same reason as
+	// AllowPrivateIP.
+	TrustedProxy bool
 
 	// CACertPath optionally points at a PEM CA bundle used to verify the
 	// discovery and JWKS endpoints, for an issuer fronted by a private CA.
@@ -360,7 +375,7 @@ type Config struct {
 	// keys, for example keys taken from a directory service, so that the
 	// issuer URL is never contacted. It requires KeyProvider, and the settings
 	// that only configure fetching (JWKSURL, HTTPClient, CACertPath,
-	// AuthTokenFile, AllowPrivateIP, ProxyResolvesTargets and
+	// AuthTokenFile, AllowPrivateIP, TrustedProxy, ProxyResolvesTargets and
 	// MaxJWKSStaleness) must be unset.
 	ProviderOnly bool
 }
@@ -505,6 +520,7 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	if !cfg.ProviderOnly {
 		httpClient, err = newHTTPClient(cfg.HTTPClient, httpClientOptions{
 			allowPrivateIP:       cfg.AllowPrivateIP,
+			trustedProxy:         cfg.TrustedProxy,
 			proxyResolvesTargets: cfg.ProxyResolvesTargets,
 			caCertPath:           cfg.CACertPath,
 			authTokenFile:        cfg.AuthTokenFile,
@@ -588,6 +604,11 @@ func (c *Config) validate() error {
 	if err := c.validateProviderOnly(); err != nil {
 		return err
 	}
+	// Without TrustedProxy the default client never proxies, so the setting
+	// would be silently ignored.
+	if c.ProxyResolvesTargets && !c.TrustedProxy {
+		return errors.New("authn: proxy_resolves_targets requires trusted_proxy")
+	}
 	// At least one of Issuer/JWKSURL is required: the issuer is what discovery
 	// resolves the JWKS URL from, so with neither there is no key material to
 	// reach. An Issuer-less config is permitted (and skips iss verification) so
@@ -655,6 +676,7 @@ func (c *Config) validateProviderOnly() error {
 		{"ca_cert_path", c.CACertPath != ""},
 		{"auth_token_file", c.AuthTokenFile != ""},
 		{"allow_private_ip", c.AllowPrivateIP},
+		{"trusted_proxy", c.TrustedProxy},
 		{"proxy_resolves_targets", c.ProxyResolvesTargets},
 		{"max_jwks_staleness", c.MaxJWKSStaleness != 0},
 	} {
@@ -1003,6 +1025,7 @@ func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error
 // Except for redirects, they are ignored for a supplied client.
 type httpClientOptions struct {
 	allowPrivateIP       bool
+	trustedProxy         bool
 	proxyResolvesTargets bool
 	caCertPath           string
 	authTokenFile        string
@@ -1039,6 +1062,7 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 	if base == nil {
 		built, err := networking.NewHttpClientBuilder().
 			WithPrivateIPs(opts.allowPrivateIP).
+			WithTrustedProxy(opts.trustedProxy).
 			WithProxyResolvesTargets(opts.proxyResolvesTargets).
 			WithCABundle(opts.caCertPath).
 			WithTokenFromFile(opts.authTokenFile).

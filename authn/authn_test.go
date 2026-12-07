@@ -75,6 +75,11 @@ func TestNewValidatorConfigValidation(t *testing.T) {
 			},
 		},
 		{
+			name:    "proxy resolves targets without trusted proxy",
+			mutate:  func(c *Config) { c.ProxyResolvesTargets = true },
+			wantErr: "proxy_resolves_targets requires trusted_proxy",
+		},
+		{
 			name:    "issuer with fragment",
 			mutate:  func(c *Config) { c.Issuer = "https://issuer.example.com#frag" },
 			wantErr: "fragment",
@@ -1064,9 +1069,10 @@ func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 }
 
 // TestDefaultClientHonoursProxyEnv pins that authn's default discovery/JWKS
-// client follows HTTPS_PROXY, so a resource server behind an egress proxy can
-// fetch keys without supplying its own client. It cannot run in parallel
-// because it sets process environment variables.
+// client follows HTTPS_PROXY only when TrustedProxy is set, so a resource
+// server behind an egress proxy can fetch keys without supplying its own
+// client, and an ambient proxy variable alone changes nothing. It cannot run
+// in parallel because it sets process environment variables.
 func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://egress-proxy.example:3128")
 	// Clear both spellings: an empty NO_PROXY falls through to no_proxy.
@@ -1075,18 +1081,25 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 
 	tests := []struct {
 		name                 string
+		trustedProxy         bool
 		proxyResolvesTargets bool
 		target               string
 	}{
 		{
-			// A public IP literal, so the private-IP pre-flight check needs no DNS.
-			name:   "IP literal target",
+			name:   "proxy not trusted: environment ignored",
 			target: "https://93.184.215.14/jwks.json",
+		},
+		{
+			// A public IP literal, so the private-IP pre-flight check needs no DNS.
+			name:         "trusted proxy, IP literal target",
+			trustedProxy: true,
+			target:       "https://93.184.215.14/jwks.json",
 		},
 		{
 			// With ProxyResolvesTargets the hostname is not resolved here, so
 			// a name this host cannot resolve is still routed to the proxy.
-			name:                 "hostname left to the proxy",
+			name:                 "trusted proxy, hostname left to the proxy",
+			trustedProxy:         true,
 			proxyResolvesTargets: true,
 			target:               "https://idp.unresolvable.invalid/jwks.json",
 		},
@@ -1095,6 +1108,7 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			client, err := newHTTPClient(nil, httpClientOptions{
+				trustedProxy:         tt.trustedProxy,
 				proxyResolvesTargets: tt.proxyResolvesTargets,
 				redirects:            RedirectsSameHost,
 			})
@@ -1105,7 +1119,11 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 			require.True(t, ok)
 			transport, ok := validating.Transport.(*http.Transport)
 			require.True(t, ok)
-			require.NotNil(t, transport.Proxy, "the default client must honour proxy environment variables")
+			if !tt.trustedProxy {
+				assert.Nil(t, transport.Proxy, "without TrustedProxy the proxy environment must be ignored")
+				return
+			}
+			require.NotNil(t, transport.Proxy, "with TrustedProxy the default client must honour proxy environment variables")
 
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
 			require.NoError(t, err)
