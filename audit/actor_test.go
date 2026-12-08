@@ -123,8 +123,7 @@ func TestContextActorResolver(t *testing.T) {
 	for _, tt := range actorValidityCases() {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			var resolve ActorResolver = ContextActorResolver
-			got, ok := resolve(ContextWithActor(context.Background(), tt.actor))
+			got, ok := ContextActorResolver(ContextWithActor(context.Background(), tt.actor))
 			assert.Equal(t, tt.valid, ok)
 			if tt.valid {
 				assert.Equal(t, tt.actor, got, "returns the stored actor")
@@ -135,6 +134,9 @@ func TestContextActorResolver(t *testing.T) {
 	}
 }
 
+// TestActorValid checks Actor.Valid and that the two places that apply the
+// rule, ActorFromContext and NewEvent with WithActor, agree with it on every
+// case.
 func TestActorValid(t *testing.T) {
 	t.Parallel()
 
