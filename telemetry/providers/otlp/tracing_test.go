@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -317,7 +318,11 @@ func TestCreateTraceExporter_AppliesExportTimeout(t *testing.T) {
 			"it would under the SDK's own 10s default", answersIn)
 		var netErr net.Error
 		require.ErrorAs(t, err, &netErr, "export failed for some reason other than a deadline: %v", err)
-		assert.True(t, netErr.Timeout(), "export failed on %v, not on its deadline", netErr)
+		// otel-go >= v1.48 cancels with a plain-error cause ("exporter export
+		// timeout"), for which Timeout() is false; older versions surfaced
+		// context.DeadlineExceeded, for which it is true.
+		assert.True(t, netErr.Timeout() || strings.Contains(netErr.Error(), "exporter export timeout"),
+			"export failed on %v, not on its deadline", netErr)
 	})
 
 	t.Run("a timeout above the ingest's response time lets the export through", func(t *testing.T) {
