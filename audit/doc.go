@@ -158,6 +158,21 @@ it differently, and gives one place to change how actors are identified. A
 record built away from the request that caused it, such as from stored
 session state, passes its actor with [WithActor] instead.
 
+A component whose audit code runs outside authentication, such as audit
+middleware that wraps the authentication middleware, cannot read the actor
+from the context it is given. It resolves the actor with an [ActorResolver]
+and passes the result with [WithActor]; core never calls a resolver. A
+resolver returns an actor only for a caller the component itself verified,
+never one built from a value the client sent; it reports false when there is
+no actor and never returns an actor that is not [Actor.Valid] with true; on
+the request path it never returns a system actor, and returns an anonymous
+actor only for a request whose outcome will be denied or error, reporting
+false for a caller it cannot name; and it is fast, does not block, and is safe
+for concurrent use. [ContextActorResolver] is the resolver that returns
+[ActorFromContext], for a component whose authentication middleware runs
+outside the code that builds events. [Actor.Valid] means well-formed, not
+verified or authenticated.
+
 Each principal kind has its own constructor, and each writes a fixed set of
 subjects keys, plus any optional field set with an [ActorOption]:
 

@@ -335,8 +335,10 @@ type eventInput struct {
 // WithActor sets the event's actor, in place of the one in the context. Use
 // it for a record built away from the request that caused it, such as from
 // stored session state, where the verified actor is at hand but the
-// request's context is not. The same rules apply: an actor that is not
-// valid is refused with [ErrNoActor].
+// request's context is not. Use it too for an actor an [ActorResolver]
+// returned, when the request's context does not carry the actor because the
+// audit code runs outside authentication. The same rules apply: an actor
+// that is not [Actor.Valid] is refused with [ErrNoActor].
 func WithActor(actor Actor) EventOption {
 	return func(in *eventInput) { in.actor = &actor }
 }
@@ -473,7 +475,7 @@ func (b *EventBuilder) build(
 ) ([]*AuditEvent, Actor, error) {
 	actor, ok := ActorFromContext(ctx)
 	if in.actor != nil {
-		actor, ok = *in.actor, in.actor.valid()
+		actor, ok = *in.actor, in.actor.Valid()
 	}
 	switch {
 	case !ok:

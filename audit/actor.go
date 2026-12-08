@@ -177,9 +177,16 @@ func (a Actor) UserID() string {
 	return a.userID
 }
 
-// valid reports whether a is a usable actor: a known kind, and a user id for
-// every kind except anonymous.
-func (a Actor) valid() bool {
+// Valid reports whether a is a well-formed actor: a known principal kind, and
+// a user id for every kind except anonymous. Every [Actor] constructor
+// returns a valid actor when given a non-empty id; the zero Actor is not
+// valid.
+//
+// Valid means well-formed only. It does not mean the caller was verified or
+// authenticated: an [ActorResolver] or an authentication refusal path can
+// build a valid actor, such as a [NewAnonymousActor], for a caller nobody
+// verified. [ActorFromContext] and [WithActor] apply the same rule.
+func (a Actor) Valid() bool {
 	switch a.kind {
 	case PrincipalKindAnonymous:
 		return true
@@ -227,10 +234,45 @@ func ContextWithActor(ctx context.Context, actor Actor) context.Context {
 // Actor, or a non-anonymous actor with no user id).
 func ActorFromContext(ctx context.Context) (Actor, bool) {
 	a, ok := ctx.Value(actorContextKey{}).(Actor)
-	if !ok || !a.valid() {
+	if !ok || !a.Valid() {
 		return Actor{}, false
 	}
 	return a, true
+}
+
+// ActorResolver returns the actor for the request ctx belongs to, and false
+// when there is none. A component whose event-building code runs where the
+// request's context does not carry the actor, such as audit middleware that
+// wraps authentication, calls its resolver and passes the result to the
+// builder with [WithActor]. Core never calls a resolver.
+//
+// A resolver keeps this contract:
+//
+//   - It returns an actor only for a caller the component itself verified. It
+//     never builds one from a value the client sent, such as an unverified
+//     token claim or a request header.
+//   - It returns false when there is no actor, and never returns with true an
+//     actor that is not [Actor.Valid].
+//   - On the request path it never returns a [NewSystemActor]. It returns a
+//     [NewAnonymousActor] only for a request whose outcome will be
+//     [OutcomeDenied] or [OutcomeError], because the builder refuses an
+//     anonymous actor for any other outcome with
+//     [ErrAnonymousInvalidOutcome]. For a caller it cannot name, it reports
+//     false instead.
+//   - It runs on the request path, so it is fast, does not block, and is safe
+//     for concurrent use.
+//
+// A true result means the actor is well-formed, as [Actor.Valid] defines it;
+// whether the caller was verified rests on the resolver keeping the contract
+// above.
+type ActorResolver func(ctx context.Context) (Actor, bool)
+
+// ContextActorResolver is an [ActorResolver] that returns [ActorFromContext].
+// It fits a component whose authentication middleware runs outside the code
+// that builds events, so the actor that middleware stored with
+// [ContextWithActor] is in the context the resolver is given.
+func ContextActorResolver(ctx context.Context) (Actor, bool) {
+	return ActorFromContext(ctx)
 }
 
 // ContextWithRequestID returns a copy of ctx that carries the request id. The
