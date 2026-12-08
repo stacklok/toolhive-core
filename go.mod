@@ -15,7 +15,7 @@ require (
 	github.com/go-openapi/runtime v0.33.6
 	github.com/go-openapi/swag/conv v0.29.3
 	github.com/golang-jwt/jwt/v5 v5.4.0
-	github.com/google/certificate-transparency-go v1.4.0
+	github.com/google/certificate-transparency-go v1.5.0
 	github.com/google/go-containerregistry v0.22.1
 	github.com/google/uuid v1.6.0
 	github.com/in-toto/attestation v1.2.0
