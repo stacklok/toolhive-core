@@ -159,8 +159,10 @@ const (
 // Errors returned by [EventBuilder.NewEvent]. Each is also counted on the
 // [EventErrorsMetricName] counter.
 var (
-	// ErrNoActor means the context carries no valid [Actor]. Every audited
-	// request must have one; set it with [ContextWithActor].
+	// ErrNoActor means the event has no valid [Actor]: the context carries
+	// none and none was passed with [WithActor], or the one passed with
+	// [WithActor] is not [Actor.Valid]. Every audited request must have one;
+	// set it with [ContextWithActor] or pass it with [WithActor].
 	ErrNoActor = errors.New("audit: no actor in context")
 	// ErrInvalidOutcome means the outcome is not one of [OutcomeSuccess],
 	// [OutcomeFailure], [OutcomeError] and [OutcomeDenied], nor one the
@@ -335,8 +337,10 @@ type eventInput struct {
 // WithActor sets the event's actor, in place of the one in the context. Use
 // it for a record built away from the request that caused it, such as from
 // stored session state, where the verified actor is at hand but the
-// request's context is not. The same rules apply: an actor that is not
-// valid is refused with [ErrNoActor].
+// request's context is not. Use it too for an actor an [ActorResolver]
+// returned, when the request's context does not carry the actor because the
+// audit code runs outside authentication. The same rules apply: an actor
+// that is not [Actor.Valid] is refused with [ErrNoActor].
 func WithActor(actor Actor) EventOption {
 	return func(in *eventInput) { in.actor = &actor }
 }
@@ -473,7 +477,7 @@ func (b *EventBuilder) build(
 ) ([]*AuditEvent, Actor, error) {
 	actor, ok := ActorFromContext(ctx)
 	if in.actor != nil {
-		actor, ok = *in.actor, in.actor.valid()
+		actor, ok = *in.actor, in.actor.Valid()
 	}
 	switch {
 	case !ok:

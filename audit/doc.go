@@ -158,6 +158,15 @@ it differently, and gives one place to change how actors are identified. A
 record built away from the request that caused it, such as from stored
 session state, passes its actor with [WithActor] instead.
 
+A component whose audit code runs outside authentication, such as audit
+middleware that wraps the authentication middleware, cannot read the actor
+from the context it is given. It resolves the actor with an [ActorResolver]
+and passes the result with [WithActor]; core never calls a resolver. The
+[ActorResolver] doc comment sets out the contract every resolver keeps.
+[ContextActorResolver] is the resolver for a component whose context does
+carry the actor, and [Actor.Valid] means well-formed, not verified or
+authenticated.
+
 Each principal kind has its own constructor, and each writes a fixed set of
 subjects keys, plus any optional field set with an [ActorOption]:
 
@@ -228,8 +237,8 @@ NewEvent refuses to build an event, returns an error and no event, and
 increments the [EventErrorsMetricName] counter with a "reason" attribute,
 when:
 
-  - the context has no actor, or a non-anonymous actor with no user id
-    ([ErrNoActor], reason no_actor). Every audited request needs a known
+  - the event has no actor, or a non-anonymous actor with no user id, in
+    the context or passed with [WithActor] ([ErrNoActor], reason no_actor). Every audited request needs a known
     actor;
   - the outcome is not success, failure, error or denied, nor one the
     builder declared with [WithExtraOutcomes] ([ErrInvalidOutcome], reason

@@ -56,7 +56,9 @@ var contractSubjectKeys = map[string]struct{}{
 	SubjectKeyTokenFingerprint: {},
 }
 
-// Actor is the verified caller of an audited action. The authentication
+// Actor is the verified caller of an audited action, or, for an
+// authentication refusal, the anonymous actor ([NewAnonymousActor]) that
+// stands for a caller nobody verified. The authentication
 // middleware that verifies a caller stores one Actor in the request context
 // with [ContextWithActor], and the [EventBuilder] writes every actor key of
 // the event's subjects from it, so call sites never pass the actor.
@@ -177,9 +179,16 @@ func (a Actor) UserID() string {
 	return a.userID
 }
 
-// valid reports whether a is a usable actor: a known kind, and a user id for
-// every kind except anonymous.
-func (a Actor) valid() bool {
+// Valid reports whether a is a well-formed actor: a known principal kind, and
+// a user id for every kind except anonymous. Every [Actor] constructor
+// returns a valid actor when given a non-empty id; the zero Actor is not
+// valid.
+//
+// Valid means well-formed only. It does not mean the caller was verified or
+// authenticated: an [ActorResolver] or an authentication refusal path can
+// build a valid actor, such as a [NewAnonymousActor], for a caller nobody
+// verified. [ActorFromContext] and [WithActor] apply the same rule.
+func (a Actor) Valid() bool {
 	switch a.kind {
 	case PrincipalKindAnonymous:
 		return true
@@ -227,10 +236,50 @@ func ContextWithActor(ctx context.Context, actor Actor) context.Context {
 // Actor, or a non-anonymous actor with no user id).
 func ActorFromContext(ctx context.Context) (Actor, bool) {
 	a, ok := ctx.Value(actorContextKey{}).(Actor)
-	if !ok || !a.valid() {
+	if !ok || !a.Valid() {
 		return Actor{}, false
 	}
 	return a, true
+}
+
+// ActorResolver returns the actor for the request ctx belongs to, and false
+// when there is none; the Actor is ignored when the result is false. A
+// component calls its resolver and passes the result to the builder with
+// [WithActor]. Core never calls a resolver. It is the seam for a component
+// whose event-building code runs where the request's context does not carry
+// the actor, such as audit middleware that wraps authentication.
+//
+// A resolver keeps this contract:
+//
+//   - It returns a user, service account or SCIM issuer actor only for a
+//     caller the component itself verified. It never builds one from a value
+//     the client sent, such as an unverified token claim or a request header.
+//   - It returns false when there is no actor, and never returns with true an
+//     actor that is not [Actor.Valid].
+//   - On the request path it never returns a [NewSystemActor].
+//   - The anonymous actor ([NewAnonymousActor]) is the only unverified actor
+//     it may return, and only once the component's own authentication has
+//     already refused the request. The event's outcome is then necessarily
+//     [OutcomeDenied] or [OutcomeError], the only outcomes the builder
+//     accepts for an anonymous actor ([ErrAnonymousInvalidOutcome]). For any
+//     other caller it cannot name, it reports false.
+//   - It runs on the request path, so it is fast, does not block, and is safe
+//     for concurrent use.
+//
+// A true result means only that the actor is well-formed ([Actor.Valid]).
+type ActorResolver func(ctx context.Context) (Actor, bool)
+
+// ContextActorResolver is the [ActorResolver] that returns [ActorFromContext].
+// It is the resolver to use, for example as the default for code that takes
+// an ActorResolver setting, when the actor is already in the context: the
+// component's authentication middleware wraps the code that builds events and
+// stored the actor with [ContextWithActor].
+//
+// It applies no policy of its own. It returns whatever valid actor was
+// stored, including a system or anonymous actor, so the code that stores the
+// actor is the one that keeps the resolver contract.
+func ContextActorResolver(ctx context.Context) (Actor, bool) {
+	return ActorFromContext(ctx)
 }
 
 // ContextWithRequestID returns a copy of ctx that carries the request id. The
