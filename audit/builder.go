@@ -159,8 +159,10 @@ const (
 // Errors returned by [EventBuilder.NewEvent]. Each is also counted on the
 // [EventErrorsMetricName] counter.
 var (
-	// ErrNoActor means the context carries no valid [Actor]. Every audited
-	// request must have one; set it with [ContextWithActor].
+	// ErrNoActor means the event has no valid [Actor]: the context carries
+	// none and none was passed with [WithActor], or the one passed with
+	// [WithActor] is not [Actor.Valid]. Every audited request must have one;
+	// set it with [ContextWithActor] or pass it with [WithActor].
 	ErrNoActor = errors.New("audit: no actor in context")
 	// ErrInvalidOutcome means the outcome is not one of [OutcomeSuccess],
 	// [OutcomeFailure], [OutcomeError] and [OutcomeDenied], nor one the

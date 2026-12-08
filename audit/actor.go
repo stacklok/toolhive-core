@@ -56,7 +56,9 @@ var contractSubjectKeys = map[string]struct{}{
 	SubjectKeyTokenFingerprint: {},
 }
 
-// Actor is the verified caller of an audited action. The authentication
+// Actor is the verified caller of an audited action, or, for an
+// authentication refusal, the anonymous actor ([NewAnonymousActor]) that
+// stands for a caller nobody verified. The authentication
 // middleware that verifies a caller stores one Actor in the request context
 // with [ContextWithActor], and the [EventBuilder] writes every actor key of
 // the event's subjects from it, so call sites never pass the actor.
@@ -241,36 +243,41 @@ func ActorFromContext(ctx context.Context) (Actor, bool) {
 }
 
 // ActorResolver returns the actor for the request ctx belongs to, and false
-// when there is none. A component whose event-building code runs where the
-// request's context does not carry the actor, such as audit middleware that
-// wraps authentication, calls its resolver and passes the result to the
-// builder with [WithActor]. Core never calls a resolver.
+// when there is none; the Actor is ignored when the result is false. A
+// component calls its resolver and passes the result to the builder with
+// [WithActor]. Core never calls a resolver. It is the seam for a component
+// whose event-building code runs where the request's context does not carry
+// the actor, such as audit middleware that wraps authentication.
 //
 // A resolver keeps this contract:
 //
-//   - It returns an actor only for a caller the component itself verified. It
-//     never builds one from a value the client sent, such as an unverified
-//     token claim or a request header.
+//   - It returns a user, service account or SCIM issuer actor only for a
+//     caller the component itself verified. It never builds one from a value
+//     the client sent, such as an unverified token claim or a request header.
 //   - It returns false when there is no actor, and never returns with true an
 //     actor that is not [Actor.Valid].
-//   - On the request path it never returns a [NewSystemActor]. It returns a
-//     [NewAnonymousActor] only for a request whose outcome will be
-//     [OutcomeDenied] or [OutcomeError], because the builder refuses an
-//     anonymous actor for any other outcome with
-//     [ErrAnonymousInvalidOutcome]. For a caller it cannot name, it reports
-//     false instead.
+//   - On the request path it never returns a [NewSystemActor].
+//   - The anonymous actor ([NewAnonymousActor]) is the only unverified actor
+//     it may return, and only once the component's own authentication has
+//     already refused the request. The event's outcome is then necessarily
+//     [OutcomeDenied] or [OutcomeError], the only outcomes the builder
+//     accepts for an anonymous actor ([ErrAnonymousInvalidOutcome]). For any
+//     other caller it cannot name, it reports false.
 //   - It runs on the request path, so it is fast, does not block, and is safe
 //     for concurrent use.
 //
-// A true result means the actor is well-formed, as [Actor.Valid] defines it;
-// whether the caller was verified rests on the resolver keeping the contract
-// above.
+// A true result means only that the actor is well-formed ([Actor.Valid]).
 type ActorResolver func(ctx context.Context) (Actor, bool)
 
-// ContextActorResolver is an [ActorResolver] that returns [ActorFromContext].
-// It fits a component whose authentication middleware runs outside the code
-// that builds events, so the actor that middleware stored with
-// [ContextWithActor] is in the context the resolver is given.
+// ContextActorResolver is the [ActorResolver] that returns [ActorFromContext].
+// It is the resolver to use, for example as the default for code that takes
+// an ActorResolver setting, when the actor is already in the context: the
+// component's authentication middleware wraps the code that builds events and
+// stored the actor with [ContextWithActor].
+//
+// It applies no policy of its own. It returns whatever valid actor was
+// stored, including a system or anonymous actor, so the code that stores the
+// actor is the one that keeps the resolver contract.
 func ContextActorResolver(ctx context.Context) (Actor, bool) {
 	return ActorFromContext(ctx)
 }
