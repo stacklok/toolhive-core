@@ -100,7 +100,8 @@
 //     means something only for the issuer that signed it. Never compare a
 //     claim from one trust with a claim from another.
 //   - Read Principal.Claims as JSON types. A number is a float64. An array is
-//     a []any. An object is a map[string]any.
+//     a []any. An object is a map[string]any. For the exact bytes of a claim,
+//     such as a large integer or a value you hash, call Principal.RawClaim.
 //   - Map errors to responses. Use (*Error).HTTPStatus, not Code.HTTPStatus:
 //     only the method on *Error answers missing credentials with 401. When
 //     (*Error).MissingCredentials reports true, send a "WWW-Authenticate:

@@ -124,8 +124,13 @@ func DefaultAlgs() []string {
 	return slices.Clone(allowedAlgs)
 }
 
-// Principal is the verified identity carried by a token. It never carries
+// Principal is the verified identity carried by a token. It keeps the verified
+// payload (without the JOSE header and signature) for RawClaim, but never carries
 // the serialized token or any other credential.
+//
+// A Principal from Validator.Validate or TrustSet.Verify holds unexported state,
+// so it never deep-equals a Principal built as a struct literal, and go-cmp needs
+// cmpopts.IgnoreUnexported to compare it. Compare the exported fields instead.
 type Principal struct {
 	// Issuer is the verified `iss` claim.
 	Issuer string
@@ -135,6 +140,8 @@ type Principal struct {
 	Name string
 	// Claims is a deep copy of the verified claim set, holding only
 	// encoding/json types. It shares no memory with the validator or any Check.
+	// Numbers are float64 and lose precision above 2^53; use RawClaim for the
+	// exact value.
 	Claims map[string]any
 	// Scopes are the token's scopes, read from `scope` (else `scp`); nil when
 	// absent or malformed.
@@ -143,6 +150,14 @@ type Principal struct {
 	Scopes []string
 	// Trust identifies the trust that verified the token; zero for a Validator.
 	Trust TrustRef
+	// payload is the verified payload as sent, not a re-encoding.
+	payload *verifiedPayload
+}
+
+// Both pointers matter: fmt's error output for verbs such as %s may expand
+// the outer pointer, but does not expand the nested pointer to the bytes.
+type verifiedPayload struct {
+	data *[]byte
 }
 
 // ParseBearer extracts the token from an Authorization header value. The
@@ -232,34 +247,35 @@ func (v *Validator) Validate(ctx context.Context, token string) (Principal, erro
 // validateAt is Validate with the clock reading supplied, so a TrustSet can
 // use one reading for its own checks and the validator's.
 func (v *Validator) validateAt(ctx context.Context, token string, now time.Time) (Principal, error) {
-	claims, header, err := v.verify(ctx, token, now)
+	claims, header, payload, err := v.verify(ctx, token, now)
 	if err != nil {
 		return Principal{}, err
 	}
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims), nil
+	return buildPrincipal(claims, payload), nil
 }
 
 // verify checks that token is a well-formed JWT signed by a trusted key and
-// within its validity window at now, and returns the verified claims and JOSE
-// header. Audience and `typ` are policy, checked by accept afterwards.
+// within its validity window at now, and returns the verified claims, JOSE
+// header and original payload bytes. Audience and `typ` are policy, checked by
+// accept afterwards.
 //
 // Nothing touching key material runs before the algorithm gate (RFC 8725 §3.1).
-func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jwt.MapClaims, map[string]any, error) {
+func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jwt.MapClaims, map[string]any, []byte, error) {
 	// A closed validator cannot reach key material, so say so plainly rather
 	// than letting the caller discover it as a context error from deeper down.
 	if v.closed() {
-		return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: errors.New("validator is closed")}
 	}
 	if token == "" {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
 			err: errors.New("empty token")}
 	}
 	if len(token) > maxTokenLength {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
 			err: fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength)}
 	}
 
@@ -272,17 +288,19 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 	// one reading of the header.
 	alg, hdrErr := unverifiedAlg(token)
 	if hdrErr != nil {
-		return nil, nil, hdrErr
+		return nil, nil, nil, hdrErr
 	}
 	if !slices.Contains(v.algs, alg) {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
+		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
 			err: fmt.Errorf("alg %q is not in the allow-list", alg)}
 	}
 
 	// The payload gets the same strict check as the header, after the gate so
-	// a disallowed alg keeps its own reason. The decoded bytes are not used here.
-	if _, payErr := unverifiedPayload(token); payErr != nil {
-		return nil, nil, payErr
+	// a disallowed alg keeps its own reason. The decoded bytes are retained only
+	// after verification succeeds.
+	payload, payErr := unverifiedPayload(token)
+	if payErr != nil {
+		return nil, nil, nil, payErr
 	}
 
 	parser := jwt.NewParser(v.parserOptions(now)...)
@@ -319,20 +337,20 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 		return v.verificationKeys(ctx, kid, tok.Method.Alg())
 	})
 	if err != nil {
-		return nil, nil, mapParseError(err, kidSeen)
+		return nil, nil, nil, mapParseError(err, kidSeen)
 	}
 
 	// Post-verification hand checks. These read the VERIFIED claims map only.
 	if err := v.checkLifetime(claims); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sub, err := claims.GetSubject()
 	if err != nil || sub == "" {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 			err: errors.New("missing or empty sub claim")}
 	}
 
-	return claims, header, nil
+	return claims, header, payload, nil
 }
 
 // buildPrincipal builds the Principal from verified, accepted claims.
@@ -340,14 +358,18 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 // Issuer comes from the VERIFIED claim rather than from Config: when
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
-func buildPrincipal(claims jwt.MapClaims) Principal {
-	return Principal{
+func buildPrincipal(claims jwt.MapClaims, payload []byte) Principal {
+	p := Principal{
 		Issuer:  stringClaim(claims, "iss"),
 		Subject: stringClaim(claims, "sub"),
 		Name:    stringClaim(claims, "name"),
 		Claims:  deepCopy(map[string]any(claims)).(map[string]any),
 		Scopes:  parseScopes(claims),
 	}
+	if payload != nil {
+		p.payload = &verifiedPayload{data: &payload}
+	}
+	return p
 }
 
 // parserOptions builds the golang-jwt parser options for the validator's
