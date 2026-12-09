@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lestrrat-go/httprc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -36,7 +37,12 @@ func TestIsTransientBuild(t *testing.T) {
 	t.Parallel()
 
 	const discoveryURL = "https://i/.well-known/openid-configuration"
-	status := func(code int) error { return &discoveryStatusError{url: discoveryURL, code: code} }
+	status := func(code int) error {
+		return &httpStatusError{
+			code: code,
+			err:  fmt.Errorf("authn: OIDC discovery endpoint %s returned status %d", discoveryURL, code),
+		}
+	}
 	wrapRetry := func(err error) error {
 		return fmt.Errorf("authn: OIDC discovery for %s failed after %d attempts: %w", "https://i", 3, err)
 	}
@@ -58,6 +64,9 @@ func TestIsTransientBuild(t *testing.T) {
 		{"status 302", status(302), false},
 		{"status 503 wrapped like discoverWithRetry", wrapRetry(status(503)), true},
 		{"status 404 wrapped like discoverWithRetry", wrapRetry(status(404)), false},
+		{"JWKS status 503 wrapped", fmt.Errorf("authn: failed to fetch JWKS: %w", &httpStatusError{code: 503, err: httprc.ErrUnexpectedStatusCode()}), true},
+		{"JWKS status 404 wrapped", fmt.Errorf("authn: failed to fetch JWKS: %w", &httpStatusError{code: 404, err: httprc.ErrUnexpectedStatusCode()}), false},
+		{"JWKS transformer failure", fmt.Errorf("authn: failed to fetch JWKS: %w", httprc.ErrTransformerFailed()), false},
 		{"private IP", &url.Error{Op: "Get", URL: "x", Err: &net.OpError{Op: "dial", Err: networking.ErrPrivateIPAddress}}, false},
 		{"redirect refused sentinel", &url.Error{Err: fmt.Errorf("blocked: %w", networking.ErrRedirectRefused)}, false},
 		{"redirect refused typed", &url.Error{Err: &errRedirectRefused{target: "x"}}, false},
@@ -66,8 +75,6 @@ func TestIsTransientBuild(t *testing.T) {
 		{"timeout net.Error", timeoutNetError{}, true},
 		{"op error conn refused", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, true},
 		{"dns error", &net.DNSError{}, true},
-		{"marked transient and rewrapped",
-			fmt.Errorf("authn: failed to fetch JWKS from %s: %w", "https://i/jwks", markTransient(errors.New("x"))), true},
 		{"x509 unknown authority", x509.UnknownAuthorityError{}, false},
 		{"TLS alert", &net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}, true},
 		{"plain error", errors.New("x"), false},
@@ -80,24 +87,13 @@ func TestIsTransientBuild(t *testing.T) {
 	}
 }
 
-func TestMarkTransient(t *testing.T) {
+func TestHTTPStatusError(t *testing.T) {
 	t.Parallel()
 
-	assert.NoError(t, markTransient(nil))
-
-	cause := errors.New("jwks boom")
-	marked := markTransient(cause)
-	require.Error(t, marked)
-	assert.ErrorIs(t, marked, cause)
-	assert.ErrorIs(t, marked, errTransientBuild)
-	assert.Equal(t, cause.Error(), marked.Error())
-}
-
-func TestDiscoveryStatusError(t *testing.T) {
-	t.Parallel()
-
-	err := &discoveryStatusError{url: "https://i/.well-known/openid-configuration", code: 503}
-	assert.Equal(t, "authn: OIDC discovery endpoint https://i/.well-known/openid-configuration returned status 503", err.Error())
+	cause := fmt.Errorf("authn: OIDC discovery endpoint https://i/.well-known/openid-configuration returned status 503: %w", httprc.ErrUnexpectedStatusCode())
+	err := &httpStatusError{code: 503, err: cause}
+	assert.Equal(t, cause.Error(), err.Error())
+	assert.ErrorIs(t, err, httprc.ErrUnexpectedStatusCode())
 }
 
 // statusHandler answers every request with code and counts requests.
@@ -113,12 +109,6 @@ func statusHandler(code int, hits *atomic.Int32) http.HandlerFunc {
 // discoveryTrust is a trust with no JWKSURL, so construction does discovery
 // against the issuer.
 func discoveryTrust(id string, srv *httptest.Server) Trust {
-	return Trust{ID: id, Config: testDiscoveryConfig(srv.URL)}
-}
-
-// discoveryTLSTrust is like discoveryTrust for a TLS server whose certificate
-// the client does not trust.
-func discoveryTLSTrust(id string, srv *httptest.Server) Trust {
 	return Trust{ID: id, Config: testDiscoveryConfig(srv.URL)}
 }
 
@@ -151,6 +141,31 @@ func TestTrustSetPlaceholder(t *testing.T) {
 				return []Trust{a.trust("j")}, a.mint(t)
 			},
 			wantUnavail: []bool{true},
+			wantCause:   httprc.ErrUnexpectedStatusCode(),
+			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
+		},
+		{
+			name: "first JWKS fetch 429 is a placeholder",
+			build: func(t *testing.T) ([]Trust, string) {
+				t.Helper()
+				a := newTSIssuer(t)
+				a.js.setOverride(statusHandler(http.StatusTooManyRequests, nil))
+				return []Trust{a.trust("j429")}, a.mint(t)
+			},
+			wantUnavail: []bool{true},
+			wantCause:   httprc.ErrUnexpectedStatusCode(),
+			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
+		},
+		{
+			name: "first JWKS fetch 408 is a placeholder",
+			build: func(t *testing.T) ([]Trust, string) {
+				t.Helper()
+				a := newTSIssuer(t)
+				a.js.setOverride(statusHandler(http.StatusRequestTimeout, nil))
+				return []Trust{a.trust("j408")}, a.mint(t)
+			},
+			wantUnavail: []bool{true},
+			wantCause:   httprc.ErrUnexpectedStatusCode(),
 			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
 		},
 		{
@@ -186,26 +201,51 @@ func TestTrustSetPlaceholder(t *testing.T) {
 			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
 		},
 		{
-			name: "first JWKS fetch 404 is a placeholder",
+			name: "first JWKS fetch 404 is permanent",
 			build: func(t *testing.T) ([]Trust, string) {
 				t.Helper()
 				a := newTSIssuer(t)
 				a.js.setOverride(statusHandler(http.StatusNotFound, nil))
 				return []Trust{a.trust("j404")}, a.mint(t)
 			},
-			wantUnavail: []bool{true},
-			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
+			wantUnavail: []bool{false},
+			wantCause:   httprc.ErrUnexpectedStatusCode(),
+			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
 		},
 		{
-			name: "first JWKS body that does not parse is a placeholder",
+			name: "discovery 503 retry followed by JWKS 404 is permanent",
+			build: func(t *testing.T) ([]Trust, string) {
+				t.Helper()
+				var discHits atomic.Int32
+				srv := discoveryServer(t, func(srvURL string) http.HandlerFunc {
+					return func(w http.ResponseWriter, r *http.Request) {
+						if r.URL.Path == oidcDiscoveryPath {
+							if discHits.Add(1) == 1 {
+								w.WriteHeader(http.StatusServiceUnavailable)
+								return
+							}
+							serveDiscovery(srvURL, srvURL+"/jwks.json", nil)(w, r)
+							return
+						}
+						w.WriteHeader(http.StatusNotFound)
+					}
+				})
+				return []Trust{discoveryTrust("disc503-jwks404", srv)}, key.mint(t, srv.URL)
+			},
+			wantUnavail: []bool{false},
+			wantCause:   httprc.ErrUnexpectedStatusCode(),
+			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
+		},
+		{
+			name: "first JWKS body that does not parse is permanent",
 			build: func(t *testing.T) ([]Trust, string) {
 				t.Helper()
 				a := newTSIssuer(t)
 				a.js.setOverride(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("not json")) })
 				return []Trust{a.trust("jbad")}, a.mint(t)
 			},
-			wantUnavail: []bool{true},
-			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
+			wantUnavail: []bool{false},
+			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
 		},
 		{
 			name: "discovery certificate error is permanent",
@@ -213,23 +253,23 @@ func TestTrustSetPlaceholder(t *testing.T) {
 				t.Helper()
 				srv := httptest.NewTLSServer(http.NotFoundHandler())
 				t.Cleanup(srv.Close)
-				return []Trust{discoveryTLSTrust("tls", srv)}, key.mint(t, srv.URL)
+				return []Trust{discoveryTrust("tls", srv)}, key.mint(t, srv.URL)
 			},
 			wantUnavail: []bool{false},
 			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
 		},
 		{
-			name: "JWKS certificate error is a placeholder",
+			name: "JWKS certificate error is permanent",
 			build: func(t *testing.T) ([]Trust, string) {
 				t.Helper()
 				srv := httptest.NewTLSServer(http.NotFoundHandler())
 				t.Cleanup(srv.Close)
-				tr := discoveryTLSTrust("tlsjwks", srv)
+				tr := discoveryTrust("tlsjwks", srv)
 				tr.Config.JWKSURL = srv.URL + "/jwks.json"
 				return []Trust{tr}, key.mint(t, srv.URL)
 			},
-			wantUnavail: []bool{true},
-			wantCode:    CodeUnavailable, wantReason: ReasonKeysUnavailable,
+			wantUnavail: []bool{false},
+			wantCode:    CodeInvalidToken, wantReason: ReasonUnknownIssuer,
 		},
 		{
 			name: "placeholder past NotAfter is stale",

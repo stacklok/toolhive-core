@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -936,6 +937,12 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	fetchCtx, cancel := context.WithTimeout(ioCtx, constructionTimeout)
 	defer cancel()
 
+	// Clear any non-200 status left behind by a discovery retry before starting
+	// the JWKS fetch so lastNonOKStatus reflects the JWKS response only.
+	if st := v.lastNonOKStatus(); st != nil {
+		st.Store(nil)
+	}
+
 	// WithConstantInterval pins the refresh cadence: the issuer's
 	// Cache-Control/Expires headers do not control how long key material is
 	// trusted locally. The HTTP client and strict-parsing policy are set once,
@@ -954,15 +961,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 
 	// Attempt the first fetch regardless of whether a KeyProvider is set; only
 	// whether a FAILURE is fatal differs.
-	refreshErr := func() error {
-		if err := v.refreshJWKS(fetchCtx); err != nil {
-			return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", v.jwksURL, err)
-		}
-		if _, err := v.lookupJWKS(fetchCtx); err != nil {
-			return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", v.jwksURL, err)
-		}
-		return nil
-	}()
+	refreshErr := v.fetchInitialJWKS(fetchCtx)
 
 	// A successful construction fetch is the first freshness proof, regardless
 	// of whether a KeyProvider is set: staleness() has to reflect it, or
@@ -996,7 +995,48 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// the fetch synchronously and returns the underlying error (unlike waiting
 	// on readiness, which would only report context deadline after background
 	// retries).
-	return markTransient(refreshErr)
+	return refreshErr
+}
+
+// fetchInitialJWKS performs the synchronous construction-time JWKS fetch and
+// verifies the key set is readable from the cache.
+func (v *Validator) fetchInitialJWKS(ctx context.Context) error {
+	if err := v.refreshJWKS(ctx); err != nil {
+		// httprc reports non-200 responses with ErrUnexpectedStatusCode and
+		// puts the code in the message text only; attach the observed status
+		// so isTransientBuild applies the same rule as discovery.
+		if errors.Is(err, httprc.ErrUnexpectedStatusCode()) {
+			if st := v.lastNonOKStatus(); st != nil {
+				if code := st.Load(); code != nil {
+					err = &httpStatusError{code: *code, err: err}
+				}
+			}
+		}
+		return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", v.jwksURL, err)
+	}
+	if _, err := v.lookupJWKS(ctx); err != nil {
+		return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", v.jwksURL, err)
+	}
+	return nil
+}
+
+// httpStatusError records an unexpected HTTP status code from a construction
+// fetch (OIDC discovery or the first JWKS fetch) without changing the
+// underlying error text.
+type httpStatusError struct {
+	code int
+	err  error
+}
+
+func (e *httpStatusError) Error() string { return e.err.Error() }
+func (e *httpStatusError) Unwrap() error { return e.err }
+
+// lastNonOKStatus returns the atomic status slot on v's limitedTransport, if any.
+func (v *Validator) lastNonOKStatus() *atomic.Pointer[int] {
+	if lt, ok := v.httpClient.Transport.(limitedTransport); ok {
+		return lt.lastStatus
+	}
+	return nil
 }
 
 // errRedirectRefused is returned by the refuse-all CheckRedirect policy that
@@ -1090,7 +1130,7 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 		rt = http.DefaultTransport
 	}
 	capped := *base
-	capped.Transport = limitedTransport{base: rt}
+	capped.Transport = limitedTransport{base: rt, lastStatus: new(atomic.Pointer[int])}
 	// Enforce the redirect policy and timeout for a supplied client that
 	// left them unset, preserving an explicit caller policy.
 	if capped.CheckRedirect == nil {
@@ -1102,11 +1142,14 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 	return &capped, nil
 }
 
-// limitedTransport caps response bodies at maxResponseBody. The cap lives at
-// the transport (rather than in each caller) because jwx reads the response
-// body itself and would otherwise accept up to ~1GB.
+// limitedTransport caps response bodies at maxResponseBody and records the
+// latest non-200 HTTP status code so construction can classify JWKS status
+// errors the same way as discovery. The cap lives at the transport (rather than
+// in each caller) because jwx reads the response body itself and would
+// otherwise accept up to ~1GB.
 type limitedTransport struct {
-	base http.RoundTripper
+	base       http.RoundTripper
+	lastStatus *atomic.Pointer[int]
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -1115,8 +1158,14 @@ func (t limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && resp.Body != nil {
-		resp.Body = &limitedBody{body: resp.Body}
+	if resp != nil {
+		if t.lastStatus != nil && resp.StatusCode != http.StatusOK {
+			code := resp.StatusCode
+			t.lastStatus.Store(&code)
+		}
+		if resp.Body != nil {
+			resp.Body = &limitedBody{body: resp.Body}
+		}
 	}
 	return resp, nil
 }

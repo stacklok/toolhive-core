@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -15,6 +17,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/stacklok/toolhive-core/networking"
 )
 
 const (
@@ -43,6 +47,14 @@ type Trust struct {
 	// own identifiers or policy to the trust that verified a token.
 	Tag any
 }
+
+// ErrTrustUnavailable marks a TrustError for a trust that failed to build for
+// a reason that may pass, such as its issuer or key set being unreachable.
+// Unlike any other TrustError, such a trust is in the set, as a placeholder:
+// Verify answers its tokens with CodeUnavailable and ReasonKeysUnavailable,
+// not ReasonUnknownIssuer. The set never retries a placeholder; build a new
+// set to try again. Test for it with errors.Is on the TrustError.
+var ErrTrustUnavailable = errors.New("authn: trust unavailable")
 
 // TrustError reports a trust that failed to build, and why. A TrustError that
 // wraps ErrTrustUnavailable is installed in the set as a placeholder; any other
@@ -127,28 +139,24 @@ func WithProviderOnly() SetOption {
 // trust treats any error as fatal.
 //
 // A trust whose build fails for a reason that may pass is kept in the set as a
-// placeholder. Such a failure is a network error, a timeout, a cancelled or
-// expired ctx, a TLS alert sent by the server, a discovery answer of 5xx, 408
-// or 429, or, on the first JWKS fetch, any failure that is not a refusal by the
-// egress policy. That includes a TLS certificate error, an unresolvable host, a
-// 404 and a key set that does not parse. A misconfigured JWKSURL (wrong host,
-// wrong path, bad certificate) therefore answers 503 on every request until the
-// set is rebuilt, and is not refused at build time. A caller should alert on
-// placeholders that persist across rebuilds. Verify answers the tokens of a
-// placeholder with CodeUnavailable and ReasonKeysUnavailable, which carries the
-// default retry hint, so it is a 503 with Retry-After. Its TrustError wraps
-// ErrTrustUnavailable and the cause. A caller that wants to start while an
-// issuer is down checks errors.Is(&te, ErrTrustUnavailable) on each TrustError
-// and builds a new set later. The set never retries a placeholder, and a
-// placeholder makes no request when Verify runs.
+// placeholder. The same rule applies to both OIDC discovery and the first JWKS
+// fetch: a network error, a DNS error, a timeout, a cancelled or expired ctx, a
+// TLS alert sent by the server, or an HTTP status of 5xx, 408 or 429 is
+// transient. Verify answers the tokens of a placeholder with CodeUnavailable
+// and ReasonKeysUnavailable, which carries the default retry hint, so it is a
+// 503 with Retry-After. Its TrustError wraps ErrTrustUnavailable and the cause.
+// A caller that wants to start while an issuer is down checks
+// errors.Is(&te, ErrTrustUnavailable) on each TrustError and builds a new set
+// later. Callers should alert on placeholders that persist across rebuilds
+// (for example, a typo in a hostname that keeps failing DNS). The set never
+// retries a placeholder, and a placeholder makes no request when Verify runs.
 //
 // Every other failure leaves the trust out of the set, so its tokens get
 // ReasonUnknownIssuer from Verify. These are the refusals below, a bad
-// discovery document, a discovery answer of 4xx other than 408 and 429, a
-// refusal by the egress policy (a private address or a refused redirect), and
-// during discovery an error not known to be transient, such as a TLS
-// certificate error. A ProviderOnly trust does no I/O, so it is never a
-// placeholder.
+// discovery document, a JWKS body that does not parse, an HTTP 4xx other than
+// 408 and 429, a TLS certificate error, a refusal by the egress policy (a
+// private address or a refused redirect), and any other error not known to be
+// transient. A ProviderOnly trust does no I/O, so it is never a placeholder.
 //
 // A trust is refused when its ID is empty, too long or has control
 // characters; when its Config is invalid or has no Issuer; when
@@ -165,16 +173,15 @@ func WithProviderOnly() SetOption {
 // colliding issuer lets that party deny service to another trust. Such a feed
 // must reject collisions when trusts are registered.
 //
-// ctx bounds construction, including discovery and the first JWKS fetch,
-// which run in parallel. Each stage can take up to 30 seconds, but only when an
-// endpoint hangs; discovery, with its retries, and the first JWKS fetch run one
-// after the other. An issuer that refuses connections or answers 5xx fails in
-// about a second, because discovery makes 3 attempts about 0.75 seconds apart.
-// At most 16 trusts build at once, so many hanging trusts can take longer. A
-// caller that must start fast passes a ctx with a short deadline; once ctx has
-// expired, every trust without a KeyProvider normally becomes a placeholder.
-// The validators' background JWKS refresh lives until Close. A set whose trusts
-// are all ProviderOnly holds no goroutines and needs no Close.
+// ctx bounds construction, including discovery and the first JWKS fetch.
+// Trusts build in parallel with bounded concurrency; for each trust, discovery
+// (which retries transient failures with exponential backoff) and the first
+// JWKS fetch run in sequence, each bounded by an internal per-stage timeout so
+// a hanging endpoint cannot block indefinitely. A caller that must start fast
+// passes a ctx with a short deadline; once ctx has expired, every trust
+// without a KeyProvider normally becomes a placeholder. The validators'
+// background JWKS refresh lives until Close. A set whose trusts are all
+// ProviderOnly holds no goroutines and needs no Close.
 func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*TrustSet, []TrustError) {
 	sc := setConfig{clock: time.Now}
 	for _, o := range opts {
@@ -383,6 +390,55 @@ func unverifiedIssuer(token string) (string, error) {
 		return "", nil
 	}
 	return iss, nil
+}
+
+// retryableStatus reports whether an HTTP status means "try again later".
+func retryableStatus(code int) bool {
+	return code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
+}
+
+// isTransientBuild reports whether a validator construction error may pass on
+// a later attempt. The same rule applies to OIDC discovery and the first JWKS
+// fetch: a refusal by the egress policy, a bad discovery document, an
+// unparseable JWKS body, a TLS certificate error, a non-retryable HTTP status
+// and any error not recognised as transient are permanent.
+//
+// Go reports a TLS alert sent by the server, such as a demand for a client
+// certificate or no common TLS version, as a *net.OpError, so it is treated as
+// transient here.
+func isTransientBuild(err error) bool {
+	var status *httpStatusError
+	var redirect *errRedirectRefused
+	switch {
+	// Keep the egress-policy sentinels ahead of the *net.OpError check below:
+	// the private-IP dialer wraps networking.ErrPrivateIPAddress inside a
+	// *net.OpError, so reordering would misclassify it as transient.
+	case err == nil,
+		errors.Is(err, errDiscoveryNotTransient),
+		errors.Is(err, networking.ErrPrivateIPAddress),
+		errors.Is(err, networking.ErrRedirectRefused),
+		errors.As(err, &redirect):
+		return false
+	case errors.As(err, &status):
+		return retryableStatus(status.code)
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled):
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	return errors.As(err, &opErr) || errors.As(err, &dnsErr)
+}
+
+// unavailableError is Verify's answer for a placeholder trust. It names the
+// trust only, never the build error.
+func unavailableError(id string) *Error {
+	return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		err: fmt.Errorf("trust %q is unavailable: it failed to build", id)}
 }
 
 // quoteUntrusted renders an attacker-supplied value for an error message:

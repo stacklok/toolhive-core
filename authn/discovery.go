@@ -107,7 +107,10 @@ func (v *Validator) discoverJWKSURI(ctx context.Context, issuer string) (string,
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", &discoveryStatusError{url: wellKnown, code: resp.StatusCode}
+		return "", &httpStatusError{
+			code: resp.StatusCode,
+			err:  fmt.Errorf("authn: OIDC discovery endpoint %s returned status %d", wellKnown, resp.StatusCode),
+		}
 	}
 
 	// The body is already capped at maxResponseBody by the client's transport,
