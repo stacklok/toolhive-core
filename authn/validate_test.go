@@ -32,6 +32,10 @@ import (
 
 // Test-only constants for claim names/values used repeatedly across cases.
 const (
+	testHeaderWithoutTyp     = `{"alg":"RS256","kid":"k1"}`
+	testHeaderExtraDeniedTyp = `{"alg":"RS256","kid":"k1","typ":"` + typExtraDenied + `"}`
+	testHeaderAccessTokenTyp = `{"alg":"RS256","kid":"k1","typ":"` + typAccessToken + `"}`
+
 	claimIss = "iss"
 	claimSub = "sub"
 	claimAud = "aud"
@@ -2507,7 +2511,7 @@ func TestAcceptedTokenTypes(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(v.Close)
 
-		accepted := []any{typAccessToken, "AT+JWT", "application/" + typAccessToken, "application/AT+JWT"}
+		accepted := []any{typAccessToken, "AT+JWT", "application/" + typAccessToken, typApplicationUpperAccessToken}
 		for _, typ := range accepted {
 			_, err := v.Validate(context.Background(), key.mint(t, js.srv.URL, withHeader("typ", typ)))
 			require.NoError(t, err, "typ %v must match the accepted type (case- and prefix-insensitive)", typ)
@@ -2528,6 +2532,52 @@ func TestAcceptedTokenTypes(t *testing.T) {
 		_, err = v.Validate(context.Background(), key.mint(t, js.srv.URL, withHeader("typ", 42)))
 		requireAuthnError(t, err, CodeInvalidToken, ReasonTokenType)
 	})
+}
+
+func TestValidateTokenTypeOptions(t *testing.T) {
+	t.Parallel()
+
+	key := mintRSA(t, "k1")
+	js := newJWKSServer(t, key.jwk)
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		header       string
+		allow        []string
+		deny         []string
+		allowMissing bool
+		want         Reason
+	}{
+		{"missing typ allowed", testHeaderWithoutTyp, []string{typAccessToken}, nil, true, ""},
+		{"missing typ refused by default", testHeaderWithoutTyp, []string{typAccessToken}, nil, false, ReasonTokenType},
+		{"empty typ is not missing", `{"alg":"RS256","kid":"k1","typ":""}`, []string{typAccessToken}, nil, true, ReasonTokenType},
+		{"listed typ accepted", testHeaderAccessTokenTyp, []string{typAccessToken}, nil, true, ""},
+		{"extra denied typ", testHeaderExtraDeniedTyp, nil, []string{typExtraDenied}, false, ReasonTokenKind},
+		{"extra denied typ with allow list", testHeaderExtraDeniedTyp, []string{typAccessToken}, []string{typExtraDenied}, true, ReasonTokenKind},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := js.configFor()
+			cfg.AcceptedTokenTypes = tt.allow
+			cfg.DeniedTokenTypes = tt.deny
+			cfg.AllowMissingTokenType = tt.allowMissing
+			v, err := NewValidator(context.Background(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			token := signRaw(t, jwt.SigningMethodRS256, key.priv, []byte(tt.header), payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.want != "" {
+				requireAuthnError(t, err, CodeInvalidToken, tt.want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
 }
 
 // TestParseBearerChecksLengthBeforeScanning pins the check ORDER: an oversized

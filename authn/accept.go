@@ -32,11 +32,14 @@ var defaultDeniedTypes = []string{
 }
 
 // typePolicy decides which `typ` header values a token may carry. Matching
-// uses jose.IsJOSEType.
+// uses jose.IsJOSEType. A non-string `typ` is refused first; a matching allow
+// entry is accepted before checking the default and additional deny lists.
+// Otherwise, a non-empty allow list requires a match, except that allowMissing
+// permits an absent `typ` key (not a present empty value).
 type typePolicy struct {
-	// allow, when non-empty, restricts `typ` to these types and overrides the
-	// default deny list.
-	allow []string
+	allow        []string
+	deny         []string
+	allowMissing bool
 }
 
 // acceptPolicy is the policy applied to claims and header after verify has
@@ -57,10 +60,14 @@ func newAcceptPolicy(cfg Config) acceptPolicy {
 	return acceptPolicy{
 		audiences:        cfg.Audiences,
 		allowAnyAudience: cfg.AllowAnyAudience,
-		types:            typePolicy{allow: cfg.AcceptedTokenTypes},
-		allowCNF:         cfg.AllowCNF,
-		maxRemaining:     cfg.MaxRemainingLifetime,
-		checks:           cfg.Checks,
+		types: typePolicy{
+			allow:        cfg.AcceptedTokenTypes,
+			deny:         cfg.DeniedTokenTypes,
+			allowMissing: cfg.AllowMissingTokenType,
+		},
+		allowCNF:     cfg.AllowCNF,
+		maxRemaining: cfg.MaxRemainingLifetime,
+		checks:       cfg.Checks,
 	}
 }
 
@@ -131,9 +138,10 @@ func audienceErr(err error) error {
 	return &Error{Code: CodeInvalidToken, Reason: ReasonAudience, err: err}
 }
 
-// check applies the policy to a verified JOSE header. A non-string `typ` is
-// refused; a denied `typ` is refused unless allow lists it; with allow set, any
-// other or absent `typ` is refused.
+// check applies the policy to a verified JOSE header: refuse non-string `typ`,
+// accept an allow match, then refuse default or additional deny matches. If no
+// allow list is set, accept; otherwise accept an absent `typ` only when
+// allowMissing is set, and refuse everything else.
 func (tp typePolicy) check(header map[string]any) error {
 	raw, present := header[headerTyp]
 	typ, isString := raw.(string)
@@ -141,16 +149,18 @@ func (tp typePolicy) check(header map[string]any) error {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonTokenType,
 			err: fmt.Errorf("typ header has unsupported type %T", raw)}
 	}
-	allowed := matchesType(typ, tp.allow)
-	if !allowed && matchesType(typ, defaultDeniedTypes) {
+	if matchesType(typ, tp.allow) {
+		return nil
+	}
+	if matchesType(typ, defaultDeniedTypes) || matchesType(typ, tp.deny) {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonTokenKind,
 			err: fmt.Errorf("token typ %q is a denied token kind", typ)}
 	}
-	if len(tp.allow) > 0 && !allowed {
-		return &Error{Code: CodeInvalidToken, Reason: ReasonTokenType,
-			err: errors.New("token typ is absent or not accepted")}
+	if len(tp.allow) == 0 || (!present && tp.allowMissing) {
+		return nil
 	}
-	return nil
+	return &Error{Code: CodeInvalidToken, Reason: ReasonTokenType,
+		err: errors.New("token typ is absent or not accepted")}
 }
 
 func matchesType(typ string, types []string) bool {

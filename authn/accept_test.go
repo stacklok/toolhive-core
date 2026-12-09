@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	testAudB = "https://other.example.com"
-	typJWT   = "JWT"
+	testAudB                       = "https://other.example.com"
+	typJWT                         = "JWT"
+	typExtraDenied                 = "foo+jwt"
+	typApplicationUpperAccessToken = "application/AT+JWT"
 )
 
 // missing marks an absent claim, so nil can mean JSON null.
@@ -67,7 +69,7 @@ var typCNFCases = []struct {
 	{"denied typ with parameter is not matched", map[string]any{headerTyp: jose.JWTTypeIDJAG + "; v=1"}, nil, nil, ""},
 	{"allow overrides deny", map[string]any{headerTyp: jose.JWTTypeIDJAG}, nil, []string{jose.JWTTypeIDJAG}, ""},
 	{"allow overrides deny for wag", map[string]any{headerTyp: jose.JWTTypeWAG}, nil, []string{jose.JWTTypeWAG}, ""},
-	{"allow match", map[string]any{headerTyp: "application/AT+JWT"}, nil, []string{jose.JWTTypeAccessToken}, ""},
+	{"allow match", map[string]any{headerTyp: typApplicationUpperAccessToken}, nil, []string{jose.JWTTypeAccessToken}, ""},
 	{"allow miss", map[string]any{headerTyp: typJWT}, nil, []string{jose.JWTTypeAccessToken}, ReasonTokenType},
 	{"allow set, typ absent", nil, nil, []string{jose.JWTTypeAccessToken}, ReasonTokenType},
 	{"allow set, typ empty", map[string]any{headerTyp: ""}, nil, []string{jose.JWTTypeAccessToken}, ReasonTokenType},
@@ -126,6 +128,44 @@ func TestAcceptTypeAndCNF(t *testing.T) {
 		p := acceptPolicy{allowAnyAudience: true, allowCNF: true}
 		require.NoError(t, accept(&p, jwt.MapClaims{claimCNF: map[string]any{}}, nil, time.Time{}))
 	})
+}
+
+func TestTypePolicyOptions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		header map[string]any
+		policy typePolicy
+		want   Reason
+	}{
+		{"allow missing alone accepts absent", nil, typePolicy{allowMissing: true}, ""},
+		{"allow missing alone denies default type", map[string]any{headerTyp: jose.JWTTypeIDJAG}, typePolicy{allowMissing: true}, ReasonTokenKind},
+		{"allow and missing accepts listed", map[string]any{headerTyp: jose.JWTTypeAccessToken}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, allowMissing: true}, ""},
+		{"allow and missing accepts absent", nil, typePolicy{allow: []string{jose.JWTTypeAccessToken}, allowMissing: true}, ""},
+		{"allow and missing refuses empty", map[string]any{headerTyp: ""}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, allowMissing: true}, ReasonTokenType},
+		{"allow and missing refuses unlisted", map[string]any{headerTyp: typJWT}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, allowMissing: true}, ReasonTokenType},
+		{"allow and missing refuses non-string", map[string]any{headerTyp: 42.0}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, allowMissing: true}, ReasonTokenType},
+		{"deny bare type", map[string]any{headerTyp: typExtraDenied}, typePolicy{deny: []string{typExtraDenied}}, ReasonTokenKind},
+		{"deny prefixed type", map[string]any{headerTyp: "application/foo+jwt"}, typePolicy{deny: []string{typExtraDenied}}, ReasonTokenKind},
+		{"deny uppercase prefixed type", map[string]any{headerTyp: "APPLICATION/FOO+JWT"}, typePolicy{deny: []string{typExtraDenied}}, ReasonTokenKind},
+		{"deny accepts unrelated type", map[string]any{headerTyp: typJWT}, typePolicy{deny: []string{typExtraDenied}}, ""},
+		{"deny accepts absent", nil, typePolicy{deny: []string{typExtraDenied}}, ""},
+		{"deny and allow refuses denied type", map[string]any{headerTyp: typExtraDenied}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}}, ReasonTokenKind},
+		{"all options accept listed", map[string]any{headerTyp: jose.JWTTypeAccessToken}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ""},
+		{"all options accept absent", nil, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ""},
+		{"all options refuse extra-denied", map[string]any{headerTyp: typExtraDenied}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ReasonTokenKind},
+		{"all options refuse default-denied", map[string]any{headerTyp: jose.JWTTypeIDJAG}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ReasonTokenKind},
+		{"all options refuse unlisted", map[string]any{headerTyp: typJWT}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ReasonTokenType},
+		{"all options refuse empty", map[string]any{headerTyp: ""}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ReasonTokenType},
+		{"all options refuse non-string", map[string]any{headerTyp: 42.0}, typePolicy{allow: []string{jose.JWTTypeAccessToken}, deny: []string{typExtraDenied}, allowMissing: true}, ReasonTokenType},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			require.Equal(t, tt.want, reasonOf(t, tt.policy.check(tt.header)))
+		})
+	}
 }
 
 func TestValidateTypeEntries(t *testing.T) {
