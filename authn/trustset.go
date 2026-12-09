@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,7 +55,8 @@ type Trust struct {
 // Unlike any other TrustError, such a trust is in the set, as a placeholder:
 // Verify answers its tokens with CodeUnavailable and ReasonKeysUnavailable,
 // not ReasonUnknownIssuer. The set never retries a placeholder; build a new
-// set to try again. Test for it with errors.Is on the TrustError.
+// set to try again. For a TrustError te returned by NewTrustSet, use
+// errors.Is(&te, ErrTrustUnavailable).
 var ErrTrustUnavailable = errors.New("authn: trust unavailable")
 
 // TrustError reports a trust that failed to build, and why. A TrustError that
@@ -423,6 +426,12 @@ func isTransientBuild(err error) bool {
 		return retryableStatus(status.code)
 	case errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, context.Canceled):
+		return true
+	}
+	// net/http wraps a connection closed before the response in *url.Error.
+	// EOF from parsing a response body is not wrapped and stays permanent.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && (errors.Is(urlErr.Err, io.EOF) || errors.Is(urlErr.Err, io.ErrUnexpectedEOF)) {
 		return true
 	}
 	var netErr net.Error
