@@ -128,8 +128,12 @@
 // A TrustSet cannot change. To change the trusts, build a new set, swap it in
 // with an atomic.Pointer, and call Close on the old set. NewTrustSet returns
 // the set and a []TrustError. The set holds every trust that built. A trust
-// that failed to build is not in the set, and its tokens fail with
-// ReasonUnknownIssuer.
+// that failed to build for a reason that may pass, such as an issuer that is
+// down, is kept as a placeholder. Its TrustError wraps ErrTrustUnavailable, and
+// its tokens fail with CodeUnavailable and ReasonKeysUnavailable. The set does
+// not retry it; build a new set later. Any other trust that failed to build is
+// not in the set, and its tokens fail with ReasonUnknownIssuer. Pass a token to
+// another verifier only on ReasonUnknownIssuer, never on CodeUnavailable.
 //
 // Set Trust.NotAfter to the time when the data of a trust goes stale. After
 // that time, its tokens fail with CodeUnavailable and ReasonTrustStale.
