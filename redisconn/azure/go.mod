@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.24.1
 	github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.15.0
-	github.com/stacklok/toolhive-core/redisconn v0.0.64
+	github.com/stacklok/toolhive-core/redisconn v0.0.65
 )
 
 require (
