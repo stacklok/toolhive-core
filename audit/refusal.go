@@ -272,7 +272,7 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 	if len(events) == 0 {
 		return
 	}
-	first := events[0]
+	first := events[0] //nolint:gosec // G602 false positive - len(events) > 0 checked above
 	anonymous := first.Subjects[SubjectKeyPrincipalKind] == string(PrincipalKindAnonymous)
 	if first.refusal == nil && !anonymous {
 		LogEvents(ctx, l.logger, events)
