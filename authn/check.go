@@ -15,7 +15,10 @@ import (
 // ReasonCheck. The returned error is wrapped in the *Error, so it appears in
 // Error() and is reachable with errors.Is and errors.As; like every *Error
 // detail it is for logs only and never part of a response. Do not put values
-// in it that must not reach logs. A panic value is not recorded.
+// in it that must not reach logs. A panic value is not recorded. When a check
+// refuses an already-expired token evaluated under [Config.ExpiredTokenAdmission],
+// validation instead returns the original [ReasonExpired] error without
+// wrapping the check's error.
 //
 // Each check receives its own deep copy of the claims, and the instant the
 // validator used for every temporal check of this token.

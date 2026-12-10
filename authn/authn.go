@@ -134,6 +134,12 @@ type Config struct {
 	// deployment needs it would be a speculative knob.
 	DisableLeeway bool
 
+	// ExpiredTokenAdmission lets otherwise valid tokens be admitted after
+	// expiry if the policy's Admit callback allows it. Nil is the default and
+	// disables the policy. ExpiredTokenAdmission.MaxAge must exceed the
+	// effective Leeway. Admitted tokens have [Principal.AdmittedAfterExpiry] set.
+	ExpiredTokenAdmission *ExpiredTokenAdmission
+
 	// MaxJWKSStaleness bounds how long cached JWKS key material stays trusted
 	// without a confirmed successful fetch. Negative is an error.
 	//
@@ -426,6 +432,8 @@ type Validator struct {
 	cfg Config
 	// policy is the post-verification acceptance policy derived from cfg.
 	policy acceptPolicy
+	// trustRef identifies the owning trust, if the validator belongs to a TrustSet.
+	trustRef TrustRef
 	// algs is the accepted signature algorithms: cfg.Algs, or the default
 	// allowlist when that is empty.
 	algs []string
@@ -483,8 +491,9 @@ type Validator struct {
 //
 // It performs NO I/O. No HTTP client is built, no file is read, no discovery or
 // JWKS fetch is made, no cache or goroutine is started, and no context is
-// required. cfg is not mutated, and every caller-owned slice is cloned, so the
-// returned Config shares no backing array with the argument.
+// required. cfg is not mutated, every caller-owned slice is cloned, and a
+// non-nil [Config.ExpiredTokenAdmission] is copied, so the returned Config
+// shares no mutable policy storage with the argument.
 //
 // A successful return does NOT promise that NewValidator will succeed: everything
 // dynamic remains unchecked. Whether CACertPath and AuthTokenFile exist and parse,
@@ -496,15 +505,20 @@ type Validator struct {
 // by mistake.
 func ValidateConfig(cfg Config) (Config, error) {
 	// Clone BEFORE validating so the returned Config owns its policy outright.
-	// Assigning the caller's slices through would let a caller that mutates one
-	// afterwards silently rewrite trusted policy — and race Validate while doing
-	// it, once the Config reaches a Validator. validate() only reads these, so
-	// cloning first is equivalent to cloning after, and safer to keep that way.
+	// Assigning caller-owned slices or pointers through would let a caller that
+	// mutates one afterwards silently rewrite trusted policy — and race Validate
+	// while doing it, once the Config reaches a Validator. validate() only reads
+	// these, so cloning first is equivalent to cloning after, and safer to keep
+	// that way.
 	cfg.Audiences = slices.Clone(cfg.Audiences)
 	cfg.AcceptedTokenTypes = slices.Clone(cfg.AcceptedTokenTypes)
 	cfg.DeniedTokenTypes = slices.Clone(cfg.DeniedTokenTypes)
 	cfg.Checks = slices.Clone(cfg.Checks)
 	cfg.Algs = slices.Clone(cfg.Algs)
+	if cfg.ExpiredTokenAdmission != nil {
+		admission := *cfg.ExpiredTokenAdmission
+		cfg.ExpiredTokenAdmission = &admission
+	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
@@ -531,7 +545,7 @@ func NewValidator(ctx context.Context, cfg Config) (*Validator, error) {
 // newValidator is NewValidator with an optional buildCtx that also bounds the
 // construction network I/O. The validator's lifetime is still ctx.
 func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error) {
-	// Validation, defaulting and the defensive slice cloning all live in
+	// Validation, defaulting and defensive copying all live in
 	// ValidateConfig, which is exported for callers that need to reject a
 	// misconfiguration before committing to construction. Routing through it here
 	// keeps ONE validation path, so the exported check and the constructor cannot
@@ -635,20 +649,8 @@ func (c *Config) validate() error {
 	if c.ProxyResolvesTargets && !c.TrustedProxy {
 		return errors.New("authn: proxy_resolves_targets requires trusted_proxy")
 	}
-	// At least one of Issuer/JWKSURL is required: the issuer is what discovery
-	// resolves the JWKS URL from, so with neither there is no key material to
-	// reach. An Issuer-less config is permitted (and skips iss verification) so
-	// a static-JWKS deployment can be expressed; see the Config.Issuer docs.
-	if c.Issuer == "" && c.JWKSURL == "" {
-		return fmt.Errorf("authn: at least one of issuer or jwks_url is required")
-	}
-	if c.Issuer != "" {
-		if err := validateHTTPSURI("issuer", c.Issuer, c.InsecureAllowHTTP); err != nil {
-			return err
-		}
-		if err := validateIssuerForm(c.Issuer); err != nil {
-			return err
-		}
+	if err := c.validateIssuer(); err != nil {
+		return err
 	}
 
 	if err := c.validateAudiences(); err != nil {
@@ -664,6 +666,9 @@ func (c *Config) validate() error {
 	if err := c.validateLeeway(); err != nil {
 		return err
 	}
+	if err := validateExpiredTokenAdmission(c.ExpiredTokenAdmission, c.Leeway, c.DisableLeeway); err != nil {
+		return err
+	}
 
 	// Zero means "no lifetime bound"; it is NOT defaulted. A default cap would
 	// reject long-lived tokens that a resource server accepts today, so opting
@@ -677,6 +682,20 @@ func (c *Config) validate() error {
 		return fmt.Errorf("authn: max JWKS staleness must not be negative: %s", c.MaxJWKSStaleness)
 	}
 	return c.validateAcceptance()
+}
+
+// validateIssuer checks the issuer, which is optional with an explicit JWKS URL.
+func (c *Config) validateIssuer() error {
+	if c.Issuer == "" {
+		if c.JWKSURL == "" {
+			return fmt.Errorf("authn: at least one of issuer or jwks_url is required")
+		}
+		return nil
+	}
+	if err := validateHTTPSURI("issuer", c.Issuer, c.InsecureAllowHTTP); err != nil {
+		return err
+	}
+	return validateIssuerForm(c.Issuer)
 }
 
 // validateProviderOnly checks that a ProviderOnly config has a provider and an

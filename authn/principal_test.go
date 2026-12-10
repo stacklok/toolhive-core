@@ -6,6 +6,7 @@ package authn
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -60,7 +61,7 @@ func TestBuildPrincipalCopiesClaims(t *testing.T) {
 	t.Parallel()
 
 	claims := jwt.MapClaims{"sub": "a", claimScope: "x", "nested": map[string]any{"k": "v"}, "list": []any{"i"}}
-	p := buildPrincipal(claims, nil)
+	p := buildPrincipal(claims, nil, TrustRef{}, time.Time{})
 	p.Claims["nested"].(map[string]any)["k"] = testChanged
 	p.Claims["list"].([]any)[0] = testChanged
 	assert.Equal(t, "v", claims["nested"].(map[string]any)["k"])
