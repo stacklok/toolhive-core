@@ -7,8 +7,11 @@
 // identity's object ID as the Redis username and a short-lived Entra access
 // token as the password. The credential is azidentity.DefaultAzureCredential
 // (workload identity, managed identity, or AZURE_CLIENT_ID for a user-assigned
-// identity), constructed once; azidentity caches and refreshes the token.
-// DefaultConnMaxLifetime keeps pooled connections shorter-lived than the token.
+// identity), constructed once and reused. The provider calls GetToken (served
+// from azidentity's cache) each time a connection opens and sets
+// DefaultConnMaxLifetime to cap connection age. It does not re-authenticate an
+// already open connection, so a cached token may be closer to expiry than
+// DefaultConnMaxLifetime when its connection opens.
 //
 // # Azure Cache for Redis
 //
@@ -17,8 +20,9 @@
 // # Azure Managed Redis
 //
 // Microsoft documents both [Scope] and [ManagedRedisScope] as valid for Azure
-// Managed Redis, so the zero Config works; set Config.Scope to
-// [ManagedRedisScope] to use the URL form. Requirements:
+// Managed Redis, so the zero Config works; Config.Scope may be set to
+// [ManagedRedisScope] to use the URL form, but no other scope is accepted.
+// Requirements:
 //
 //   - TLS is required (Microsoft Entra authentication is supported for TLS
 //     connections only): set redisconn.Config.TLS.

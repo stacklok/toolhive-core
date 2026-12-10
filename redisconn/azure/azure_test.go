@@ -25,7 +25,10 @@ func (f *fakeCredential) GetToken(_ context.Context, options policy.TokenRequest
 	return azcore.AccessToken{Token: f.token}, f.err
 }
 
-const testPrincipalID = "principal-id"
+const (
+	testPrincipalID = "principal-id"
+	errUsername     = "username"
+)
 
 func TestConfigValidate(t *testing.T) {
 	t.Parallel()
@@ -37,8 +40,14 @@ func TestConfigValidate(t *testing.T) {
 		{"empty is valid", Config{}, ""},
 		{"explicit username", Config{Username: testPrincipalID}, ""},
 		{"custom scope", Config{Scope: ManagedRedisScope}, ""},
+		{"cache scope", Config{Scope: Scope}, ""},
 		{"scope with CRLF", Config{Scope: "a\r\nb"}, "scope"},
-		{"username with control char", Config{Username: "a\x00b"}, "username"},
+		{"well-formed non-Redis scope", Config{Scope: "https://graph.microsoft.com/.default"}, "scope"},
+		{"username with control char", Config{Username: "a\x00b"}, errUsername},
+		{"username with CR", Config{Username: "a\rb"}, errUsername},
+		{"username with C1 control", Config{Username: "a\u0085b"}, errUsername},
+		{"username at limit", Config{Username: strings.Repeat("a", maxFieldLen)}, ""},
+		{"username too long", Config{Username: strings.Repeat("a", maxFieldLen+1)}, errUsername},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -125,6 +134,12 @@ func TestDynamicAuthDerivesUsernameFromOID(t *testing.T) {
 		{"not a jwt", "opaque", "", true},
 		{"bad base64", "a.!!!.c", "", true},
 		{"bad json", testJWT(`{`), "", true},
+		{"two segments", "a.b", "", true},
+		{"four segments", testJWT(`{"oid":"x"}`) + ".extra", "", true},
+		{"numeric oid", testJWT(`{"oid":123}`), "", true},
+		{"empty oid", testJWT(`{"oid":""}`), "", true},
+		{"oid with CRLF", testJWT(`{"oid":"a\r\nb"}`), "", true},
+		{"oid too long", testJWT(`{"oid":"` + strings.Repeat("a", maxFieldLen+1) + `"}`), "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

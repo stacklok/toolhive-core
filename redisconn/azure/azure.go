@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
@@ -32,8 +33,10 @@ const (
 	// ManagedRedisScope is the URL form of the Redis token scope, documented at
 	// the links above.
 	ManagedRedisScope = "https://redis.azure.com/.default"
-	// DefaultConnMaxLifetime is below the roughly one hour token lifetime so
-	// pooled connections re-authenticate before their token expires.
+	// DefaultConnMaxLifetime caps connection age below the roughly one hour
+	// token lifetime. The provider runs when a connection opens and does not
+	// re-authenticate an open connection, so a token reused from the
+	// credential's cache can have less than this lifetime left.
 	DefaultConnMaxLifetime = 45 * time.Minute
 )
 
@@ -42,24 +45,40 @@ type Config struct {
 	// Username is the Entra principal object ID used as the Redis ACL username.
 	// When empty, it is derived from the "oid" claim of the access token.
 	Username string
-	// Scope is the token scope. Empty means Scope (Azure Cache for Redis);
-	// use ManagedRedisScope for Azure Managed Redis.
+	// Scope is the token scope: empty, Scope or ManagedRedisScope. The default
+	// (Scope) already works for Azure Managed Redis; ManagedRedisScope is an
+	// optional equivalent. Other values are rejected so a token for another
+	// service is never sent to Redis as the password.
 	Scope string
 }
 
-// Validate rejects control characters (including CRLF) in Username and Scope.
+// maxFieldLen bounds the username, whether explicit or derived from the token.
+const maxFieldLen = 256
+
+// Validate checks Username (empty means derive it from the token) and
+// restricts Scope to the documented Redis scopes.
 func (c Config) Validate() error {
-	if hasControl(c.Username) {
-		return errors.New("username contains control characters")
+	if err := validateField("username", c.Username); err != nil {
+		return err
 	}
-	if hasControl(c.Scope) {
-		return errors.New("scope contains control characters")
+	switch c.Scope {
+	case "", Scope, ManagedRedisScope:
+		return nil
+	default:
+		return errors.New("scope must be empty, azure.Scope or azure.ManagedRedisScope")
 	}
-	return nil
 }
 
-func hasControl(s string) bool {
-	return strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f })
+// validateField rejects over-long values and control characters (Unicode
+// category Cc, which includes CR, LF and the C1 controls).
+func validateField(name, v string) error {
+	if len(v) > maxFieldLen {
+		return fmt.Errorf("%s exceeds %d bytes", name, maxFieldLen)
+	}
+	if strings.ContainsFunc(v, unicode.IsControl) {
+		return fmt.Errorf("%s contains control characters", name)
+	}
+	return nil
 }
 
 // NewDynamicAuth constructs DefaultAzureCredential without contacting Azure;
@@ -118,6 +137,9 @@ func objectID(token string) (string, error) {
 	}
 	if claims.OID == "" {
 		return "", errors.New("cannot derive username: access token has no oid claim; set Config.Username")
+	}
+	if validateField("oid", claims.OID) != nil {
+		return "", errors.New("cannot derive username: oid claim is invalid; set Config.Username")
 	}
 	return claims.OID, nil
 }
