@@ -228,6 +228,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 
 	var report []TrustError
 	for i, t := range trusts {
+		ref := TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag}
 		if errs[i] != nil {
 			// Only a build error can make a placeholder: every earlier
 			// refusal is permanent.
@@ -239,7 +240,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 			report = append(report, TrustError{ID: t.ID, Err: err})
 			if placeholder {
 				s.routes[t.Config.Issuer] = &trustEntry{
-					ref:         TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag},
+					ref:         ref,
 					unavailable: true,
 					notAfter:    t.NotAfter,
 				}
@@ -247,8 +248,9 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 			continue
 		}
 		built[i].policy.trustID = t.ID
+		built[i].trustRef = ref
 		s.routes[t.Config.Issuer] = &trustEntry{
-			ref:      TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag},
+			ref:      ref,
 			v:        built[i],
 			notAfter: t.NotAfter,
 		}
@@ -325,6 +327,11 @@ func (s *TrustSet) Close() {
 // ReasonKeysUnavailable. Otherwise the result is what the trust's Validator
 // would return. One clock reading serves every temporal check.
 //
+// Verify uses only the selected trust's [Config.ExpiredTokenAdmission]. If
+// it calls [ExpiredTokenAdmission.Admit], the callback receives a principal
+// with [Principal.Trust] already set. If Admit allows the token, Verify
+// returns a principal with [Principal.AdmittedAfterExpiry] set.
+//
 // Only ReasonUnknownIssuer is safe to pass on to another verifier. Do not pass
 // a token that failed with CodeUnavailable to another verifier: its issuer is
 // known, and its trust is stale or its keys are not available.
@@ -350,12 +357,7 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 	if e.unavailable {
 		return Principal{}, unavailableError(e.ref.ID)
 	}
-	p, err := e.v.validateAt(ctx, raw, now)
-	if err != nil {
-		return Principal{}, err
-	}
-	p.Trust = e.ref
-	return p, nil
+	return e.v.validateAt(ctx, raw, now)
 }
 
 // unverifiedIssuer reads the `iss` claim from the unverified token, as a string

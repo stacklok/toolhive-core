@@ -40,6 +40,8 @@
 //   - RSA keys under 2048 bits are refused. A token with a crit header is
 //     refused.
 //   - The clock-skew tolerance is 60 seconds. The maximum is 2 minutes.
+//   - Expired tokens are rejected once the clock-skew tolerance ends.
+//     Config.ExpiredTokenAdmission is off by default.
 //   - A token with a cnf claim is refused. Set AllowCNF to accept it; the
 //     token is then treated as a bearer token and its key binding (DPoP or
 //     mTLS) is not checked.
@@ -80,6 +82,14 @@
 //
 // A valid token is not yet an allowed request. You must still do these things.
 //
+//   - If you enable Config.ExpiredTokenAdmission, check
+//     !p.AdmittedAfterExpiry.IsZero() before starting new operations, granting
+//     new access, or loading or exchanging upstream credentials. Do none of
+//     these for a principal admitted after expiry. Do not share a Validator
+//     or TrustSet configured with this policy with code that ignores
+//     AdmittedAfterExpiry. Otherwise valid tokens within Leeway pass normally:
+//     AdmittedAfterExpiry is zero and Admit is not called. Set
+//     DisableLeeway: true to apply the policy right at exp.
 //   - Check scopes. Call Principal.RequireScopes. It checks only the scope
 //     claim, or scp when scope is absent. It does not read roles. A token
 //     with no scopes fails every RequireScopes call that names a scope.

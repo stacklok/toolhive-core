@@ -148,6 +148,13 @@ type Principal struct {
 	// It never includes `roles`: a Microsoft Entra app-only token has `roles` and
 	// no `scp`, so its Scopes is nil. Read `roles` from Claims.
 	Scopes []string
+	// AdmittedAfterExpiry holds the token's effective exp in UTC (whole-second
+	// precision, matching normal expiration validation) if it was admitted
+	// through [Config.ExpiredTokenAdmission]. It is zero otherwise, including
+	// when the token passed within Leeway, and omitted from JSON when zero. A
+	// nonzero value means callers must not start new operations, grant new
+	// access, or load or exchange upstream credentials for this principal.
+	AdmittedAfterExpiry time.Time `json:",omitzero"`
 	// Trust identifies the trust that verified the token; zero for a Validator.
 	Trust TrustRef
 	// payload is the verified payload as sent, not a re-encoding.
@@ -234,12 +241,15 @@ func ParseBearer(headerValue string) (string, error) {
 	return token, nil
 }
 
-// Validate verifies a bare JWT (no "Bearer " prefix — callers use
-// ParseBearer for that) against the validator's issuer/audience policy and
-// JWKS key material, returning the verified Principal.
+// Validate verifies a bare JWT and returns the verified [Principal]. Use
+// [ParseBearer] to extract the token from an Authorization header.
 //
-// Every failure is a *Error. It reads the clock once and runs verify
-// (signature and temporal checks), then accept (audience, `typ`, `cnf`).
+// Validate reads the clock once, verifies the signature, checks the claims,
+// and applies the configured acceptance policy. Every failure is an *Error.
+//
+// If [Config.ExpiredTokenAdmission] admits an otherwise valid token that
+// failed the expiration check, the returned principal has
+// [Principal.AdmittedAfterExpiry] set.
 func (v *Validator) Validate(ctx context.Context, token string) (Principal, error) {
 	return v.validateAt(ctx, token, time.Now())
 }
@@ -247,23 +257,34 @@ func (v *Validator) Validate(ctx context.Context, token string) (Principal, erro
 // validateAt is Validate with the clock reading supplied, so a TrustSet can
 // use one reading for its own checks and the validator's.
 func (v *Validator) validateAt(ctx context.Context, token string, now time.Time) (Principal, error) {
-	claims, header, payload, err := v.verify(ctx, token, now)
+	claims, header, payload, err := v.verifySignature(ctx, token)
 	if err != nil {
+		return Principal{}, err
+	}
+	claimErr := jwt.NewValidator(v.claimValidatorOptions(now, true)...).Validate(claims)
+	if claimErr != nil {
+		// Preserve the sentinels that ParseWithClaims returns for claim failures.
+		wrapped := fmt.Errorf("%w: %w", jwt.ErrTokenInvalidClaims, claimErr)
+		origErr := mapParseError(wrapped, false)
+		if v.cfg.ExpiredTokenAdmission != nil && errors.Is(claimErr, jwt.ErrTokenExpired) {
+			return v.admitExpired(ctx, claims, header, payload, now, origErr)
+		}
+		return Principal{}, origErr
+	}
+	if err := v.checkVerifiedClaims(claims); err != nil {
 		return Principal{}, err
 	}
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims, payload), nil
+	return buildPrincipal(claims, payload, v.trustRef, time.Time{}), nil
 }
 
-// verify checks that token is a well-formed JWT signed by a trusted key and
-// within its validity window at now, and returns the verified claims, JOSE
-// header and original payload bytes. Audience and `typ` are policy, checked by
-// accept afterwards.
+// verifySignature authenticates the claims, JOSE header, and original payload
+// bytes. It does not validate the claims.
 //
 // Nothing touching key material runs before the algorithm gate (RFC 8725 §3.1).
-func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jwt.MapClaims, map[string]any, []byte, error) {
+func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapClaims, map[string]any, []byte, error) {
 	// A closed validator cannot reach key material, so say so plainly rather
 	// than letting the caller discover it as a context error from deeper down.
 	if v.closed() {
@@ -303,7 +324,7 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 		return nil, nil, nil, payErr
 	}
 
-	parser := jwt.NewParser(v.parserOptions(now)...)
+	parser := jwt.NewParser(jwt.WithValidMethods(v.algs), jwt.WithStrictDecoding(), jwt.WithoutClaimsValidation())
 
 	claims := jwt.MapClaims{}
 	// kidSeen records whether the unverified header carried a kid, so the
@@ -311,7 +332,7 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 	// present, not found) from ReasonSignature (kid absent, nothing matched).
 	var kidSeen bool
 	var header map[string]any
-	_, err := parser.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
+	tok, err := parser.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
 		header = tok.Header
 		// RFC 7515 §4.1.11: we understand NO crit extensions, so any token
 		// whose header carries a `crit` member must be rejected. golang-jwt
@@ -339,18 +360,23 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 	if err != nil {
 		return nil, nil, nil, mapParseError(err, kidSeen)
 	}
+	if tok == nil || !tok.Valid {
+		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: jwt.ErrTokenSignatureInvalid}
+	}
+	return claims, header, payload, nil
+}
 
-	// Post-verification hand checks. These read the VERIFIED claims map only.
+// checkVerifiedClaims applies additional checks to the original verified claims.
+func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) error {
 	if err := v.checkLifetime(claims); err != nil {
-		return nil, nil, nil, err
+		return err
 	}
 	sub, err := claims.GetSubject()
 	if err != nil || sub == "" {
-		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+		return &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 			err: errors.New("missing or empty sub claim")}
 	}
-
-	return claims, header, payload, nil
+	return nil
 }
 
 // buildPrincipal builds the Principal from verified, accepted claims.
@@ -358,13 +384,15 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 // Issuer comes from the VERIFIED claim rather than from Config: when
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
-func buildPrincipal(claims jwt.MapClaims, payload []byte) Principal {
+func buildPrincipal(claims jwt.MapClaims, payload []byte, trust TrustRef, admittedAfterExpiry time.Time) Principal {
 	p := Principal{
-		Issuer:  stringClaim(claims, "iss"),
-		Subject: stringClaim(claims, "sub"),
-		Name:    stringClaim(claims, "name"),
-		Claims:  deepCopy(map[string]any(claims)).(map[string]any),
-		Scopes:  parseScopes(claims),
+		Issuer:              stringClaim(claims, "iss"),
+		Subject:             stringClaim(claims, "sub"),
+		Name:                stringClaim(claims, "name"),
+		Claims:              deepCopy(map[string]any(claims)).(map[string]any),
+		Scopes:              parseScopes(claims),
+		AdmittedAfterExpiry: admittedAfterExpiry,
+		Trust:               trust,
 	}
 	if payload != nil {
 		p.payload = &verifiedPayload{data: &payload}
@@ -372,25 +400,16 @@ func buildPrincipal(claims jwt.MapClaims, payload []byte) Principal {
 	return p
 }
 
-// parserOptions builds the golang-jwt parser options for the validator's
-// configured policy. The parser's clock is now, so every temporal check in one
-// verification uses the same instant. Audience is not a parser option: accept
-// checks it.
-func (v *Validator) parserOptions(now time.Time) []jwt.ParserOption {
-	// The same allowlist is enforced again by the parser (WithValidMethods) so
-	// the verified path cannot be bypassed by a header that disagrees with
-	// itself, and so the gate cannot be forgotten by a second key path.
+// claimValidatorOptions sets the issuer and temporal policy at a fixed instant.
+// Audience is checked separately by accept.
+func (v *Validator) claimValidatorOptions(now time.Time, requireExp bool) []jwt.ParserOption {
 	opts := []jwt.ParserOption{
-		jwt.WithValidMethods(v.algs),
-		// Strict base64url, no padding (RFC 7515 §2); padding-allowed decode
-		// is the WithPaddingAllowed escape hatch and is NOT enabled.
-		jwt.WithStrictDecoding(),
-		// exp is required and validated against now+leeway; golang-jwt does
-		// not require exp by default, hence the explicit option.
-		jwt.WithExpirationRequired(),
 		// iat, when present, must not be in the future beyond leeway.
 		jwt.WithIssuedAt(),
 		jwt.WithTimeFunc(func() time.Time { return now }),
+	}
+	if requireExp {
+		opts = append(opts, jwt.WithExpirationRequired())
 	}
 	// DisableLeeway expresses zero clock-skew tolerance explicitly: Leeway==0
 	// otherwise defaults to 60s (see Config.Leeway), which cannot itself mean

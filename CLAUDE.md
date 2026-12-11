@@ -92,7 +92,7 @@ task license-fix   # Add missing license headers
 | `validation/http` | RFC 7230/8707 compliant HTTP header and URI validation |
 | `validation/group` | Group name validation (lowercase alphanumeric, underscore, dash, space) |
 | `registry/types` | Skill/Server/Plugin catalog types + JSON-schema validation (Alpha) |
-| `authn` | Inbound OIDC/JWT bearer-token validation for resource servers; `Principal.RawClaim` returns the exact verified bytes of a top-level claim; `Challenge` builds RFC 6750 `WWW-Authenticate` challenges with RFC 9728 `resource_metadata` and writes error responses, and `NewResourceMetadataHandler` serves RFC 9728 protected-resource metadata; `RequireClient` builds a `ClientCheck` that allows only named clients, read from `client_id`/`cid` or chosen claims, and `ClientCheck.ClientID` reads the client (Alpha) |
+| `authn` | Inbound OIDC/JWT bearer-token validation for resource servers; `Principal.RawClaim` returns the exact verified bytes of a top-level claim; `Challenge` builds RFC 6750 `WWW-Authenticate` challenges with RFC 9728 `resource_metadata` and writes error responses, and `NewResourceMetadataHandler` serves RFC 9728 protected-resource metadata; `RequireClient` builds a `ClientCheck` that allows only named clients, read from `client_id`/`cid` or chosen claims, and `ClientCheck.ClientID` reads the client; `ExpiredTokenAdmission` is opt-in and marks admitted principals with `AdmittedAfterExpiry` (Alpha) |
 | `container/verifier` | Sigstore verification of OCI artifacts: online server verification + bundle retrieval, offline/key verify, identity extraction (Alpha) |
 
 ### Mock Generation

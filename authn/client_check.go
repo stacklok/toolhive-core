@@ -150,7 +150,9 @@ var _ Check = (*ClientCheck)(nil)
 // client wraps ErrNoClient or ErrClientConflict. Any other client gives an
 // error that wraps ErrClientNotAllowed and quotes the client, not the allowed
 // list. Validate reports these refusals as ReasonCheck, and errors.Is reaches
-// the sentinels. A caller that must exempt some tokens, for example delegated
+// the sentinels, except on an already-expired token evaluated under
+// [Config.ExpiredTokenAdmission], which keeps the original [ReasonExpired]
+// error. A caller that must exempt some tokens, for example delegated
 // tokens carrying act, wraps the returned check in a CheckFunc.
 //
 // Checks in Config.Checks are combined with AND: Validate stops at the first
