@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -71,6 +72,10 @@ func TestIsTransientBuild(t *testing.T) {
 		{"redirect refused sentinel", &url.Error{Err: fmt.Errorf("blocked: %w", networking.ErrRedirectRefused)}, false},
 		{"redirect refused typed", &url.Error{Err: &errRedirectRefused{target: "x"}}, false},
 		{"url error deadline", &url.Error{Err: context.DeadlineExceeded}, true},
+		{"transport EOF", wrapRetry(&url.Error{Err: io.EOF}), true},
+		{"transport unexpected EOF", wrapRetry(&url.Error{Err: io.ErrUnexpectedEOF}), true},
+		{"body EOF", wrapRetry(io.EOF), false},
+		{"body unexpected EOF", wrapRetry(io.ErrUnexpectedEOF), false},
 		{"context canceled", context.Canceled, true},
 		{"timeout net.Error", timeoutNetError{}, true},
 		{"op error conn refused", &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, true},
@@ -354,6 +359,59 @@ func TestTrustSetPlaceholder(t *testing.T) {
 				assert.NotContains(t, err.Error(), "503", "error text must not leak the upstream status: %v", err)
 			}
 		})
+	}
+}
+
+// TestTrustSetBuildEOF distinguishes a dropped connection from an invalid
+// response body on both construction fetch paths.
+func TestTrustSetBuildEOF(t *testing.T) {
+	t.Parallel()
+
+	key := mintRSA(t, "k1")
+	for _, phase := range []string{"discovery", "initial JWKS"} {
+		for _, tc := range []struct {
+			name string
+			body string
+			drop bool
+		}{
+			{name: "connection closed before response", drop: true},
+			{name: "empty 200 OK body"},
+			{name: "truncated 200 OK body", body: `{"keys":[`},
+		} {
+			t.Run(phase+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					if tc.drop {
+						// net/http closes the connection without sending headers.
+						panic(http.ErrAbortHandler)
+					}
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				t.Cleanup(srv.Close)
+				trust := discoveryTrust("eof", srv)
+				if phase == "initial JWKS" {
+					trust.Config.JWKSURL = srv.URL + "/jwks.json"
+				}
+
+				set, errs := NewTrustSet(context.Background(), []Trust{trust})
+				t.Cleanup(set.Close)
+				require.Len(t, errs, 1)
+				_, err := set.Verify(context.Background(), key.mint(t, srv.URL))
+				if tc.drop {
+					var urlErr *url.Error
+					require.ErrorAs(t, &errs[0], &urlErr)
+					assert.ErrorIs(t, urlErr, io.EOF)
+					assert.ErrorIs(t, &errs[0], ErrTrustUnavailable)
+					requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+				} else {
+					assert.NotErrorIs(t, &errs[0], ErrTrustUnavailable)
+					requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+				}
+			})
+		}
 	}
 }
 

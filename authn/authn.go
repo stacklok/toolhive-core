@@ -968,7 +968,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// Clear any non-200 status left behind by a discovery retry before starting
 	// the JWKS fetch so lastNonOKStatus reflects the JWKS response only.
 	if st := v.lastNonOKStatus(); st != nil {
-		st.Store(nil)
+		st.Store(0)
 	}
 
 	// WithConstantInterval pins the refresh cadence: the issuer's
@@ -1035,8 +1035,8 @@ func (v *Validator) fetchInitialJWKS(ctx context.Context) error {
 		// so isTransientBuild applies the same rule as discovery.
 		if errors.Is(err, httprc.ErrUnexpectedStatusCode()) {
 			if st := v.lastNonOKStatus(); st != nil {
-				if code := st.Load(); code != nil {
-					err = &httpStatusError{code: *code, err: err}
+				if code := int(st.Load()); code != 0 {
+					err = &httpStatusError{code: code, err: err}
 				}
 			}
 		}
@@ -1060,7 +1060,7 @@ func (e *httpStatusError) Error() string { return e.err.Error() }
 func (e *httpStatusError) Unwrap() error { return e.err }
 
 // lastNonOKStatus returns the atomic status slot on v's limitedTransport, if any.
-func (v *Validator) lastNonOKStatus() *atomic.Pointer[int] {
+func (v *Validator) lastNonOKStatus() *atomic.Int32 {
 	if lt, ok := v.httpClient.Transport.(limitedTransport); ok {
 		return lt.lastStatus
 	}
@@ -1158,7 +1158,7 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 		rt = http.DefaultTransport
 	}
 	capped := *base
-	capped.Transport = limitedTransport{base: rt, lastStatus: new(atomic.Pointer[int])}
+	capped.Transport = limitedTransport{base: rt, lastStatus: new(atomic.Int32)}
 	// Enforce the redirect policy and timeout for a supplied client that
 	// left them unset, preserving an explicit caller policy.
 	if capped.CheckRedirect == nil {
@@ -1177,7 +1177,7 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 // otherwise accept up to ~1GB.
 type limitedTransport struct {
 	base       http.RoundTripper
-	lastStatus *atomic.Pointer[int]
+	lastStatus *atomic.Int32 // zero means no non-200 status recorded
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -1187,9 +1187,10 @@ func (t limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if resp != nil {
-		if t.lastStatus != nil && resp.StatusCode != http.StatusOK {
-			code := resp.StatusCode
-			t.lastStatus.Store(&code)
+		// net/http parses three-digit status codes. A supplied transport can
+		// return an arbitrary int, so check the range before narrowing it.
+		if code := resp.StatusCode; t.lastStatus != nil && code >= 100 && code <= 999 && code != http.StatusOK {
+			t.lastStatus.Store(int32(code))
 		}
 		if resp.Body != nil {
 			resp.Body = &limitedBody{body: resp.Body}
