@@ -716,7 +716,7 @@ func TestHttpClientBuilder_Build_Proxy(t *testing.T) {
 					}
 					t.Errorf("unexpected lookup of %q", host)
 					return nil, errors.New("unexpected lookup")
-				})
+				}, x509.SystemCertPool)
 			require.NoError(t, err)
 
 			target := tt.target
@@ -1126,9 +1126,15 @@ func (ca *testCA) pem() []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw})
 }
 
-// TestHttpClientBuilder_Build_HTTPSProxyCABundle pins that WithCABundle also
-// verifies an https:// proxy: the bundle must hold the proxy's CA as well as
-// the origin's.
+// systemPool simulates system trust with a fresh pool for each build.
+func (ca *testCA) systemPool() (*x509.CertPool, error) {
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.cert)
+	return pool, nil
+}
+
+// TestHttpClientBuilder_Build_HTTPSProxyCABundle checks trust for both the HTTPS
+// proxy and the tunnelled origin in replace and append modes.
 func TestHttpClientBuilder_Build_HTTPSProxyCABundle(t *testing.T) {
 	t.Parallel()
 
@@ -1150,6 +1156,7 @@ func TestHttpClientBuilder_Build_HTTPSProxyCABundle(t *testing.T) {
 	tests := []struct {
 		name        string
 		bundle      [][]byte
+		appendRoots *bool
 		wantBody    bool
 		wantConnect []string
 	}{
@@ -1169,25 +1176,43 @@ func TestHttpClientBuilder_Build_HTTPSProxyCABundle(t *testing.T) {
 			wantBody:    true,
 			wantConnect: []string{testTunnelTarget},
 		},
+		{
+			name:        "origin CA only in append mode: the system pool trusts the proxy",
+			bundle:      [][]byte{originCA.pem()},
+			appendRoots: new(true),
+			wantBody:    true,
+			wantConnect: []string{testTunnelTarget},
+		},
+		{
+			name:        "origin CA only in explicit replace mode: the proxy handshake fails",
+			bundle:      [][]byte{originCA.pem()},
+			appendRoots: new(false),
+			wantConnect: []string{},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			proxy, connects := newConnectProxy(t, backend.Listener.Addr().String(), &proxyCert)
-			caPath := filepath.Join(t.TempDir(), "ca.pem")
 			var bundle []byte
 			for _, b := range tt.bundle {
 				bundle = append(bundle, b...)
 			}
-			require.NoError(t, os.WriteFile(caPath, bundle, 0o600))
 
-			client, err := NewHttpClientBuilder().
+			builder := NewHttpClientBuilder().
 				WithEnvReader(mapEnv{envHTTPSProxy: proxy.URL}).
-				WithCABundle(caPath).
+				WithCABundle(writeTestCABundle(t, bundle)).
 				WithTrustedProxy(true).
-				WithProxyResolvesTargets(true).
-				Build()
+				WithProxyResolvesTargets(true)
+			var client *http.Client
+			var err error
+			if tt.appendRoots == nil {
+				client, err = builder.Build()
+			} else {
+				client, err = builder.WithAppendSystemRoots(*tt.appendRoots).
+					build(net.DefaultResolver.LookupIPAddr, proxyCA.systemPool)
+			}
 			require.NoError(t, err)
 
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/jwks.json", nil)

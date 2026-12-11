@@ -178,6 +178,7 @@ type HttpClientBuilder struct {
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
 	caCertPath            string
+	appendSystemRoots     bool
 	authTokenFile         string
 	allowPrivate          bool
 	insecureAllowHTTP     bool
@@ -235,13 +236,27 @@ func NewHostScopedClientBuilderWithReader(
 }
 
 // WithCABundle sets the path of a PEM CA bundle that replaces the system
-// roots for TLS verification. The same roots verify the TLS connection to an
-// https:// proxy (HTTPS_PROXY=https://...), so when such a proxy is used the
-// bundle must authenticate both the proxy and the origin servers; a bundle
-// holding only a private origin CA fails the handshake with a publicly
-// trusted proxy.
+// roots for TLS verification by default. The same roots verify the origin
+// and the TLS connection to an https:// proxy (HTTPS_PROXY=https://...).
+// A publicly signed origin or proxy whose CA is missing from the bundle
+// fails TLS verification with an unknown-authority error. Use
+// WithAppendSystemRoots(true) to add the bundle to the system roots instead.
 func (b *HttpClientBuilder) WithCABundle(path string) *HttpClientBuilder {
 	b.caCertPath = path
+	return b
+}
+
+// WithAppendSystemRoots controls whether Build appends the PEM bundle set by
+// WithCABundle to the system roots instead of replacing them. It has no effect
+// without a bundle, since TLS already uses the system roots in that case.
+// If the system certificate pool fails to load in append mode, Build returns
+// an error rather than falling back to an empty pool.
+//
+// With an https:// proxy (HTTPS_PROXY=https://...), keeping the system roots
+// allows TLS verification of a publicly trusted proxy alongside an origin
+// that uses a private CA from the bundle.
+func (b *HttpClientBuilder) WithAppendSystemRoots(appendRoots bool) *HttpClientBuilder {
+	b.appendSystemRoots = appendRoots
 	return b
 }
 
@@ -385,13 +400,14 @@ func (b *HttpClientBuilder) WithEnvReader(reader env.Reader) *HttpClientBuilder 
 // cannot be converted is refused, for direct requests as well as proxied
 // ones.
 func (b *HttpClientBuilder) Build() (*http.Client, error) {
-	return b.build(net.DefaultResolver.LookupIPAddr)
+	return b.build(net.DefaultResolver.LookupIPAddr, x509.SystemCertPool)
 }
 
-// build is Build with the resolver used by the pre-flight check of proxied
-// hostnames passed in, so tests can replace it without a builder field.
+// build is Build with the proxy pre-flight resolver and system certificate
+// pool loader passed in so tests can replace them without builder fields.
 func (b *HttpClientBuilder) build(
 	lookup func(ctx context.Context, host string) ([]net.IPAddr, error),
+	systemCertPool func() (*x509.CertPool, error),
 ) (*http.Client, error) {
 	// A zero-value builder has no reader; fall back to the OS environment as
 	// WithEnvReader(nil) does.
@@ -430,7 +446,21 @@ func (b *HttpClientBuilder) build(
 			return nil, fmt.Errorf("failed to read CA certificate bundle: %w", err)
 		}
 
-		caCertPool := x509.NewCertPool()
+		var caCertPool *x509.CertPool
+		if b.appendSystemRoots {
+			if systemCertPool == nil {
+				systemCertPool = x509.SystemCertPool
+			}
+			caCertPool, err = systemCertPool()
+			if err != nil {
+				return nil, fmt.Errorf("failed to load system CA certificate pool: %w", err)
+			}
+			if caCertPool == nil {
+				return nil, fmt.Errorf("failed to load system CA certificate pool: pool is nil")
+			}
+		} else {
+			caCertPool = x509.NewCertPool()
+		}
 		if !caCertPool.AppendCertsFromPEM(caCert) {
 			return nil, fmt.Errorf("failed to parse CA certificate bundle")
 		}
