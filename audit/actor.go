@@ -273,10 +273,11 @@ func ActorFromContext(ctx context.Context) (Actor, bool) {
 //   - The anonymous actor ([NewAnonymousActor]) is the only unverified actor
 //     it may return, and only once the component's own authentication has
 //     already refused the request. The event's outcome is then necessarily
-//     [OutcomeDenied] or [OutcomeError]; the builder accepts no other outcome
-//     for an anonymous actor ([ErrAnonymousInvalidOutcome]) except success on
-//     an event built with [WithOpenEndpoint], which the open endpoint's own
-//     handler builds. For any other caller it cannot name, it reports false.
+//     [OutcomeDenied] or [OutcomeError]. For any other caller it cannot name,
+//     it reports false. The handler of an endpoint open by design does not go
+//     through a resolver for its successful events: it passes
+//     [NewAnonymousActor] with [WithActor] and marks the event with
+//     [WithOpenEndpoint].
 //   - It runs on the request path, so it is fast, does not block, and is safe
 //     for concurrent use.
 //

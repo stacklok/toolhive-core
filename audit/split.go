@@ -74,8 +74,9 @@ type plan struct {
 	subjects  map[string]string
 	reason    string
 	requestID string
-	// open is set by [WithOpenEndpoint]; every event carries the mark.
-	open bool
+	// openEndpoint is set by [WithOpenEndpoint]; every event carries the
+	// mark.
+	openEndpoint bool
 
 	targetType  string
 	targetID    string
@@ -109,19 +110,19 @@ func (b *EventBuilder) newPlan(
 	in *eventInput,
 ) *plan {
 	p := &plan{
-		eventType:  eventType,
-		outcome:    outcome,
-		component:  b.component,
-		loggedAt:   time.Now().UTC(),
-		source:     b.source,
-		reason:     in.reason,
-		open:       in.open,
-		targetType: target.Type,
-		targetName: target.Name,
-		cause:      in.cause,
-		payload:    snapshotPayload(in.payload),
-		auditID:    in.auditID,
-		noSplit:    in.noSplit,
+		eventType:    eventType,
+		outcome:      outcome,
+		component:    b.component,
+		loggedAt:     time.Now().UTC(),
+		source:       b.source,
+		reason:       in.reason,
+		openEndpoint: in.openEndpoint,
+		targetType:   target.Type,
+		targetName:   target.Name,
+		cause:        in.cause,
+		payload:      snapshotPayload(in.payload),
+		auditID:      in.auditID,
+		noSplit:      in.noSplit,
 	}
 	if p.auditID == "" {
 		p.auditID = uuid.New().String()
@@ -282,7 +283,7 @@ func (p *plan) event(auditID, cause string, first bool, items []item, part, part
 		Component: p.component,
 		Target:    target,
 
-		openEndpoint: p.open,
+		openEndpoint: p.openEndpoint,
 	}
 	if first && p.payload != nil {
 		payload := p.payload
@@ -309,7 +310,7 @@ func (p *plan) baseExtra(first bool, cause string, part, parts int) map[string]a
 	if p.reason != "" {
 		extra[MetadataExtraKeyReason] = p.reason
 	}
-	if p.open {
+	if p.openEndpoint {
 		extra[MetadataExtraKeyOpenEndpoint] = true
 	}
 	if p.requestID != "" {

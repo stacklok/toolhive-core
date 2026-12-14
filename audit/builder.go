@@ -178,8 +178,8 @@ var (
 	// most [MaxReasonBytes] bytes.
 	ErrInvalidReason = errors.New("audit: reason is not a bounded lower snake case token")
 	// ErrAnonymousInvalidOutcome means an anonymous actor was given an
-	// outcome other than [OutcomeDenied] or [OutcomeError], and other than
-	// [OutcomeSuccess] on an event built with [WithOpenEndpoint].
+	// outcome other than [OutcomeDenied] or [OutcomeError] (or, on an event
+	// built with [WithOpenEndpoint], [OutcomeSuccess]).
 	ErrAnonymousInvalidOutcome = errors.New(
 		"audit: anonymous actor outcome must be denied or error, or success on an open endpoint")
 	// ErrTooLarge means an event built with [WithoutSplit] does not fit in
@@ -247,8 +247,8 @@ type builderConfig struct {
 // [NewEventBuilder] panics on any other value, such as "Unknown", since it
 // is a programming error that would otherwise surface only later, as
 // [ErrInvalidOutcome] from NewEvent. An anonymous actor's outcome is still
-// denied or error, or success with [WithOpenEndpoint]. Declare the same
-// outcomes to the audittest checker.
+// denied or error (or, on an event built with [WithOpenEndpoint], success).
+// Declare the same outcomes to the audittest checker.
 func WithExtraOutcomes(outcomes ...string) BuilderOption {
 	return func(c *builderConfig) {
 		for _, o := range outcomes {
@@ -341,7 +341,8 @@ type eventInput struct {
 	auditID    string
 	occurredAt time.Time
 	noSplit    bool
-	open       bool
+	// openEndpoint is set by [WithOpenEndpoint].
+	openEndpoint bool
 }
 
 // WithActor sets the event's actor, in place of the one in the context. Use
@@ -392,10 +393,10 @@ func WithoutSplit() EventOption {
 //
 // A successful anonymous event is not a refusal: a [RefusalLimiter] writes
 // it straight through and does not count it, so the endpoint bounds its own
-// volume. An anonymous denied or error event is bounded as before, with or
-// without the mark.
+// volume. An anonymous denied or error event shares the limiter's anonymous
+// budget ([AnonymousRefusalBudget]), with or without the mark.
 func WithOpenEndpoint() EventOption {
-	return func(in *eventInput) { in.open = true }
+	return func(in *eventInput) { in.openEndpoint = true }
 }
 
 // WithReason sets metadata.extra.reason, a bounded lower snake case token
@@ -477,7 +478,7 @@ func WithExtra(extra map[string]any) EventOption {
 // ([ErrNoActor]), the outcome is neither in the closed set nor declared with
 // [WithExtraOutcomes] ([ErrInvalidOutcome]), the reason is not a bounded
 // token ([ErrInvalidReason]), an anonymous actor has an outcome other than
-// denied or error, or success with [WithOpenEndpoint]
+// denied or error (or, on an event built with [WithOpenEndpoint], success)
 // ([ErrAnonymousInvalidOutcome]), or an event built with
 // [WithoutSplit] does not fit in one line ([ErrTooLarge]).
 func (b *EventBuilder) NewEvent(
@@ -515,7 +516,7 @@ func (b *EventBuilder) build(
 		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
 	case in.reason != "" && !IsValidReason(in.reason):
 		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidReason, ErrInvalidReason)
-	case actor.kind == PrincipalKindAnonymous && !anonymousOutcomeAllowed(outcome, in.open):
+	case actor.kind == PrincipalKindAnonymous && !anonymousOutcomeAllowed(outcome, in.openEndpoint):
 		return nil, Actor{}, b.recordError(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
 	}
 

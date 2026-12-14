@@ -1211,7 +1211,7 @@ func TestRefusalLimiter_OpenEndpointSuccessNotLimited(t *testing.T) {
 				h.l.LogEvents(anonCtx(i), []*AuditEvent{e})
 			}
 			closeWindows()
-			assert.Len(t, h.lines(), AnonymousRefusalBudget, "a hand-built event is bounded as before")
+			assert.Len(t, h.lines(), AnonymousRefusalBudget, "a hand-built event is bounded")
 		})
 	})
 }

@@ -258,8 +258,8 @@ when:
     most 64 bytes ([ErrInvalidReason], reason invalid_reason). A reason is a
     bounded token such as "not_found", never free text, an error message or
     a value the caller controls;
-  - an anonymous actor has an outcome other than denied or error, or than
-    success on an event built with [WithOpenEndpoint]
+  - an anonymous actor has an outcome other than denied or error (or, on
+    an event built with [WithOpenEndpoint], success)
     ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome). The
     mark keeps a request handler from recording a successful anonymous
     action by accident;
@@ -410,8 +410,8 @@ refusal or an anonymous event written with it is not bounded.
 straight through, every time, unless its actor is anonymous. An anonymous
 event built with NewEvent, [WithOpenEndpoint] and the outcome success is
 written straight through too, and not counted: it records an action that
-ran, not a refusal, and the open endpoint bounds its own volume. It bounds
-the rest as follows, and each rule has a reason:
+ran, not a refusal, and the open endpoint bounds its own volume. The limiter
+bounds the rest as follows, and each rule has a reason:
 
   - An authenticated refusal is keyed by its actor's principal kind, issuer
     and user id, its type, its reason, and its target's type and id. The
@@ -430,9 +430,9 @@ the rest as follows, and each rule has a reason:
     [AnonymousRefusalBudget] lines, 100, per window, whether it is a refusal
     (denied) or a failure before the caller could be verified (error), with
     or without the open endpoint mark. The window opens at the first
-    anonymous event. The first 99 lines are written, and one slot is kept
-    for the overflow summary, which is written at the window's close if any
-    event was suppressed. Its type is
+    anonymous event the limiter bounds. The first 99 lines are written, and
+    one slot is kept for the overflow summary, which is written at the
+    window's close if any event was suppressed. Its type is
     [RefusalOverflowEventType], its actor is anonymous with no issuer, its
     outcome is denied, metadata.extra.suppressed holds the total and
     metadata.extra.suppressed_by_type the count per event type, which sum to
