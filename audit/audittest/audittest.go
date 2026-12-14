@@ -45,7 +45,9 @@ failure points at the rule that was broken. The checks are:
   - [CheckPrincipalKind], [CheckUserID], [CheckAnonymousOutcome]: subjects
     has a known principal_kind; it has a string user_id for every kind
     except anonymous, and an anonymous event has no user_id of any type; an
-    anonymous event's outcome is denied or error.
+    anonymous event's outcome is denied or error, or success when
+    metadata.extra.open_endpoint is true (an event built with
+    audit.WithOpenEndpoint).
   - [CheckSecret]: no value the test marks as secret appears anywhere in the
     line.
 
@@ -304,7 +306,8 @@ func (c *Checker) checkEvent(rec map[string]any, fail failFunc) {
 	}
 
 	subjects, _ := rec["subjects"].(map[string]any)
-	kind := checkActor(subjects, outcome, fail)
+	openEndpoint, _ := extra[audit.MetadataExtraKeyOpenEndpoint].(bool)
+	kind := checkActor(subjects, outcome, openEndpoint, fail)
 
 	requestScoped := kind != audit.PrincipalKindSystem && !isRefusalSummary(extra, outcome)
 	if id, _ := extra[audit.MetadataExtraKeyRequestID].(string); requestScoped && id == "" {
@@ -321,7 +324,9 @@ func isRefusalSummary(extra map[string]any, outcome string) bool {
 }
 
 // checkActor checks the actor in subjects and returns its principal kind.
-func checkActor(subjects map[string]any, outcome string, fail failFunc) audit.PrincipalKind {
+// openEndpoint reports whether the event carries the open endpoint mark,
+// which lets an anonymous event have the outcome success.
+func checkActor(subjects map[string]any, outcome string, openEndpoint bool, fail failFunc) audit.PrincipalKind {
 	for k, v := range subjects {
 		s, isString := v.(string)
 		if !isString {
@@ -341,8 +346,16 @@ func checkActor(subjects map[string]any, outcome string, fail failFunc) audit.Pr
 		if hasUserID {
 			fail(CheckUserID, "anonymous event has user_id")
 		}
-		if outcome != audit.OutcomeDenied && outcome != audit.OutcomeError {
-			fail(CheckAnonymousOutcome, "anonymous event has outcome %q, want denied or error", outcome)
+		switch {
+		case outcome == audit.OutcomeDenied, outcome == audit.OutcomeError:
+		case outcome == audit.OutcomeSuccess && openEndpoint:
+		case outcome == audit.OutcomeSuccess:
+			fail(CheckAnonymousOutcome,
+				"anonymous event has outcome %q without metadata.extra.%s true, want denied or error",
+				outcome, audit.MetadataExtraKeyOpenEndpoint)
+		default:
+			fail(CheckAnonymousOutcome,
+				"anonymous event has outcome %q, want denied or error, or success on an open endpoint", outcome)
 		}
 	case audit.PrincipalKindUser, audit.PrincipalKindServiceAccount,
 		audit.PrincipalKindSCIMIssuer, audit.PrincipalKindSystem:

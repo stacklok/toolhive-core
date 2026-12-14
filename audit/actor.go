@@ -21,8 +21,11 @@ const (
 	// PrincipalKindSystem is work that no caller started, such as a
 	// boot-time job. Its user id is the fixed name of the runnable.
 	PrincipalKindSystem PrincipalKind = "system"
-	// PrincipalKindAnonymous marks an authentication refusal: there is no
-	// verified caller, so the event has no user id.
+	// PrincipalKindAnonymous marks a caller nobody verified, so the event has
+	// no user id. It records either an authentication refusal, with the
+	// outcome denied or error, or a successful action on an endpoint that is
+	// unauthenticated by design, such as OAuth dynamic client registration,
+	// on an event built with [WithOpenEndpoint].
 	PrincipalKindAnonymous PrincipalKind = "anonymous"
 )
 
@@ -57,8 +60,9 @@ var contractSubjectKeys = map[string]struct{}{
 }
 
 // Actor is the verified caller of an audited action, or, for an
-// authentication refusal, the anonymous actor ([NewAnonymousActor]) that
-// stands for a caller nobody verified. The authentication
+// authentication refusal or an action on an endpoint open by design, the
+// anonymous actor ([NewAnonymousActor]) that stands for a caller nobody
+// verified. The authentication
 // middleware that verifies a caller stores one Actor in the request context
 // with [ContextWithActor], and the [EventBuilder] writes every actor key of
 // the event's subjects from it, so call sites never pass the actor.
@@ -159,12 +163,21 @@ func NewSystemActor(runnable string, opts ...ActorOption) Actor {
 	return newActor(PrincipalKindSystem, runnable, opts)
 }
 
-// NewAnonymousActor returns the actor for an authentication refusal, where no
-// caller was verified. It has no user id, and an event built for it must have
-// the outcome [OutcomeDenied] or, when the service failed before it could
-// verify the caller, [OutcomeError]. Only an authentication refusal path
-// should build one. The options may still record what the caller presented,
-// such as the issuer or a token fingerprint.
+// NewAnonymousActor returns the actor for a caller nobody verified. It has no
+// user id, and it records one of two cases:
+//
+//   - An authentication refusal. The event's outcome is [OutcomeDenied] or,
+//     when the service failed before it could verify the caller,
+//     [OutcomeError].
+//   - An action on an endpoint that is unauthenticated by design, such as
+//     OAuth dynamic client registration (RFC 7591). The event is built with
+//     [WithOpenEndpoint], and its outcome may also be [OutcomeSuccess].
+//
+// The builder refuses an anonymous event with any other outcome, or a success
+// without [WithOpenEndpoint], with [ErrAnonymousInvalidOutcome]. Only an
+// authentication refusal path or the handler of an open endpoint should build
+// one. The options may still record what the caller presented, such as the
+// issuer or a token fingerprint.
 func NewAnonymousActor(opts ...ActorOption) Actor {
 	return newActor(PrincipalKindAnonymous, "", opts)
 }
@@ -260,9 +273,11 @@ func ActorFromContext(ctx context.Context) (Actor, bool) {
 //   - The anonymous actor ([NewAnonymousActor]) is the only unverified actor
 //     it may return, and only once the component's own authentication has
 //     already refused the request. The event's outcome is then necessarily
-//     [OutcomeDenied] or [OutcomeError], the only outcomes the builder
-//     accepts for an anonymous actor ([ErrAnonymousInvalidOutcome]). For any
-//     other caller it cannot name, it reports false.
+//     [OutcomeDenied] or [OutcomeError]. For any other caller it cannot name,
+//     it reports false. The handler of an endpoint open by design does not go
+//     through a resolver for its successful events: it passes
+//     [NewAnonymousActor] with [WithActor] and marks the event with
+//     [WithOpenEndpoint].
 //   - It runs on the request path, so it is fast, does not block, and is safe
 //     for concurrent use.
 //

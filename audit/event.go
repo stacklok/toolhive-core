@@ -68,6 +68,11 @@ type AuditEvent struct {
 	// marks the event as a refusal and holds the key a [RefusalLimiter]
 	// limits it by. It is never serialized or logged.
 	refusal *refusalKey
+	// openEndpoint is set on every event built with [WithOpenEndpoint]. A
+	// [RefusalLimiter] reads it, never metadata.extra, so only the builder
+	// can exempt an anonymous success event from the limiter's bounds. It is
+	// never serialized or logged.
+	openEndpoint bool
 }
 
 // EventMetadata contains metadata about the audit event.

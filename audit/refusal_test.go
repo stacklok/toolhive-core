@@ -1121,3 +1121,97 @@ func TestRefusalLimiter_SourceNameCapped(t *testing.T) {
 	assert.NotEmpty(t, records, "the name is cut")
 	assert.True(t, strings.HasPrefix(name, l.source.Value), "the cut value is a prefix of the name")
 }
+
+// TestRefusalLimiter_OpenEndpointSuccessNotLimited checks that an anonymous
+// success built with WithOpenEndpoint is written straight through, unchanged
+// and uncounted, even once the anonymous budget is spent, while every other
+// anonymous event, marked or not, still shares the budget.
+func TestRefusalLimiter_OpenEndpointSuccessNotLimited(t *testing.T) {
+	t.Parallel()
+	const registerType = "auth.client.register"
+	network := WithSource(EventSource{Type: SourceTypeNetwork, Value: "198.51.100.7"})
+	tests := []struct {
+		name string
+		// refused are anonymous refusals and marked are anonymous denials
+		// built with WithOpenEndpoint, all written before the open endpoint
+		// successes; each is a refusal.
+		marked, refused int
+		successes       int
+		wantRefusals    int64
+		wantLines       int
+	}{
+		{name: "successes only", successes: 3 * AnonymousRefusalBudget,
+			wantLines: 3 * AnonymousRefusalBudget},
+		{name: "successes after the budget is spent", refused: AnonymousRefusalBudget + 10,
+			successes: 50, wantRefusals: AnonymousRefusalBudget + 10, wantLines: AnonymousRefusalBudget + 50},
+		{name: "marked denials still share the budget", marked: AnonymousRefusalBudget + 10,
+			successes: 50, wantRefusals: AnonymousRefusalBudget + 10, wantLines: AnonymousRefusalBudget + 50},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				h := newRefusalHarness(t)
+				for i := range tt.refused {
+					h.refuse(anonCtx(i), anonType, tokenTarget, WithReason("invalid_token"))
+				}
+				for i := range tt.marked {
+					h.event(anonCtx(i), registerType, OutcomeDenied, WithOpenEndpoint(), WithReason("rate_limited"))
+				}
+				for i := range tt.successes {
+					events, err := h.b.NewEvent(anonCtx(i), registerType, testTarget, OutcomeSuccess,
+						WithOpenEndpoint(), network)
+					require.NoError(t, err)
+					h.l.LogEvents(anonCtx(i), events)
+				}
+				closeWindows()
+
+				lines := h.lines()
+				assert.Len(t, lines, tt.wantLines)
+				var successes int
+				for _, line := range lines {
+					if line["outcome"] != OutcomeSuccess {
+						continue
+					}
+					successes++
+					assert.Equal(t, true, extraOf(line)[MetadataExtraKeyOpenEndpoint])
+					source, _ := line["source"].(map[string]any)
+					assert.Equal(t, SourceTypeNetwork, source["type"], "a success is written unchanged")
+				}
+				assert.Equal(t, tt.successes, successes, "every open endpoint success is written")
+				byRecorded, byType := h.refusalCounts()
+				assert.Equal(t, tt.wantRefusals, byRecorded[true]+byRecorded[false], "successes are not refusals")
+				assert.Equal(t, tt.wantRefusals-int64(tt.refused), byType[registerType])
+			})
+		})
+	}
+
+	t.Run("a refusal on an open endpoint is still a refusal", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newRefusalHarness(t)
+			for i := range AnonymousRefusalBudget + 5 {
+				h.refuse(anonCtx(i), registerType, tokenTarget, WithOpenEndpoint(), WithReason("rate_limited"))
+			}
+			closeWindows()
+			assert.Len(t, h.lines(), AnonymousRefusalBudget)
+			byRecorded, _ := h.refusalCounts()
+			assert.Equal(t, int64(AnonymousRefusalBudget+5), byRecorded[true]+byRecorded[false])
+		})
+	})
+
+	t.Run("the metadata key alone does not exempt an event", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			h := newRefusalHarness(t)
+			for i := range AnonymousRefusalBudget + 5 {
+				e := NewAuditEvent(registerType, EventSource{Type: SourceTypeLocal, Value: testPod}, OutcomeSuccess,
+					map[string]string{SubjectKeyPrincipalKind: string(PrincipalKindAnonymous)}, testComponent)
+				e.Metadata.Extra = map[string]any{MetadataExtraKeyOpenEndpoint: true}
+				h.l.LogEvents(anonCtx(i), []*AuditEvent{e})
+			}
+			closeWindows()
+			assert.Len(t, h.lines(), AnonymousRefusalBudget, "a hand-built event is bounded")
+		})
+	})
+}
