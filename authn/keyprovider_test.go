@@ -471,6 +471,10 @@ func TestProviderOnlyValidation(t *testing.T) {
 		{"jwks_url", func(c *Config) { c.JWKSURL = "https://keys.example.com/jwks" }, "jwks_url must not be set"},
 		{"http client", func(c *Config) { c.HTTPClient = &http.Client{} }, "http_client must not be set"},
 		{"ca cert path", func(c *Config) { c.CACertPath = "/etc/ca.pem" }, "ca_cert_path must not be set"},
+		{"ca cert mode", func(c *Config) { c.CACertMode = CACertsAppend }, "ca_cert_mode must not be set"},
+		{"ca cert path and mode", func(c *Config) {
+			c.CACertPath, c.CACertMode = "/etc/ca.pem", CACertsAppend
+		}, "ca_cert_path, ca_cert_mode must not be set"},
 		{"auth token file", func(c *Config) { c.AuthTokenFile = "/var/run/token" }, "auth_token_file must not be set"},
 		{"allow private ip", func(c *Config) { c.AllowPrivateIP = true }, "allow_private_ip must not be set"},
 		{"trusted proxy", func(c *Config) { c.TrustedProxy = true }, "trusted_proxy must not be set"},

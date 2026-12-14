@@ -255,9 +255,9 @@ type Config struct {
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
 	// retrofit onto a client it did not build; AllowPrivateIP, TrustedProxy,
-	// ProxyResolvesTargets and CACertPath are likewise ignored. Build your
-	// client with networking.NewHttpClientBuilder() or you will have a weaker
-	// configuration than the default. Installing
+	// ProxyResolvesTargets, CACertPath and CACertMode are likewise ignored when
+	// building the client. Build your client with networking.NewHttpClientBuilder()
+	// or you will have a weaker configuration than the default. Installing
 	// networking.NewPrivateIPBlockingDialContext yourself is equivalent only
 	// for a transport that does not use a proxy: with Proxy set, that dialer
 	// checks the proxy's address, never the discovery or JWKS endpoint. A
@@ -336,14 +336,28 @@ type Config struct {
 	TrustedProxy bool
 
 	// CACertPath optionally points at a PEM CA bundle used to verify the
-	// discovery and JWKS endpoints, for an issuer fronted by a private CA. It
-	// replaces the system roots. With TrustedProxy (or AllowPrivateIP) and an
-	// https:// proxy, the same bundle also verifies the proxy, so it must
-	// hold the proxy's CA as well as the issuer's.
+	// discovery and JWKS endpoints, for an issuer fronted by a private CA. By
+	// default it replaces the system roots, so a jwks_uri on a publicly signed
+	// host fails TLS verification with an unknown-authority error unless the
+	// bundle also trusts that host's CA. With TrustedProxy (or AllowPrivateIP)
+	// and an https:// proxy, the same roots also verify the proxy, so in replace
+	// mode the bundle must hold the proxy's CA as well as the issuer's. Set
+	// CACertMode to CACertsAppend to add the bundle to the system roots instead.
 	//
 	// It applies ONLY to the default client, for the same reason as
 	// AllowPrivateIP.
 	CACertPath string
+
+	// CACertMode controls how CACertPath is used. CACertsReplace (the zero
+	// value) replaces the system roots when a bundle is supplied. CACertsAppend
+	// requires CACertPath and adds the bundle to the system roots, so a publicly
+	// trusted https:// proxy can verify alongside an origin using the private CA
+	// bundle. If the system certificate pool cannot be loaded in append mode,
+	// construction fails without falling back to the bundle alone.
+	//
+	// The mode and path requirement are validated even with a supplied HTTPClient;
+	// neither setting changes that client's TLS configuration.
+	CACertMode CACertMode
 
 	// AuthTokenFile optionally points at a file containing a bearer token to
 	// attach to the OUTBOUND discovery and JWKS requests, for an IdP whose own
@@ -405,7 +419,7 @@ type Config struct {
 	// Use it when another component already fetches and caches the issuer's
 	// keys, for example keys taken from a directory service, so that the
 	// issuer URL is never contacted. It requires KeyProvider, and the settings
-	// that only configure fetching (JWKSURL, HTTPClient, CACertPath,
+	// that only configure fetching (JWKSURL, HTTPClient, CACertPath, CACertMode,
 	// AuthTokenFile, AllowPrivateIP, TrustedProxy, ProxyResolvesTargets and
 	// MaxJWKSStaleness) must be unset.
 	ProviderOnly bool
@@ -420,6 +434,16 @@ const (
 	RedirectsSameHost RedirectPolicy = iota
 	// RedirectsNone refuses every redirect.
 	RedirectsNone
+)
+
+// CACertMode controls how a custom CA bundle is used for discovery and JWKS fetches.
+type CACertMode int
+
+const (
+	// CACertsReplace replaces the system roots when CACertPath is set. It is the default.
+	CACertsReplace CACertMode = iota
+	// CACertsAppend appends the bundle at CACertPath to the system roots.
+	CACertsAppend
 )
 
 // Validator verifies inbound JWT bearer tokens against the configured issuer
@@ -497,9 +521,10 @@ type Validator struct {
 //
 // A successful return does NOT promise that NewValidator will succeed: everything
 // dynamic remains unchecked. Whether CACertPath and AuthTokenFile exist and parse,
-// whether the issuer resolves, whether its discovery document is conformant, and
-// whether the JWKS is reachable are all still open questions — deliberately, since
-// they are precisely the part a deferring caller wants to keep asynchronous.
+// whether the system certificate pool can be loaded in append mode, whether the
+// issuer resolves, whether its discovery document is conformant, and whether the
+// JWKS is reachable are all still open questions — deliberately, since they are
+// precisely the part a deferring caller wants to keep asynchronous.
 //
 // On failure the zero Config is returned, so a half-defaulted value cannot be used
 // by mistake.
@@ -563,6 +588,7 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 			trustedProxy:         cfg.TrustedProxy,
 			proxyResolvesTargets: cfg.ProxyResolvesTargets,
 			caCertPath:           cfg.CACertPath,
+			caCertMode:           cfg.CACertMode,
 			authTokenFile:        cfg.AuthTokenFile,
 			redirects:            cfg.Redirects,
 		})
@@ -644,10 +670,8 @@ func (c *Config) validate() error {
 	if err := c.validateProviderOnly(); err != nil {
 		return err
 	}
-	// Without TrustedProxy the default client never proxies, so the setting
-	// would be silently ignored.
-	if c.ProxyResolvesTargets && !c.TrustedProxy {
-		return errors.New("authn: proxy_resolves_targets requires trusted_proxy")
+	if err := c.validateHTTPClientOptions(); err != nil {
+		return err
 	}
 	if err := c.validateIssuer(); err != nil {
 		return err
@@ -682,6 +706,21 @@ func (c *Config) validate() error {
 		return fmt.Errorf("authn: max JWKS staleness must not be negative: %s", c.MaxJWKSStaleness)
 	}
 	return c.validateAcceptance()
+}
+
+func (c *Config) validateHTTPClientOptions() error {
+	// Without TrustedProxy the default client never proxies, so the setting
+	// would be silently ignored.
+	if c.ProxyResolvesTargets && !c.TrustedProxy {
+		return errors.New("authn: proxy_resolves_targets requires trusted_proxy")
+	}
+	if c.CACertMode != CACertsReplace && c.CACertMode != CACertsAppend {
+		return fmt.Errorf("authn: ca_cert_mode is not a known mode: %d", int(c.CACertMode))
+	}
+	if c.CACertMode == CACertsAppend && c.CACertPath == "" {
+		return errors.New("authn: ca_cert_mode CACertsAppend requires ca_cert_path")
+	}
+	return nil
 }
 
 // validateIssuer checks the issuer, which is optional with an explicit JWKS URL.
@@ -719,6 +758,7 @@ func (c *Config) validateProviderOnly() error {
 		{"jwks_url", c.JWKSURL != ""},
 		{"http_client", c.HTTPClient != nil},
 		{"ca_cert_path", c.CACertPath != ""},
+		{"ca_cert_mode", c.CACertMode != CACertsReplace},
 		{"auth_token_file", c.AuthTokenFile != ""},
 		{"allow_private_ip", c.AllowPrivateIP},
 		{"trusted_proxy", c.TrustedProxy},
@@ -1123,6 +1163,7 @@ type httpClientOptions struct {
 	trustedProxy         bool
 	proxyResolvesTargets bool
 	caCertPath           string
+	caCertMode           CACertMode
 	authTokenFile        string
 	redirects            RedirectPolicy
 }
@@ -1160,6 +1201,7 @@ func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, err
 			WithTrustedProxy(opts.trustedProxy).
 			WithProxyResolvesTargets(opts.proxyResolvesTargets).
 			WithCABundle(opts.caCertPath).
+			WithAppendSystemRoots(opts.caCertMode == CACertsAppend).
 			WithTokenFromFile(opts.authTokenFile).
 			WithInsecureAllowHTTP(true). // scheme policy is enforced by validateHTTPSURI
 			WithTimeout(defaultHTTPTimeout).
