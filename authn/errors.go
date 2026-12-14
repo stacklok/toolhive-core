@@ -103,16 +103,20 @@ const (
 	// match any currently known key.
 	ReasonUnknownKID Reason = "unknown_kid"
 	// ReasonSignature indicates the signature did not verify against the
-	// selected key.
+	// selected key. For an X.509-SVID it covers any chain or leaf-profile
+	// failure: no chain to a bundle authority, a weak RSA key, a CA or
+	// signing leaf, or a missing required extension or key usage.
 	ReasonSignature Reason = "signature"
-	// ReasonExpired indicates the "exp" claim has passed.
+	// ReasonExpired indicates the "exp" claim has passed, or that a
+	// certificate in an X.509-SVID chain is past its NotAfter.
 	ReasonExpired Reason = "expired"
 	// ReasonExpirationMissing indicates the "exp" claim is absent. It is
 	// distinct from ReasonExpired (whose contract is "exp has passed"): the
 	// parser is configured with WithExpirationRequired, so a missing exp is
 	// a missing-claim failure, not a lifetime-expired one.
 	ReasonExpirationMissing Reason = "expiration_missing"
-	// ReasonNotYetValid indicates the "nbf" claim is in the future.
+	// ReasonNotYetValid indicates the "nbf" claim is in the future, or that
+	// a certificate in an X.509-SVID chain is before its NotBefore.
 	ReasonNotYetValid Reason = "not_yet_valid"
 	// ReasonIssuedInFuture indicates the "iat" claim is in the future
 	// beyond the configured clock skew.

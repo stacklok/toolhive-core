@@ -30,6 +30,20 @@
 // signer in the trust domain, not checked against any issuer or policy. Do not
 // key identity on iss or authorize on scope for a SPIFFE principal.
 //
+// # Identity of a verified X.509-SVID
+//
+// X509Verifier.VerifyPeer returns a PeerResult. Its Principal carries the
+// SPIFFE ID from the leaf's single URI SAN in Subject, the selecting trust in
+// Trust, and MethodSPIFFEX509 from Method; Issuer, Claims and Scopes are nil.
+// PeerResult.ExpiresAt is the certificate expiry to bound any derived
+// credential: the earliest NotAfter in the verified chain.
+//
+// By default the verifier enforces the leaf issuance rules of X.509-SVID §4
+// as well as the validation rules of §5.2. X509Config.RelaxedLeafProfile
+// enforces only §5.2, as go-spiffe does. Peer chains are capped at 16
+// certificates by default regardless of leaf profile (configurable via
+// X509Config.MaxChainLength).
+//
 // # Deliberate deviations from the SPIFFE specifications
 //
 // The JWT verifier is stricter than the specifications in these ways. Each
@@ -47,4 +61,14 @@
 //     SPIFFE-ID §2.4 treats them as case-insensitive.
 //   - Only RS, PS and ES algorithms (256, 384, 512) are supported; the ML-DSA
 //     algorithms in the current specification are not.
+//
+// The X.509 verifier is stricter than go-spiffe in these ways:
+//
+//   - Every certificate in the chain must allow clientAuth; go-spiffe accepts
+//     any extended key usage.
+//   - Every RSA key in a chain, the root included, must be at least 2048 bits.
+//   - Only bundle entries that are CA certificates anchor a chain, so a bundle
+//     cannot pin a leaf.
+//   - The URI SAN is read as encoded, so an uppercase SPIFFE:// scheme is
+//     rejected rather than normalized.
 package spiffe

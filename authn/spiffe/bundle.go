@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/stacklok/toolhive-core/authn"
+	"github.com/stacklok/toolhive-core/authn/internal/authnint"
 )
 
 // Bundle holds verification authorities for one SPIFFE trust domain. The
@@ -86,4 +87,26 @@ func UnavailableBundleSource(err error) BundleSource {
 
 func (s unavailableBundleSource) Bundle(_ context.Context) (Bundle, error) {
 	return Bundle{}, s.err
+}
+
+// bundleSourceErr keeps the source error available to errors.Is/As without
+// putting its text, which may carry source-private detail, in Error().
+type bundleSourceErr struct {
+	detail string
+	cause  error
+}
+
+func (e bundleSourceErr) Error() string { return e.detail }
+func (e bundleSourceErr) Unwrap() error { return e.cause }
+
+// bundleSourceError maps a BundleSource error to authn.CodeUnavailable:
+// ErrBundleStale becomes ReasonKeysStale and anything else ReasonKeysUnavailable.
+// kind names the SVID type in the error text.
+func bundleSourceError(err error, kind string) error {
+	if errors.Is(err, ErrBundleStale) {
+		return authnint.NewError(string(authn.CodeUnavailable), string(authn.ReasonKeysStale), true,
+			bundleSourceErr{detail: kind + " bundle is stale", cause: err})
+	}
+	return authnint.NewError(string(authn.CodeUnavailable), string(authn.ReasonKeysUnavailable), true,
+		bundleSourceErr{detail: kind + " bundle is unavailable", cause: err})
 }
