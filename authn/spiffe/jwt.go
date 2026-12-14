@@ -63,6 +63,8 @@ type JWTVerifier struct {
 	clock  func() time.Time
 }
 
+var _ authn.Verifier = (*JWTVerifier)(nil)
+
 type jwtRoute struct {
 	validator *authn.Validator
 	ref       authn.TrustRef
