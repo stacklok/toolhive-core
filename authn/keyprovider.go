@@ -43,10 +43,11 @@ type KeyProvider interface {
 
 // PublicKey is one verification key offered by a KeyProvider.
 type PublicKey struct {
-	// KeyID is the JWK kid this key answers to. It may be empty, in which case
-	// the key is considered a candidate for any token — including one that
-	// carries a kid, since an embedded issuer with a single key commonly omits
-	// it on one side or the other.
+	// KeyID is the JWK kid this key answers to. By default an empty KeyID
+	// matches any token, since an embedded issuer with a single key commonly
+	// omits it. With [Config.UnknownKIDFallback] (requires ProviderOnly), an
+	// empty KeyID is not an exact match: it is eligible for kid-less tokens
+	// and provider fallback.
 	KeyID string
 
 	// Alg optionally restricts the key to a single JWA algorithm (e.g.
@@ -70,15 +71,18 @@ type PublicKey struct {
 // alg family, is skipped rather than handed to the verifier. Without the type
 // backstop an ECDSA key could be offered to an RS256 verification path.
 func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, keyRejection) {
+	return selectProviderCandidates(keys, kid, alg, maxKeyCandidates, false)
+}
+
+// selectProviderCandidates filters by kid and algorithm, stopping at limit
+// eligible keys. With no kid it considers all keys, as on the JWKS path.
+func selectProviderCandidates(keys []PublicKey, kid, alg string, limit int, exactKID bool) ([]crypto.PublicKey, keyRejection) {
 	var out []crypto.PublicKey
 	// why mirrors candidateKeys: the cause for a key that matched the kid filter
 	// but was then found ineligible, so an empty set stays diagnosable.
 	why := rejectNone
 	for _, pk := range keys {
-		// A key that declares a kid must match the token's kid when the token
-		// carries one. A key with no kid is always a candidate: an embedded
-		// issuer with one key often omits it.
-		if pk.KeyID != "" && kid != "" && pk.KeyID != kid {
+		if !providerKeyMatchesKID(pk.KeyID, kid, exactKID) {
 			continue
 		}
 		if pk.Alg != "" && pk.Alg != alg {
@@ -94,7 +98,7 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 			continue
 		}
 		out = append(out, pk.Key)
-		if len(out) == maxKeyCandidates {
+		if len(out) == limit {
 			break
 		}
 	}
@@ -102,6 +106,19 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 		return out, rejectNone
 	}
 	return out, why
+}
+
+// providerKeyMatchesKID reports whether a provider key carrying keyID matches
+// a token carrying tokenKID. An empty tokenKID matches every key; with
+// exactKID unset, an empty keyID also matches any tokenKID.
+func providerKeyMatchesKID(keyID, tokenKID string, exactKID bool) bool {
+	if tokenKID == "" {
+		return true
+	}
+	if keyID == tokenKID {
+		return true
+	}
+	return !exactKID && keyID == ""
 }
 
 // providerKeyTypeMatchesAlg checks the Go key's type, curve and strength. The
@@ -159,15 +176,13 @@ func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 	}
 }
 
-// keysFromProvider asks the provider for candidates. A provider error is
-// reported as CodeUnavailable, not as an invalid token: the verifier could not
-// make a determination, exactly as with an unreachable JWKS.
-func (v *Validator) keysFromProvider(ctx context.Context, kid, alg string) ([]crypto.PublicKey, keyRejection, error) {
+// keysFromProvider asks the provider for keys. A provider error is reported
+// as CodeUnavailable: the verifier could not make a determination.
+func (v *Validator) keysFromProvider(ctx context.Context) ([]PublicKey, error) {
 	keys, err := v.cfg.KeyProvider.PublicKeys(ctx)
 	if err != nil {
-		return nil, rejectNone, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: fmt.Errorf("key provider failed: %w", err)}
 	}
-	candidates, why := providerCandidates(keys, kid, alg)
-	return candidates, why, nil
+	return keys, nil
 }

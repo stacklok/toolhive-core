@@ -232,6 +232,30 @@ type Config struct {
 	// key that is not an ed25519.PublicKey.
 	Algs []string
 
+	// UnknownKIDFallback allows a token whose nonempty kid matches no key to
+	// try all eligible keys after a rate-limited JWKS refresh, or directly
+	// against provider keys when ProviderOnly is set. The default is false:
+	// an unmatched kid returns ReasonUnknownKID after successful recovery
+	// still finds no match. A failed JWKS refresh returns CodeUnavailable
+	// with ReasonKeysUnavailable and prevents fallback for one second,
+	// even for a kid already in the negative cache.
+	// Tokens without a kid already try eligible keys regardless of this flag.
+	//
+	// Fallback respects use, key_ops, alg, key type and curve, and the RSA
+	// strength floor. More than 16 eligible keys refuses fallback with
+	// ReasonUnknownKID. If a kid matches a key, a bad signature or unusable key
+	// is final. Cannot be set together with KeyProvider unless ProviderOnly is
+	// also set.
+	//
+	// Each unknown-kid token can trigger up to 16 signature verifications; the
+	// negative cache suppresses repeated JWKS refreshes, not fallback
+	// verification. Place rate limiting in front of the validator when
+	// enabling this option.
+	//
+	// Follow RFC 8725 §3.12: use AcceptedTokenTypes and Audiences to distinguish
+	// token kinds rather than relying on kid or signing-key separation.
+	UnknownKIDFallback bool
+
 	// Redirects sets how redirects on discovery and JWKS fetches are treated.
 	// The zero value, RedirectsSameHost, follows redirects to the same host
 	// and port, at most networking.MaxRedirects of them, and refuses a
@@ -429,7 +453,8 @@ type Config struct {
 	// ProviderOnly makes KeyProvider the only key source: there is no OIDC
 	// discovery and no JWKS, so the validator makes no network requests and
 	// starts no background refresh. A kid the provider does not offer is
-	// ReasonUnknownKID. Issuer is still required and still verified.
+	// ReasonUnknownKID by default; see UnknownKIDFallback for the opt-in.
+	// Issuer is still required and still verified.
 	//
 	// KeyProvider.PublicKeys is called on every validation, so "no network
 	// requests" holds only if the provider itself serves from memory.
@@ -736,6 +761,10 @@ func (c *Config) validate() error {
 	}
 	if err := c.validateJWKSRefreshInterval(); err != nil {
 		return err
+	}
+	if c.UnknownKIDFallback && c.KeyProvider != nil && !c.ProviderOnly {
+		return errors.New("authn: unknown_kid_fallback cannot be used with both key_provider and JWKS " +
+			"(set provider_only or omit key_provider)")
 	}
 	return c.validateAcceptance()
 }

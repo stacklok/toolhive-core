@@ -66,6 +66,13 @@
 //     issuer's Cache-Control and Expires headers. Set Config.JWKSRefreshInterval
 //     to a value from 30 seconds to 24 hours, inclusive. Leave it unset with
 //     ProviderOnly.
+//   - An unknown kid returns ReasonUnknownKID by default if it remains unknown
+//     after up to one rate-limited JWKS refresh. Set Config.UnknownKIDFallback
+//     to try eligible keys when no key matches a nonempty kid (with JWKS only,
+//     or directly against provider keys with ProviderOnly). Fallback never runs
+//     if a key matches the kid, even if that key is unusable or the signature
+//     fails. Fallback tries up to 16 eligible keys; if none or more than 16 are
+//     eligible, it returns ReasonUnknownKID.
 //   - MaxTokenLifetime and MaxJWKSStaleness are off. Turn them on if you need
 //     them. MaxJWKSStaleness turns an issuer outage into CodeUnavailable.
 //
