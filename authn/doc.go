@@ -56,6 +56,9 @@
 //   - Discovery and JWKS fetches follow a redirect only when it keeps the
 //     host and port and stays on https when it started there, at most 10 of
 //     them. Set Config.Redirects to RedirectsNone to refuse every redirect.
+//   - If a JWKS refresh for an unknown kid fails, validation returns
+//     CodeUnavailable/ReasonKeysUnavailable (HTTP 503). Recovery attempts
+//     suppressed by the one-second refresh limit return the same failure.
 //   - Construction fails if discovery or the first JWKS fetch fails. With a
 //     KeyProvider, a failed fetch is not fatal. With ProviderOnly, nothing is
 //     fetched.

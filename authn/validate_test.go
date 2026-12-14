@@ -1075,6 +1075,36 @@ func TestUnknownKidRecovery(t *testing.T) {
 		"a repeat of an already-failed kid within the TTL must not re-fetch")
 }
 
+// TestUnknownKidRefreshFloorPropagatesOutage proves that a failed unknown-kid
+// refresh propagates 503 to subsequent callers within refreshFloor rather than
+// falling through to 401 unknown_kid.
+func TestUnknownKidRefreshFloorPropagatesOutage(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	js := newJWKSServer(t, good.jwk)
+	v, err := NewValidator(t.Context(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	js.settle(t)
+	baseline := js.hits.Load()
+
+	js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+		js.hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	token := good.mint(t, js.srv.URL, withKid("missing-during-outage"))
+
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	require.Equal(t, baseline+1, js.hits.Load())
+
+	setLastRefresh(v, time.Now())
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	assert.Equal(t, baseline+1, js.hits.Load(), "floor must suppress re-fetch while preserving the 503 outage error")
+}
+
 // TestConcurrentUnknownKidSingleRefresh proves the mutex+floor serializes
 // concurrent unknown-kid recoveries into exactly one refresh fetch.
 func TestConcurrentUnknownKidSingleRefresh(t *testing.T) {

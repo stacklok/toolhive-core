@@ -104,9 +104,8 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 	return out, why
 }
 
-// providerKeyTypeMatchesAlg enforces that a provider key's Go type is consistent
-// with the token's alg family. It is the KeyProvider analogue of
-// keyTypeMatchesAlg, which does the same job for a jwk.Key.
+// providerKeyTypeMatchesAlg checks the Go key's type, curve and strength. The
+// JWKS path applies the same checks after export.
 func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 	switch {
 	case alg == algEdDSA:

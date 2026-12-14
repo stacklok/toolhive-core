@@ -486,8 +486,9 @@ type Validator struct {
 	// refreshMu serializes the unknown-kid recovery refresh so concurrent
 	// unknown-kid validations trigger at most one fetch (H1); lastRefresh is
 	// the floor timestamp the second caller sees after blocking on the mutex.
-	refreshMu   sync.Mutex
-	lastRefresh time.Time
+	refreshMu      sync.Mutex
+	lastRefresh    time.Time
+	lastRefreshErr error // guarded by refreshMu
 	// lastSuccess is when a JWKS fetch last SUCCEEDED, as opposed to
 	// lastRefresh, which records when one was last attempted. Only a success
 	// proves the cached key set reflects the issuer, so the staleness bound
@@ -1003,13 +1004,9 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// (use, key_ops, declared alg, kty/curve, RSA strength), and one bad key
 	// never disqualifies its siblings.
 	//
-	// It is safe because the placeholder jwx retains for the rejected entry
-	// cannot verify anything: it reports kty "RSA", so keyTypeMatchesAlg
-	// reaches jwk.Export, which fails on it, and the key is filtered as
-	// rejectExport and reported as ReasonKeyUnsupported. Nor is strictness a
-	// security control here — an attacker able to inject a key into the JWKS
-	// would inject a VALID one — so it only ever bought data hygiene, at the
-	// cost of availability.
+	// The placeholder jwx retains for a weak RSA key passes the key-type
+	// check, but exportKey fails. keyEligible marks it rejectExport, so
+	// it is skipped and a match with no usable key reports ReasonKeyUnsupported.
 	cache, err := jwkfetch.NewCache(ctx, httprcClient,
 		jwkfetch.WithHTTPClient(v.httpClient),
 		jwkfetch.WithParseOptions(jwk.WithStrictKeySetParsing(false)),
