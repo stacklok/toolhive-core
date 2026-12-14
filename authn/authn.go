@@ -39,10 +39,11 @@ const (
 	// body itself (up to ~1GB); 1 MiB is generous for any legitimate JWKS or
 	// discovery document.
 	maxResponseBody = 1 << 20
-	// jwksRefreshInterval is the pinned background refresh cadence for cached
-	// JWKS key material. Pinning it prevents the issuer's Cache-Control/Expires
-	// headers from controlling how long key material is trusted locally.
-	jwksRefreshInterval = 15 * time.Minute
+	// The background JWKS refresh cadence is pinned rather than derived from
+	// the issuer's Cache-Control/Expires headers.
+	defaultJWKSRefreshInterval = 15 * time.Minute
+	minJWKSRefreshInterval     = 30 * time.Second
+	maxJWKSRefreshInterval     = 24 * time.Hour
 	// maxTokenLength bounds the bearer-token length accepted by Validate and
 	// ParseBearer.
 	maxTokenLength = 16 << 10
@@ -154,12 +155,29 @@ type Config struct {
 	// that reflects how long you are willing to honour a revoked key; hours
 	// rather than minutes is usually the right order of magnitude.
 	//
-	// Freshness is self-correcting rather than schedule-based: when the bound is
-	// exceeded the validator attempts a refresh before rejecting anything, so a
-	// healthy endpoint never trips it regardless of when the background refresh
-	// last ran. It applies only to JWKS material — keys from a KeyProvider are
-	// resolved in-process and are never considered stale.
+	// When the bound is exceeded, validation attempts a synchronous refresh,
+	// subject to a one-second minimum between attempts. A shorter bound can
+	// therefore reject tokens even when the endpoint is healthy. Keys from a
+	// KeyProvider are never considered stale.
 	MaxJWKSStaleness time.Duration
+
+	// JWKSRefreshInterval sets the background cadence for fetching JWKS keys.
+	// Zero defaults to 15 minutes. [ValidateConfig] rejects negative values
+	// and nonzero values outside [30s, 24h] without performing I/O. It must
+	// be unset when ProviderOnly is true.
+	//
+	// The cadence is pinned: issuer Cache-Control and Expires headers do not
+	// control re-fetches. Longer intervals can leave revoked keys trusted
+	// longer: a non-200 response or parse error defers the next background
+	// attempt by the full interval. Short intervals increase polling across
+	// trusts and replicas, without jitter or (with the default HTTP client)
+	// connection reuse.
+	//
+	// Background refreshes do not reset MaxJWKSStaleness. When that bound
+	// expires, validation attempts a synchronous refresh subject to the
+	// one-second refresh limit. A successful synchronous refresh resets the
+	// background timer.
+	JWKSRefreshInterval time.Duration
 
 	// AcceptedTokenTypes, when non-empty, requires the token's `typ` header to
 	// match one of these media types. Comparison is case-insensitive and an
@@ -420,8 +438,8 @@ type Config struct {
 	// keys, for example keys taken from a directory service, so that the
 	// issuer URL is never contacted. It requires KeyProvider, and the settings
 	// that only configure fetching (JWKSURL, HTTPClient, CACertPath, CACertMode,
-	// AuthTokenFile, AllowPrivateIP, TrustedProxy, ProxyResolvesTargets and
-	// MaxJWKSStaleness) must be unset.
+	// AuthTokenFile, AllowPrivateIP, TrustedProxy, ProxyResolvesTargets,
+	// MaxJWKSStaleness and JWKSRefreshInterval) must be unset.
 	ProviderOnly bool
 }
 
@@ -571,6 +589,13 @@ func NewValidator(ctx context.Context, cfg Config) (*Validator, error) {
 // newValidator is NewValidator with an optional buildCtx that also bounds the
 // construction network I/O. The validator's lifetime is still ctx.
 func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error) {
+	return newValidatorWithRefresh(ctx, buildCtx, cfg, 0)
+}
+
+// newValidatorWithRefresh lets tests exercise background refresh with a
+// nonzero refreshOverride that skips the 30s minimum after ValidateConfig runs,
+// without changing config validation or sharing mutable state.
+func newValidatorWithRefresh(ctx, buildCtx context.Context, cfg Config, refreshOverride time.Duration) (*Validator, error) {
 	// Validation, defaulting and defensive copying all live in
 	// ValidateConfig, which is exported for callers that need to reject a
 	// misconfiguration before committing to construction. Routing through it here
@@ -579,6 +604,9 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	cfg, err := ValidateConfig(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if refreshOverride != 0 {
+		cfg.JWKSRefreshInterval = refreshOverride
 	}
 
 	// A ProviderOnly validator never fetches, so it gets no client.
@@ -706,7 +734,27 @@ func (c *Config) validate() error {
 	if c.MaxJWKSStaleness < 0 {
 		return fmt.Errorf("authn: max JWKS staleness must not be negative: %s", c.MaxJWKSStaleness)
 	}
+	if err := c.validateJWKSRefreshInterval(); err != nil {
+		return err
+	}
 	return c.validateAcceptance()
+}
+
+func (c *Config) validateJWKSRefreshInterval() error {
+	if c.ProviderOnly {
+		return nil // validateProviderOnly already requires it to be unset.
+	}
+	switch d := c.JWKSRefreshInterval; {
+	case d < 0:
+		return fmt.Errorf("authn: JWKS refresh interval must not be negative: %s", d)
+	case d == 0:
+		c.JWKSRefreshInterval = defaultJWKSRefreshInterval
+	case d < minJWKSRefreshInterval:
+		return fmt.Errorf("authn: JWKS refresh interval %s is below minimum %s", d, minJWKSRefreshInterval)
+	case d > maxJWKSRefreshInterval:
+		return fmt.Errorf("authn: JWKS refresh interval %s exceeds maximum %s", d, maxJWKSRefreshInterval)
+	}
+	return nil
 }
 
 func (c *Config) validateHTTPClientOptions() error {
@@ -765,6 +813,7 @@ func (c *Config) validateProviderOnly() error {
 		{"trusted_proxy", c.TrustedProxy},
 		{"proxy_resolves_targets", c.ProxyResolvesTargets},
 		{"max_jwks_staleness", c.MaxJWKSStaleness != 0},
+		{"jwks_refresh_interval", c.JWKSRefreshInterval != 0},
 	} {
 		if f.set {
 			set = append(set, f.name)
@@ -1027,17 +1076,19 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 		st.Store(0)
 	}
 
-	// WithConstantInterval pins the refresh cadence: the issuer's
-	// Cache-Control/Expires headers do not control how long key material is
-	// trusted locally. The HTTP client and strict-parsing policy are set once,
-	// uniformly, on the cache itself via NewCache above (jwkfetch.Register only
-	// accepts per-URL knobs). WithWaitReady(false) is deliberate: httprc's
+	// WithConstantInterval pins the refresh cadence regardless of the issuer's
+	// Cache-Control/Expires headers. httprc uses WithMinInterval instead on
+	// transport errors, so cap that retry delay at the default cadence.
+	// The HTTP client and strict-parsing policy are set once, uniformly, on
+	// the cache itself via NewCache above (jwkfetch.Register only accepts
+	// per-URL knobs). WithWaitReady(false) is deliberate: httprc's
 	// async Add path retries the first fetch until the context deadline, which
 	// would turn every unreachable-JWKS construction error into a
 	// constructionTimeout wait; the synchronous Refresh below surfaces the
 	// real error immediately instead.
 	if err := v.jwksCache.Register(fetchCtx, v.jwksURL,
-		jwkfetch.WithConstantInterval(jwksRefreshInterval),
+		jwkfetch.WithConstantInterval(v.cfg.JWKSRefreshInterval),
+		jwkfetch.WithMinInterval(min(v.cfg.JWKSRefreshInterval, defaultJWKSRefreshInterval)),
 		jwkfetch.WithWaitReady(false),
 	); err != nil {
 		return fmt.Errorf("authn: failed to register JWKS URL %s: %w", v.jwksURL, err)

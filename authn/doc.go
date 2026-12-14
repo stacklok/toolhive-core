@@ -62,6 +62,10 @@
 //   - Construction fails if discovery or the first JWKS fetch fails. With a
 //     KeyProvider, a failed fetch is not fatal. With ProviderOnly, nothing is
 //     fetched.
+//   - Background JWKS refresh runs every 15 minutes by default, ignoring the
+//     issuer's Cache-Control and Expires headers. Set Config.JWKSRefreshInterval
+//     to a value from 30 seconds to 24 hours, inclusive. Leave it unset with
+//     ProviderOnly.
 //   - MaxTokenLifetime and MaxJWKSStaleness are off. Turn them on if you need
 //     them. MaxJWKSStaleness turns an issuer outage into CodeUnavailable.
 //

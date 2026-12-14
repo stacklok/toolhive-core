@@ -1033,11 +1033,9 @@ func (v *Validator) refreshOnce() (bool, error) {
 // bound safe to enable: this package cannot observe the jwx cache's BACKGROUND
 // refreshes (httprc exposes no last-success accessor), so a purely
 // timestamp-based check would reject perfectly fresh keys whenever the
-// background refresh happened to be the one keeping them current. Fetching
-// ourselves answers the only question that matters — can the issuer be reached
-// right now — and a healthy endpoint therefore never trips the bound. The
-// refreshFloor rate limit still applies, so this costs at most one fetch per
-// floor interval.
+// background refresh happened to be the one keeping them current. The
+// refreshFloor still applies: if it suppresses the fetch and the last observed
+// success is too old, validation refuses the keys.
 func (v *Validator) jwksFresh() bool {
 	if v.cfg.MaxJWKSStaleness <= 0 {
 		return true // bound disabled

@@ -43,6 +43,60 @@ func validConfig() Config {
 	}
 }
 
+func TestValidateConfigJWKSRefreshInterval(t *testing.T) {
+	t.Parallel()
+
+	const belowMinimum = "below minimum"
+	tests := []struct {
+		name         string
+		interval     time.Duration
+		staleness    time.Duration
+		provider     bool
+		providerOnly bool
+		want         time.Duration
+		wantErr      string
+	}{
+		{name: "negative interval", interval: -time.Second, wantErr: "must not be negative"},
+		{name: "one nanosecond", interval: time.Nanosecond, wantErr: belowMinimum},
+		{name: "29 seconds", interval: 29 * time.Second, wantErr: belowMinimum},
+		{name: "above maximum", interval: 24*time.Hour + time.Second, wantErr: "exceeds maximum"},
+		{name: "default", want: 15 * time.Minute},
+		{name: "minimum", interval: 30 * time.Second, want: 30 * time.Second},
+		{name: "custom", interval: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "maximum", interval: 24 * time.Hour, want: 24 * time.Hour},
+		{name: "hybrid", interval: 5 * time.Minute, provider: true, want: 5 * time.Minute},
+		{name: "provider only", provider: true, providerOnly: true},
+		{name: "default exceeds staleness", staleness: time.Second, want: 15 * time.Minute},
+		{name: "custom exceeds staleness", interval: 5 * time.Minute, staleness: time.Second, want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			cfg.JWKSRefreshInterval = tt.interval
+			cfg.MaxJWKSStaleness = tt.staleness
+			cfg.ProviderOnly = tt.providerOnly
+			if tt.provider {
+				cfg.KeyProvider = &fakeKeyProvider{}
+			}
+
+			got, err := ValidateConfig(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, "JWKS refresh interval")
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.JWKSRefreshInterval)
+			assert.Equal(t, tt.staleness, got.MaxJWKSStaleness)
+			again, err := ValidateConfig(got)
+			require.NoError(t, err)
+			assert.Equal(t, got, again, "normalization must be idempotent")
+		})
+	}
+}
+
 func TestNewValidatorConfigValidation(t *testing.T) {
 	t.Parallel()
 

@@ -482,6 +482,7 @@ func TestProviderOnlyValidation(t *testing.T) {
 			c.TrustedProxy, c.ProxyResolvesTargets = true, true
 		}, "trusted_proxy, proxy_resolves_targets must not be set"},
 		{"max jwks staleness", func(c *Config) { c.MaxJWKSStaleness = time.Minute }, "max_jwks_staleness must not be set"},
+		{"jwks refresh interval", func(c *Config) { c.JWKSRefreshInterval = time.Minute }, "jwks_refresh_interval must not be set"},
 		{"several fetch settings", func(c *Config) {
 			c.JWKSURL = "https://keys.example.com/jwks"
 			c.AllowPrivateIP = true
