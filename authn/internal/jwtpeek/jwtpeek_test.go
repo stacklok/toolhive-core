@@ -4,8 +4,10 @@
 package jwtpeek
 
 import (
+	"math"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -216,6 +218,49 @@ func TestCheckStrictJSON(t *testing.T) {
 			for _, r := range err.Error() {
 				assert.False(t, unicode.IsControl(r), "error contains control character %q: %q", r, err.Error())
 			}
+		})
+	}
+}
+
+func TestNumericDate(t *testing.T) {
+	t.Parallel()
+
+	// The upper Unix-second limit also needs room for time.Time's epoch offset.
+	// The limit rounds down to the last representable float64 that fits.
+	const lastInRange = float64(math.MaxInt64 - 62135596800)
+	for _, tt := range []struct {
+		name    string
+		secs    float64
+		want    bool
+		seconds int64
+		nanos   int
+	}{
+		{name: "whole seconds", secs: 123, want: true, seconds: 123},
+		{name: "positive fraction", secs: 123.125, want: true, seconds: 123, nanos: 125_000_000},
+		{name: "negative fraction", secs: -0.25, want: true, seconds: -1, nanos: 750_000_000},
+		{name: "sub-nanosecond fraction truncates", secs: 0x1p-32, want: true},
+		{name: "minimum Unix second", secs: -0x1p63, want: true, seconds: math.MinInt64},
+		{name: "below minimum Unix second", secs: math.Nextafter(-0x1p63, math.Inf(-1))},
+		{name: "last float within internal bound", secs: lastInRange, want: true, seconds: int64(lastInRange)},
+		{name: "first float above internal bound", secs: math.Nextafter(lastInRange, math.Inf(1))},
+		{name: "outside internal bound but within int64", secs: math.Nextafter(0x1p63, 0)},
+		{name: "rounded int64 maximum", secs: 0x1p63},
+		{name: "one e twenty", secs: 1e20},
+		{name: "NaN", secs: math.NaN()},
+		{name: "positive infinity", secs: math.Inf(1)},
+		{name: "negative infinity", secs: math.Inf(-1)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := NumericDate(tt.secs)
+			require.Equal(t, tt.want, ok)
+			if !tt.want {
+				require.Equal(t, time.Time{}, got)
+				return
+			}
+			require.Equal(t, tt.seconds, got.Unix())
+			require.Equal(t, tt.nanos, got.Nanosecond())
+			require.Same(t, time.UTC, got.Location())
 		})
 	}
 }

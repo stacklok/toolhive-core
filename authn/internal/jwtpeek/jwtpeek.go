@@ -12,8 +12,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -98,4 +100,21 @@ func DecodeObject(raw []byte) (map[string]json.RawMessage, error) {
 		return nil, errors.New("JSON value is not an object")
 	}
 	return m, nil
+}
+
+// NumericDate converts a JWT NumericDate to a UTC time, keeping fractional
+// seconds to the nanosecond precision a float64 holds. NaN, infinities, and
+// values outside the range of time.Time return the zero time and false.
+func NumericDate(secs float64) (time.Time, bool) {
+	whole, frac := math.Modf(secs)
+	// MaxInt64 rounds up to 2^63 as a float64, so the upper bound is exclusive.
+	if math.IsNaN(whole) || whole < -0x1p63 || whole >= 0x1p63 {
+		return time.Time{}, false
+	}
+	// time.Time stores seconds from year 1 rather than the Unix epoch.
+	const unixOffset = 62135596800
+	if int64(whole) > math.MaxInt64-unixOffset {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(whole), int64(frac*1e9)).UTC(), true
 }
