@@ -573,6 +573,16 @@ type Validator struct {
 // On failure the zero Config is returned, so a half-defaulted value cannot be used
 // by mistake.
 func ValidateConfig(cfg Config) (Config, error) {
+	return validateConfig(cfg, false)
+}
+
+func validateConfig(cfg Config, skipIssuer bool) (Config, error) {
+	if skipIssuer && (!cfg.ProviderOnly || cfg.Issuer != "") {
+		return Config{}, errors.New("authn: issuerless validation requires provider_only and an empty issuer")
+	}
+	if skipIssuer && cfg.ExpiredTokenAdmission != nil {
+		return Config{}, errors.New("authn: issuerless validation does not allow expired_token_admission")
+	}
 	// Clone BEFORE validating so the returned Config owns its policy outright.
 	// Assigning caller-owned slices or pointers through would let a caller that
 	// mutates one afterwards silently rewrite trusted policy — and race Validate
@@ -588,7 +598,7 @@ func ValidateConfig(cfg Config) (Config, error) {
 		admission := *cfg.ExpiredTokenAdmission
 		cfg.ExpiredTokenAdmission = &admission
 	}
-	if err := cfg.validate(); err != nil {
+	if err := cfg.validate(skipIssuer); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -608,25 +618,29 @@ func ValidateConfig(cfg Config) (Config, error) {
 // Errors returned here are ordinary construction errors, not the *Error type:
 // *Error is reserved for Validate/ParseBearer runtime failures.
 func NewValidator(ctx context.Context, cfg Config) (*Validator, error) {
-	return newValidator(ctx, nil, cfg)
+	return newValidator(ctx, nil, cfg, false)
 }
 
-// newValidator is NewValidator with an optional buildCtx that also bounds the
-// construction network I/O. The validator's lifetime is still ctx.
-func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error) {
-	return newValidatorWithRefresh(ctx, buildCtx, cfg, 0)
+// newValidator is NewValidator with optional construction I/O bounds and an
+// internal issuerless mode. The validator's lifetime is still ctx.
+func newValidator(ctx, buildCtx context.Context, cfg Config, skipIssuer bool) (*Validator, error) {
+	return newValidatorInternal(ctx, buildCtx, cfg, skipIssuer, 0)
 }
 
 // newValidatorWithRefresh lets tests exercise background refresh with a
 // nonzero refreshOverride that skips the 30s minimum after ValidateConfig runs,
 // without changing config validation or sharing mutable state.
 func newValidatorWithRefresh(ctx, buildCtx context.Context, cfg Config, refreshOverride time.Duration) (*Validator, error) {
+	return newValidatorInternal(ctx, buildCtx, cfg, false, refreshOverride)
+}
+
+func newValidatorInternal(
+	ctx, buildCtx context.Context, cfg Config, skipIssuer bool, refreshOverride time.Duration,
+) (*Validator, error) {
 	// Validation, defaulting and defensive copying all live in
-	// ValidateConfig, which is exported for callers that need to reject a
-	// misconfiguration before committing to construction. Routing through it here
-	// keeps ONE validation path, so the exported check and the constructor cannot
-	// drift into disagreeing about what a valid Config is.
-	cfg, err := ValidateConfig(cfg)
+	// validateConfig (exported via ValidateConfig), so the exported check and
+	// the constructor cannot drift into disagreeing about what a valid Config is.
+	cfg, err := validateConfig(cfg, skipIssuer)
 	if err != nil {
 		return nil, err
 	}
@@ -717,17 +731,17 @@ func (v *Validator) closed() bool {
 }
 
 // validate checks cfg and fills in defaults, performing no I/O.
-func (c *Config) validate() error {
+func (c *Config) validate(skipIssuer bool) error {
 	// ProviderOnly has its own key-source rules, so check it first: the generic
 	// check below would otherwise suggest setting jwks_url, which ProviderOnly
 	// forbids.
-	if err := c.validateProviderOnly(); err != nil {
+	if err := c.validateProviderOnly(skipIssuer); err != nil {
 		return err
 	}
 	if err := c.validateHTTPClientOptions(); err != nil {
 		return err
 	}
-	if err := c.validateIssuer(); err != nil {
+	if err := c.validateIssuer(skipIssuer); err != nil {
 		return err
 	}
 
@@ -801,8 +815,12 @@ func (c *Config) validateHTTPClientOptions() error {
 	return nil
 }
 
-// validateIssuer checks the issuer, which is optional with an explicit JWKS URL.
-func (c *Config) validateIssuer() error {
+// validateIssuer checks the issuer, which is optional with an explicit JWKS URL
+// or in the internal issuerless ProviderOnly configuration.
+func (c *Config) validateIssuer(skipIssuer bool) error {
+	if skipIssuer {
+		return nil // validateConfig already required ProviderOnly and an empty issuer.
+	}
 	if c.Issuer == "" {
 		if c.JWKSURL == "" {
 			return fmt.Errorf("authn: at least one of issuer or jwks_url is required")
@@ -815,17 +833,16 @@ func (c *Config) validateIssuer() error {
 	return validateIssuerForm(c.Issuer)
 }
 
-// validateProviderOnly checks that a ProviderOnly config has a provider and an
-// issuer, and sets nothing that only configures fetching, which would
-// otherwise be silently ignored.
-func (c *Config) validateProviderOnly() error {
+// validateProviderOnly checks that a ProviderOnly config has a provider, an
+// issuer unless explicitly issuerless, and no fetch-only settings.
+func (c *Config) validateProviderOnly(skipIssuer bool) error {
 	if !c.ProviderOnly {
 		return nil
 	}
 	if c.KeyProvider == nil {
 		return errors.New("authn: provider_only requires a key provider")
 	}
-	if c.Issuer == "" {
+	if !skipIssuer && c.Issuer == "" {
 		return errors.New("authn: provider_only requires an issuer")
 	}
 	var set []string

@@ -20,6 +20,8 @@ import (
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/stacklok/toolhive-core/authn/internal/jwtpeek"
 )
 
 const (
@@ -168,6 +170,7 @@ type Principal struct {
 	Verification Verification
 	// payload is the verified payload as sent, not a re-encoding.
 	payload *verifiedPayload
+	method  AuthMethod
 }
 
 // Both pointers matter: fmt's error output for verbs such as %s may expand
@@ -313,13 +316,9 @@ func (v *Validator) verifySignature(
 		return nil, nil, nil, KeySourceNone, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: errors.New("validator is closed")}
 	}
-	if token == "" {
-		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
-			err: errors.New("empty token")}
-	}
-	if len(token) > maxTokenLength {
-		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
-			err: fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength)}
+	hdrB64, payB64, err := jwtpeek.SplitCompact(token, maxTokenLength)
+	if err != nil {
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
 	}
 
 	// Alg gate: read the UNVERIFIED header's alg and reject anything off the
@@ -329,19 +328,19 @@ func (v *Validator) verifySignature(
 	// and enforces the same allowlist on the verified path below. The same step
 	// refuses a header that is not strict JSON, so the gate and the parser see
 	// one reading of the header.
-	alg, hdrErr := unverifiedAlg(token)
+	alg, hdrErr := unverifiedAlg(hdrB64)
 	if hdrErr != nil {
 		return nil, nil, nil, KeySourceNone, hdrErr
 	}
 	if !slices.Contains(v.algs, alg) {
 		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
-			err: fmt.Errorf("alg %q is not in the allow-list", alg)}
+			err: errors.New("token alg is not in the allow-list")}
 	}
 
 	// The payload gets the same strict check as the header, after the gate so
 	// a disallowed alg keeps its own reason. The decoded bytes are retained only
 	// after verification succeeds.
-	payload, payErr := unverifiedPayload(token)
+	payload, payErr := unverifiedPayload(payB64)
 	if payErr != nil {
 		return nil, nil, nil, KeySourceNone, payErr
 	}
@@ -424,6 +423,7 @@ func buildPrincipal(
 		AdmittedAfterExpiry: admittedAfterExpiry,
 		Trust:               trust,
 		Verification:        ver,
+		method:              MethodBearerJWT,
 	}
 	if payload != nil {
 		p.payload = &verifiedPayload{data: &payload}
@@ -450,8 +450,8 @@ func (v *Validator) claimValidatorOptions(now time.Time, requireExp bool) []jwt.
 	} else {
 		opts = append(opts, jwt.WithLeeway(v.cfg.Leeway))
 	}
-	// The iss option is added only when configured; Config.validate has
-	// ensured an empty Issuer came with an explicit JWKSURL or KeyProvider.
+	// The iss option is added only when configured. An empty Issuer is allowed
+	// with an explicit JWKSURL or in the internal issuerless ProviderOnly mode.
 	if v.cfg.Issuer != "" {
 		// iss is compared byte-exact (OIDC Core §3.1.3.2); NO TrimSpace.
 		opts = append(opts, jwt.WithIssuer(v.cfg.Issuer))
@@ -459,48 +459,18 @@ func (v *Validator) claimValidatorOptions(now time.Time, requireExp bool) []jwt.
 	return opts
 }
 
-// unverifiedAlg checks a token's UNVERIFIED header and extracts its alg, used
-// only for the pre-keyfunc alg gate. The result is never trusted for
-// verification.
-//
-// The checks are, in order: three dot-separated segments; a header segment in
-// strict base64url, as the verified parser requires; a header that is exactly
-// one JSON value under checkStrictJSON, so a repeated member name, invalid
-// UTF-8 or trailing data is refused; and a JSON object. The alg member is read
-// by exact name, so a member such as "Alg" or "ALG" is an unknown member and
-// never stands in for "alg".
-//
-// The header is decoded directly rather than via ParseUnverified because
-// ParseUnverified itself rejects a token whose header carries no alg
-// ("signing method (alg) is unspecified"), which would mislabel a missing alg
-// as ReasonMalformed. Returning "" for a missing alg lets the allowlist check
-// in Validate map it to ReasonUnsupportedAlg, matching the errors.go contract
-// (missing/none/off-list alg is unsupported_alg). A non-nil *Error here means
-// the token is not a structurally valid 3-segment JWT, or its header is not
-// strict JSON, or its alg is not a string. It has CodeInvalidToken and
-// ReasonMalformed. Its PossiblyOpaque is false when the header is JSON that
-// encoding/json accepts but the strict check refuses, because only a JWT
-// carries such a header, and true otherwise.
-func unverifiedAlg(token string) (string, *Error) {
-	malformed := func(err error) *Error {
-		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", malformed(fmt.Errorf("token contains an invalid number of segments: %d", len(parts)))
-	}
-	hdr, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(parts[0])
+// unverifiedAlg checks an encoded header for strict JSON and extracts its alg
+// by exact name. A missing alg (including a null header) reaches the allowlist
+// gate as an empty string, preserving ReasonUnsupportedAlg for bearer JWTs.
+func unverifiedAlg(segment string) (string, *Error) {
+	hdr, err := decodeJWTJSON(segment, "header")
 	if err != nil {
-		return "", malformed(fmt.Errorf("failed to decode header segment: %w", err))
-	}
-	if jwtShaped, err := checkStrictJSON(hdr); err != nil {
-		e := malformed(fmt.Errorf("failed to parse header JSON: %w", err))
-		e.notOpaque = jwtShaped
-		return "", e
+		return "", err
 	}
 	var header map[string]json.RawMessage
 	if err := json.Unmarshal(hdr, &header); err != nil {
-		return "", malformed(fmt.Errorf("failed to parse header JSON: %w", err))
+		return "", &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: errors.New("token header is not a JSON object")}
 	}
 	rawAlg, ok := header["alg"]
 	if !ok {
@@ -508,44 +478,16 @@ func unverifiedAlg(token string) (string, *Error) {
 	}
 	var alg string
 	if err := json.Unmarshal(rawAlg, &alg); err != nil {
-		return "", malformed(fmt.Errorf("failed to parse header JSON: %w", err))
+		return "", &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: errors.New("token header alg is not a string")}
 	}
 	return alg, nil
 }
 
-// unverifiedPayload returns the decoded payload segment of token after the
-// same strict checks the header gets. It is the payload twin of unverifiedAlg
-// and runs before any key material is touched. The checks are: three
-// dot-separated segments; a payload segment in strict base64url, as the
-// verified parser requires; and a payload that is exactly one JSON value under
-// checkStrictJSON, so a repeated member name at any depth, invalid UTF-8, a
-// lone surrogate escape or trailing data is refused. The returned bytes are the
-// payload as sent, not a re-encoding.
-//
-// Once both segments pass, golang-jwt's last-wins decode cannot see a repeated
-// name, so the verified parse and this check read the same values.
-//
-// The error has CodeInvalidToken and ReasonMalformed. Its PossiblyOpaque is
-// false when the payload is JSON that encoding/json accepts but the strict
-// check refuses, and true otherwise.
-func unverifiedPayload(token string) ([]byte, *Error) {
-	malformed := func(err error) *Error {
-		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
-	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return nil, malformed(fmt.Errorf("token contains an invalid number of segments: %d", len(parts)))
-	}
-	payload, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(parts[1])
-	if err != nil {
-		return nil, malformed(fmt.Errorf("failed to decode payload segment: %w", err))
-	}
-	if jwtShaped, err := checkStrictJSON(payload); err != nil {
-		e := malformed(fmt.Errorf("failed to parse payload JSON: %w", err))
-		e.notOpaque = jwtShaped
-		return nil, e
-	}
-	return payload, nil
+// unverifiedPayload checks an encoded payload for strict JSON and returns the
+// original bytes. The caller handles claim set shape and semantics.
+func unverifiedPayload(segment string) ([]byte, *Error) {
+	return decodeJWTJSON(segment, "payload")
 }
 
 // mapParseError converts a golang-jwt error into the package's *Error. A

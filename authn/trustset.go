@@ -12,14 +12,13 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
+	"github.com/stacklok/toolhive-core/authn/internal/jwtpeek"
 	"github.com/stacklok/toolhive-core/networking"
 )
 
@@ -28,9 +27,6 @@ const (
 	maxParallelBuilds = 16
 	// maxTrustIDLength bounds Trust.ID, which reaches logs and errors.
 	maxTrustIDLength = 256
-	// maxQuoted bounds how many bytes of an attacker-supplied value reach an
-	// error message.
-	maxQuoted = 64
 )
 
 // Trust is one issuer a TrustSet accepts tokens from.
@@ -220,7 +216,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i])
+			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i], false)
 			buildFailed[i] = errs[i] != nil
 		}()
 	}
@@ -371,24 +367,23 @@ func unverifiedIssuer(token string) (string, error) {
 	malformed := func(err error) error {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
 	}
-	if token == "" {
-		return "", malformed(errors.New("empty token"))
+	hdrB64, payB64, err := jwtpeek.SplitCompact(token, maxTokenLength)
+	if err != nil {
+		return "", malformed(err)
 	}
-	if len(token) > maxTokenLength {
-		return "", malformed(fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength))
-	}
-	if _, hdrErr := unverifiedAlg(token); hdrErr != nil {
+	if _, hdrErr := unverifiedAlg(hdrB64); hdrErr != nil {
 		return "", hdrErr
 	}
-	raw, payErr := unverifiedPayload(token)
+	raw, payErr := unverifiedPayload(payB64)
 	if payErr != nil {
 		return "", payErr
 	}
 	// A map keeps the match on "iss" exact: decoding into a struct would also
-	// match "ISS" and let it override "iss".
+	// match "ISS" and let it override "iss". Preserve null as a missing issuer
+	// for bearer routing, rather than rejecting it as a malformed segment.
 	var claims map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", malformed(fmt.Errorf("failed to parse payload JSON: %w", err))
+		return "", malformed(errors.New("token payload is not a JSON object"))
 	}
 	var iss string
 	if json.Unmarshal(claims["iss"], &iss) != nil {
@@ -452,16 +447,4 @@ func unavailableError(id string) *Error {
 		err: fmt.Errorf("trust %q is unavailable: it failed to build", id)}
 }
 
-// quoteUntrusted renders an attacker-supplied value for an error message:
-// truncated to maxQuoted bytes and quoted, so control characters and line
-// breaks cannot forge log lines.
-func quoteUntrusted(s string) string {
-	if len(s) <= maxQuoted {
-		return strconv.Quote(s)
-	}
-	cut := maxQuoted
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return strconv.Quote(s[:cut]) + "...(truncated)"
-}
+func quoteUntrusted(s string) string { return jwtpeek.QuoteUntrusted(s) }

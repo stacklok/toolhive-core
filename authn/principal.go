@@ -16,12 +16,35 @@ const (
 	claimSCP   = "scp"
 )
 
-// TrustRef identifies the TrustSet trust that verified a token: its ID, its
-// issuer and the Tag the caller attached to it.
+// AuthMethod identifies how a Principal authenticated.
+type AuthMethod string
+
+const (
+	// MethodUnknown is the zero value for a Principal not returned by a verifier.
+	MethodUnknown AuthMethod = ""
+	// MethodBearerJWT identifies a Bearer JWT verified by Validator or TrustSet.
+	MethodBearerJWT AuthMethod = "bearer_jwt"
+	// MethodSPIFFEJWT identifies a verified SPIFFE JWT-SVID.
+	MethodSPIFFEJWT AuthMethod = "spiffe_jwt"
+	// MethodSPIFFEX509 identifies a verified SPIFFE X.509-SVID peer certificate chain.
+	MethodSPIFFEX509 AuthMethod = "spiffe_x509"
+)
+
+// Method returns the authentication method recorded by the verifier. A zero,
+// literal, or freshly JSON-decoded Principal reports [MethodUnknown]. JSON
+// decoding into a reused Principal does not clear its method; decode into a
+// fresh Principal or reset it to Principal{} first to avoid stale provenance.
+func (p Principal) Method() AuthMethod { return p.method }
+
+// TrustRef identifies the trust that verified a credential.
 type TrustRef struct {
 	ID     string
 	Issuer string
-	// Tag is Trust.Tag, returned unchanged.
+	// TrustDomain is the SPIFFE trust domain, separate from the caller's trust ID.
+	// It is omitted from JSON when empty so non-SPIFFE output keeps its
+	// existing shape; the other fields deliberately have no tags.
+	TrustDomain string `json:",omitzero"`
+	// Tag is the caller's trust tag, returned unchanged.
 	Tag any
 }
 

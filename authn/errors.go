@@ -149,9 +149,11 @@ const (
 	// operator hunting the wrong fault. The specific cause is in the log-only
 	// detail, never on the wire.
 	ReasonKeyUnsupported Reason = "key_unsupported"
-	// ReasonKeysStale indicates cached key material is older than the
-	// configured Config.MaxJWKSStaleness and a fresh fetch did not succeed, so
-	// it is no longer trusted; paired with CodeUnavailable.
+	// ReasonKeysStale indicates previously available key material is no longer
+	// trusted under the applicable freshness policy; paired with
+	// CodeUnavailable. For fetched JWKS, the cached keys are older than
+	// Config.MaxJWKSStaleness and a fresh fetch did not succeed. A KeyProvider
+	// may also report it under its own freshness policy.
 	//
 	// It is distinct from ReasonKeysUnavailable on purpose: keys_unavailable
 	// means the verifier never had usable key material, while keys_stale means
@@ -183,6 +185,9 @@ const (
 	// ReasonUnknownIssuer indicates a TrustSet has no trust for the token's
 	// `iss` claim, or the token carries no string `iss`. No key was tried.
 	ReasonUnknownIssuer Reason = "unknown_issuer"
+	// ReasonUnknownTrustDomain indicates that a SPIFFE verifier did not claim
+	// the credential's trust domain. No key was tried; another verifier may try it.
+	ReasonUnknownTrustDomain Reason = "unknown_trust_domain"
 	// ReasonTrustStale indicates the TrustSet trust for the token's issuer is
 	// past its NotAfter; paired with CodeUnavailable.
 	ReasonTrustStale Reason = "trust_stale"
