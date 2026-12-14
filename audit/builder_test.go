@@ -233,27 +233,43 @@ func TestNewEvent_NoActorIsErrorAndCounted(t *testing.T) {
 	}
 }
 
-func TestNewEvent_AnonymousOnlyDenied(t *testing.T) {
+func TestNewEvent_AnonymousOutcomes(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
+		name    string
 		outcome string
+		open    bool
 		wantErr bool
 	}{
-		{outcome: OutcomeDenied},
-		{outcome: OutcomeError},
-		{outcome: OutcomeSuccess, wantErr: true},
-		{outcome: OutcomeFailure, wantErr: true},
+		{name: "denied", outcome: OutcomeDenied},
+		{name: "error", outcome: OutcomeError},
+		{name: "success without the open endpoint mark", outcome: OutcomeSuccess, wantErr: true},
+		{name: "failure", outcome: OutcomeFailure, wantErr: true},
+		{name: "success on an open endpoint", outcome: OutcomeSuccess, open: true},
+		{name: "denied on an open endpoint", outcome: OutcomeDenied, open: true},
+		{name: "error on an open endpoint", outcome: OutcomeError, open: true},
+		{name: "failure on an open endpoint", outcome: OutcomeFailure, open: true, wantErr: true},
 	}
 	for _, tt := range tests {
-		t.Run(tt.outcome, func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			b, counts := newTestBuilder(t)
 			ctx := ContextWithActor(context.Background(), NewAnonymousActor())
-			events, err := b.NewEvent(ctx, "auth.token.verify", testTarget, tt.outcome, WithReason("invalid_token"))
+			opts := []EventOption{WithReason("invalid_token")}
+			if tt.open {
+				opts = append(opts, WithOpenEndpoint())
+			}
+			events, err := b.NewEvent(ctx, "auth.token.verify", testTarget, tt.outcome, opts...)
 			if !tt.wantErr {
 				require.NoError(t, err)
 				require.Len(t, events, 1)
+				assert.Equal(t, tt.outcome, events[0].Outcome)
+				open, present := events[0].Metadata.Extra[MetadataExtraKeyOpenEndpoint]
+				assert.Equal(t, tt.open, present, "the mark is written only with WithOpenEndpoint")
+				if tt.open {
+					assert.Equal(t, true, open)
+				}
 				assert.Empty(t, counts())
 				return
 			}
@@ -870,6 +886,7 @@ func TestNewEvent_ExtraOutcomes(t *testing.T) {
 		name    string
 		ctx     context.Context
 		outcome string
+		opts    []EventOption
 		wantErr error
 	}{
 		{name: "declared extra outcome", ctx: userCtx(), outcome: outcomeUnknown},
@@ -878,11 +895,14 @@ func TestNewEvent_ExtraOutcomes(t *testing.T) {
 		{name: "anonymous still denied or error",
 			ctx: ContextWithActor(context.Background(), NewAnonymousActor()), outcome: outcomeUnknown,
 			wantErr: ErrAnonymousInvalidOutcome},
+		{name: "anonymous on an open endpoint still not an extra outcome",
+			ctx: ContextWithActor(context.Background(), NewAnonymousActor()), outcome: outcomeUnknown,
+			opts: []EventOption{WithOpenEndpoint()}, wantErr: ErrAnonymousInvalidOutcome},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			events, err := b.NewEvent(tt.ctx, testType, testTarget, tt.outcome)
+			events, err := b.NewEvent(tt.ctx, testType, testTarget, tt.outcome, tt.opts...)
 			if tt.wantErr != nil {
 				require.ErrorIs(t, err, tt.wantErr)
 				assert.Nil(t, events)
@@ -1054,5 +1074,61 @@ func TestNewEvent_TargetExtra(t *testing.T) {
 			}
 		}
 		assert.Equal(t, maxDropRecords+1, dropped, "four individual drops and one summary")
+	})
+}
+
+func TestNewEvent_OpenEndpointMark(t *testing.T) {
+	t.Parallel()
+
+	anonCtx := ContextWithRequestID(ContextWithActor(context.Background(), NewAnonymousActor()), "req-1")
+	members := MembersChange("members", ids("add", 3000, 36), nil)
+	tests := []struct {
+		name      string
+		ctx       context.Context
+		outcome   string
+		opts      []EventOption
+		wantMark  bool
+		wantSplit bool
+	}{
+		{name: "anonymous success on an open endpoint", ctx: anonCtx, outcome: OutcomeSuccess,
+			opts: []EventOption{WithOpenEndpoint()}, wantMark: true},
+		{name: "every event of a split set carries the mark", ctx: anonCtx, outcome: OutcomeSuccess,
+			opts: []EventOption{WithOpenEndpoint(), WithChanges(members)}, wantMark: true, wantSplit: true},
+		{name: "a verified actor on an open endpoint", ctx: userCtx(), outcome: OutcomeSuccess,
+			opts: []EventOption{WithOpenEndpoint()}, wantMark: true},
+		{name: "no mark without the option", ctx: userCtx(), outcome: OutcomeSuccess},
+		{name: "a component key cannot forge the mark", ctx: anonCtx, outcome: OutcomeDenied,
+			opts: []EventOption{WithExtra(map[string]any{MetadataExtraKeyOpenEndpoint: true})}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			b, counts := newTestBuilder(t)
+			events, err := b.NewEvent(tt.ctx, testType, testTarget, tt.outcome, tt.opts...)
+			require.NoError(t, err)
+			assert.Empty(t, counts())
+			if tt.wantSplit {
+				require.Greater(t, len(events), 1, "the set has continuation events")
+			}
+			for i, e := range events {
+				mark, present := e.Metadata.Extra[MetadataExtraKeyOpenEndpoint]
+				assert.Equal(t, tt.wantMark, present, "event %d", i)
+				if tt.wantMark {
+					assert.Equal(t, true, mark, "event %d", i)
+				}
+				assert.Equal(t, tt.wantMark, e.openEndpoint, "event %d", i)
+			}
+			render(t, events)
+		})
+	}
+
+	t.Run("anonymous success without the mark is refused", func(t *testing.T) {
+		t.Parallel()
+		b, counts := newTestBuilder(t)
+		events, err := b.NewEvent(anonCtx, testType, testTarget, OutcomeSuccess,
+			WithExtra(map[string]any{MetadataExtraKeyOpenEndpoint: true}))
+		require.ErrorIs(t, err, ErrAnonymousInvalidOutcome)
+		assert.Nil(t, events)
+		assert.Equal(t, map[string]int64{eventErrorAnonymousInvalidOutcome: 1}, counts())
 	})
 }

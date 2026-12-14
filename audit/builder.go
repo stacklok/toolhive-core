@@ -70,6 +70,11 @@ const (
 	// The builder never sets it; it is reserved so a component key cannot
 	// claim it.
 	MetadataExtraKeySuppressedByType = "suppressed_by_type"
+	// MetadataExtraKeyOpenEndpoint is true on every event built with
+	// [WithOpenEndpoint]: the action ran on an endpoint that is
+	// unauthenticated by design. It is the mark that lets an anonymous event
+	// have the outcome [OutcomeSuccess].
+	MetadataExtraKeyOpenEndpoint = "open_endpoint"
 )
 
 // reservedExtraKeys are the metadata.extra keys a component cannot set.
@@ -85,6 +90,7 @@ var reservedExtraKeys = map[string]struct{}{
 	MetadataExtraKeyHopOffset:        {},
 	MetadataExtraKeySuppressed:       {},
 	MetadataExtraKeySuppressedByType: {},
+	MetadataExtraKeyOpenEndpoint:     {},
 }
 
 const (
@@ -172,8 +178,10 @@ var (
 	// most [MaxReasonBytes] bytes.
 	ErrInvalidReason = errors.New("audit: reason is not a bounded lower snake case token")
 	// ErrAnonymousInvalidOutcome means an anonymous actor was given an
-	// outcome other than [OutcomeDenied] or [OutcomeError].
-	ErrAnonymousInvalidOutcome = errors.New("audit: anonymous actor outcome must be denied or error")
+	// outcome other than [OutcomeDenied] or [OutcomeError], and other than
+	// [OutcomeSuccess] on an event built with [WithOpenEndpoint].
+	ErrAnonymousInvalidOutcome = errors.New(
+		"audit: anonymous actor outcome must be denied or error, or success on an open endpoint")
 	// ErrTooLarge means an event built with [WithoutSplit] does not fit in
 	// one line of [MaxLineBytes], even with the cuts the builder makes.
 	ErrTooLarge = errors.New("audit: event does not fit in one line and splitting is off")
@@ -239,7 +247,8 @@ type builderConfig struct {
 // [NewEventBuilder] panics on any other value, such as "Unknown", since it
 // is a programming error that would otherwise surface only later, as
 // [ErrInvalidOutcome] from NewEvent. An anonymous actor's outcome is still
-// denied or error. Declare the same outcomes to the audittest checker.
+// denied or error, or success with [WithOpenEndpoint]. Declare the same
+// outcomes to the audittest checker.
 func WithExtraOutcomes(outcomes ...string) BuilderOption {
 	return func(c *builderConfig) {
 		for _, o := range outcomes {
@@ -332,6 +341,7 @@ type eventInput struct {
 	auditID    string
 	occurredAt time.Time
 	noSplit    bool
+	open       bool
 }
 
 // WithActor sets the event's actor, in place of the one in the context. Use
@@ -368,6 +378,24 @@ func WithOccurredAt(t time.Time) EventOption {
 // it where one record must be one event, joined by one audit id.
 func WithoutSplit() EventOption {
 	return func(in *eventInput) { in.noSplit = true }
+}
+
+// WithOpenEndpoint marks the event as recording an action on an endpoint
+// that is unauthenticated by design, such as OAuth dynamic client
+// registration (RFC 7591), and sets metadata.extra.open_endpoint to true on
+// every event the call returns. With the mark, an anonymous actor
+// ([NewAnonymousActor]) may also have the outcome [OutcomeSuccess]; without
+// it, a successful anonymous event is refused with
+// [ErrAnonymousInvalidOutcome], so a request handler cannot record one by
+// accident. Pass it only where the endpoint accepts callers nobody
+// verified.
+//
+// A successful anonymous event is not a refusal: a [RefusalLimiter] writes
+// it straight through and does not count it, so the endpoint bounds its own
+// volume. An anonymous denied or error event is bounded as before, with or
+// without the mark.
+func WithOpenEndpoint() EventOption {
+	return func(in *eventInput) { in.open = true }
 }
 
 // WithReason sets metadata.extra.reason, a bounded lower snake case token
@@ -449,7 +477,8 @@ func WithExtra(extra map[string]any) EventOption {
 // ([ErrNoActor]), the outcome is neither in the closed set nor declared with
 // [WithExtraOutcomes] ([ErrInvalidOutcome]), the reason is not a bounded
 // token ([ErrInvalidReason]), an anonymous actor has an outcome other than
-// denied or error ([ErrAnonymousInvalidOutcome]), or an event built with
+// denied or error, or success with [WithOpenEndpoint]
+// ([ErrAnonymousInvalidOutcome]), or an event built with
 // [WithoutSplit] does not fit in one line ([ErrTooLarge]).
 func (b *EventBuilder) NewEvent(
 	ctx context.Context,
@@ -486,7 +515,7 @@ func (b *EventBuilder) build(
 		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidOutcome, ErrInvalidOutcome)
 	case in.reason != "" && !IsValidReason(in.reason):
 		return nil, Actor{}, b.recordError(ctx, eventErrorInvalidReason, ErrInvalidReason)
-	case actor.kind == PrincipalKindAnonymous && outcome != OutcomeDenied && outcome != OutcomeError:
+	case actor.kind == PrincipalKindAnonymous && !anonymousOutcomeAllowed(outcome, in.open):
 		return nil, Actor{}, b.recordError(ctx, eventErrorAnonymousInvalidOutcome, ErrAnonymousInvalidOutcome)
 	}
 
@@ -496,6 +525,20 @@ func (b *EventBuilder) build(
 		return nil, Actor{}, b.recordError(ctx, eventErrorTooLarge, ErrTooLarge)
 	}
 	return events, actor, nil
+}
+
+// anonymousOutcomeAllowed reports whether an anonymous actor may have
+// outcome: denied or error, or success on an event marked with
+// [WithOpenEndpoint].
+func anonymousOutcomeAllowed(outcome string, openEndpoint bool) bool {
+	switch outcome {
+	case OutcomeDenied, OutcomeError:
+		return true
+	case OutcomeSuccess:
+		return openEndpoint
+	default:
+		return false
+	}
 }
 
 func (b *EventBuilder) validOutcome(outcome string) bool {

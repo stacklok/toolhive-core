@@ -81,7 +81,7 @@ type refusalKey struct {
 // returns with [RefusalLimiter.LogEvents]. Only the call site knows that the
 // action did not run, so a limiter never infers a refusal from the outcome:
 // an event built with [EventBuilder.NewEvent] is never limited, unless its
-// actor is anonymous.
+// actor is anonymous and it is not a success built with [WithOpenEndpoint].
 //
 // A refusal's outcome is always [OutcomeDenied]. Set the reason with
 // [WithReason]: the limiter keys an authenticated refusal by its actor's
@@ -260,11 +260,14 @@ func NewRefusalLimiter(logger *slog.Logger, component string, opts ...RefusalLim
 // limiter suppresses them.
 //
 // Events built with NewEvent whose actor is not anonymous are written every
-// time, whatever their outcome, unchanged. Every other set is a refusal: it
-// is counted on the [RefusalsMetricName] counter and written only within the
-// limiter's bounds. A refusal event whose source is not [SourceTypeLocal] is
-// written with the limiter's local source instead; the caller's events are
-// not modified. After [RefusalLimiter.Close], no refusal is written.
+// time, whatever their outcome, unchanged, and so are anonymous events built
+// with NewEvent, [WithOpenEndpoint] and the outcome [OutcomeSuccess], which
+// record an action that ran rather than a refusal. Every other set is a
+// refusal: it is counted on the [RefusalsMetricName] counter and written only
+// within the limiter's bounds. A refusal event whose source is not
+// [SourceTypeLocal] is written with the limiter's local source instead; the
+// caller's events are not modified. After [RefusalLimiter.Close], no refusal
+// is written.
 //
 // The limiter decides under its lock and writes after releasing it, so a
 // slow logger does not hold up refusals the limiter suppresses.
@@ -274,7 +277,8 @@ func (l *RefusalLimiter) LogEvents(ctx context.Context, events []*AuditEvent) {
 	}
 	first := events[0] //nolint:gosec // G602 false positive - len(events) > 0 checked above
 	anonymous := first.Subjects[SubjectKeyPrincipalKind] == string(PrincipalKindAnonymous)
-	if first.refusal == nil && !anonymous {
+	openSuccess := first.openEndpoint && first.Outcome == OutcomeSuccess
+	if first.refusal == nil && (!anonymous || openSuccess) {
 		LogEvents(ctx, l.logger, events)
 		return
 	}

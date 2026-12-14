@@ -153,6 +153,27 @@ func TestConformance_EachRule(t *testing.T) {
 			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
 			delete(subjects(m), "user_id")
 		}), want: audittest.CheckAnonymousOutcome},
+		{name: "anonymous success on an open endpoint", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
+			delete(subjects(m), "user_id")
+			extra(m)["open_endpoint"] = true
+		})},
+		{name: "anonymous success with a false open endpoint mark", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
+			delete(subjects(m), "user_id")
+			extra(m)["open_endpoint"] = false
+		}), want: audittest.CheckAnonymousOutcome},
+		{name: "anonymous success with a string open endpoint mark", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
+			delete(subjects(m), "user_id")
+			extra(m)["open_endpoint"] = "true"
+		}), want: audittest.CheckAnonymousOutcome},
+		{name: "anonymous failure on an open endpoint", line: mutate(t, base, func(m map[string]any) {
+			subjects(m)["principal_kind"] = string(audit.PrincipalKindAnonymous)
+			delete(subjects(m), "user_id")
+			extra(m)["open_endpoint"] = true
+			m["outcome"] = audit.OutcomeFailure
+		}), want: audittest.CheckAnonymousOutcome},
 		{name: "secret in a value", line: mutate(t, base, func(m map[string]any) {
 			m["target"].(map[string]any)["name"] = "token=" + secret
 		}), want: audittest.CheckSecret},
@@ -401,6 +422,7 @@ func TestConformance_BuilderOutputConforms(t *testing.T) {
 		name    string
 		actor   audit.Actor
 		outcome string
+		opts    []audit.EventOption
 	}{
 		{name: "user", actor: audit.NewUserActor("u-1", "https://issuer.example.com"), outcome: audit.OutcomeSuccess},
 		{name: "service account", actor: audit.NewServiceAccountActor("sa-1"), outcome: audit.OutcomeFailure},
@@ -409,6 +431,8 @@ func TestConformance_BuilderOutputConforms(t *testing.T) {
 		{name: "system", actor: audit.NewSystemActor("jobs.cleanup"), outcome: audit.OutcomeSuccess},
 		{name: "anonymous denied", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeDenied},
 		{name: "anonymous error", actor: audit.NewAnonymousActor(), outcome: audit.OutcomeError},
+		{name: "anonymous success on an open endpoint", actor: audit.NewAnonymousActor(),
+			outcome: audit.OutcomeSuccess, opts: []audit.EventOption{audit.WithOpenEndpoint()}},
 		{name: "control characters in every actor field", actor: everyField(escaped), outcome: audit.OutcomeSuccess},
 		{name: "invalid utf-8 in every actor field", actor: everyField(invalid), outcome: audit.OutcomeSuccess},
 	}
@@ -416,11 +440,11 @@ func TestConformance_BuilderOutputConforms(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := audit.ContextWithRequestID(audit.ContextWithActor(context.Background(), tt.actor), "req-1")
-			out := logged(ctx, t, "provisioning.user.update", tt.outcome,
+			out := logged(ctx, t, "provisioning.user.update", tt.outcome, append([]audit.EventOption{
 				audit.WithChanges(audit.SecretFieldChange("token"), audit.MembersChange("groups", added, nil)),
 				audit.WithDelegation(&audit.DelegationChain{Chain: hops}),
-				audit.WithPayload(json.RawMessage(`"`+strings.Repeat("p", 20000)+`"`)),
-			)
+				audit.WithPayload(json.RawMessage(`"` + strings.Repeat("p", 20000) + `"`)),
+			}, tt.opts...)...)
 			require.Greater(t, bytes.Count(out, []byte("\n")), 1, "the output has continuation events")
 			assert.Contains(t, string(out), `"delegation"`)
 
@@ -471,4 +495,54 @@ func (r *recorder) Error(args ...any) {
 
 func (r *recorder) Errorf(format string, args ...any) {
 	r.errors = append(r.errors, fmt.Sprintf(format, args...))
+}
+
+// TestConformance_AnonymousOpenEndpoint checks the open endpoint mark end to
+// end: an anonymous success the builder marks passes, an anonymous success
+// with the mark removed fails, and anonymous denied and error events pass
+// with or without the mark.
+func TestConformance_AnonymousOpenEndpoint(t *testing.T) {
+	t.Parallel()
+
+	ctx := audit.ContextWithActor(context.Background(), audit.NewAnonymousActor(
+		audit.WithActorClientInfo("example-client", "1.0")))
+	ctx = audit.ContextWithRequestID(ctx, "req-1")
+	const registerType = "auth.client.register"
+	checker := audittest.NewChecker()
+
+	tests := []struct {
+		name    string
+		outcome string
+		open    bool
+		// unmark removes the mark from the logged line.
+		unmark  bool
+		wantErr bool
+	}{
+		{name: "marked success", outcome: audit.OutcomeSuccess, open: true},
+		{name: "marked success with the mark removed", outcome: audit.OutcomeSuccess, open: true, unmark: true,
+			wantErr: true},
+		{name: "unmarked denied", outcome: audit.OutcomeDenied},
+		{name: "marked denied", outcome: audit.OutcomeDenied, open: true},
+		{name: "unmarked error", outcome: audit.OutcomeError},
+		{name: "marked error", outcome: audit.OutcomeError, open: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			var opts []audit.EventOption
+			if tt.open {
+				opts = append(opts, audit.WithOpenEndpoint())
+			}
+			out := logged(ctx, t, registerType, tt.outcome, opts...)
+			if tt.unmark {
+				out = mutate(t, out, func(m map[string]any) { delete(extra(m), audit.MetadataExtraKeyOpenEndpoint) })
+			}
+			err := checker.CheckOutput(out)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			assert.Equal(t, []string{audittest.CheckAnonymousOutcome}, checks(err))
+		})
+	}
 }

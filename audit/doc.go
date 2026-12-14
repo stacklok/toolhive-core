@@ -180,9 +180,15 @@ subjects keys, plus any optional field set with an [ActorOption]:
   - [NewSystemActor]: principal_kind, user_id (the fixed name of the
     runnable). Only work that no caller started, such as a boot-time job,
     builds one.
-  - [NewAnonymousActor]: principal_kind and never user_id. Only an
-    authentication refusal builds one, so its outcome is denied, or error when
-    the service failed before it could verify the caller.
+  - [NewAnonymousActor]: principal_kind and never user_id. It stands for a
+    caller nobody verified, in one of two cases. An authentication refusal
+    builds one, with the outcome denied, or error when the service failed
+    before it could verify the caller. The handler of an endpoint that is
+    unauthenticated by design, such as OAuth dynamic client registration,
+    builds one for an action that succeeded, and marks the event with
+    [WithOpenEndpoint], which writes metadata.extra.open_endpoint; only an
+    event with that mark may pair the anonymous actor with the outcome
+    success.
 
 A [SubjectEnricher], set with [WithSubjectEnricher], adds component keys to
 the subjects. It can never set an actor key: any it returns is dropped, so an
@@ -252,8 +258,11 @@ when:
     most 64 bytes ([ErrInvalidReason], reason invalid_reason). A reason is a
     bounded token such as "not_found", never free text, an error message or
     a value the caller controls;
-  - an anonymous actor has an outcome other than denied or error
-    ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome);
+  - an anonymous actor has an outcome other than denied or error, or than
+    success on an event built with [WithOpenEndpoint]
+    ([ErrAnonymousInvalidOutcome], reason anonymous_invalid_outcome). The
+    mark keeps a request handler from recording a successful anonymous
+    action by accident;
   - the event was built with [WithoutSplit] and does not fit in one line
     ([ErrTooLarge], reason too_large).
 
@@ -398,8 +407,11 @@ The package-level [LogEvents] applies no limit and counts nothing, so a
 refusal or an anonymous event written with it is not bounded.
 
 [RefusalLimiter.LogEvents] writes an event built with [EventBuilder.NewEvent]
-straight through, every time, unless its actor is anonymous. It bounds the
-rest as follows, and each rule has a reason:
+straight through, every time, unless its actor is anonymous. An anonymous
+event built with NewEvent, [WithOpenEndpoint] and the outcome success is
+written straight through too, and not counted: it records an action that
+ran, not a refusal, and the open endpoint bounds its own volume. It bounds
+the rest as follows, and each rule has a reason:
 
   - An authenticated refusal is keyed by its actor's principal kind, issuer
     and user id, its type, its reason, and its target's type and id. The
@@ -414,12 +426,13 @@ rest as follows, and each rule has a reason:
     request, so it has no request id. An authenticated actor has no other
     cap: it is accountable, so every target it was refused on appears in the
     trail.
-  - Every event with an anonymous actor shares one budget of
+  - Every other event with an anonymous actor shares one budget of
     [AnonymousRefusalBudget] lines, 100, per window, whether it is a refusal
-    (denied) or a failure before the caller could be verified (error). The
-    window opens at the first anonymous event. The first 99 lines are
-    written, and one slot is kept for the overflow summary, which is written
-    at the window's close if any event was suppressed. Its type is
+    (denied) or a failure before the caller could be verified (error), with
+    or without the open endpoint mark. The window opens at the first
+    anonymous event. The first 99 lines are written, and one slot is kept
+    for the overflow summary, which is written at the window's close if any
+    event was suppressed. Its type is
     [RefusalOverflowEventType], its actor is anonymous with no issuer, its
     outcome is denied, metadata.extra.suppressed holds the total and
     metadata.extra.suppressed_by_type the count per event type, which sum to
