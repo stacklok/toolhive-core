@@ -11,6 +11,8 @@
 // maintain snapshots from a database or directory can implement the one-method
 // interface directly. Verifiers do not run background goroutines; the host or
 // source is responsible for refreshing trust data and managing its lifecycle.
+// FileBundle is a ready-made BundleSource that loads a bundle from a file and
+// reloads it in a background goroutine; it must be closed with Close.
 //
 // Principal.Trust.Tag is a host-binding hook: it carries the configured
 // Trust.Tag unchanged so consumers can bind the verified identity to their
