@@ -5,6 +5,7 @@ package authn
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
@@ -27,6 +28,10 @@ const (
 	// DoS amplifier: every request tries every key). Excess candidates are
 	// truncated, never an error.
 	maxKeyCandidates = 8
+
+	// maxFallbackKeyCandidates bounds how many eligible keys unknown-kid
+	// fallback may try; excess candidates refuse fallback instead of truncating.
+	maxFallbackKeyCandidates = 16
 
 	// refreshFloor is the minimum interval between unknown-kid recovery
 	// refreshes. A second concurrent caller blocks on refreshMu, then sees a
@@ -726,47 +731,52 @@ func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error
 				v.jwksURL, v.staleness().Round(time.Second), v.cfg.MaxJWKSStaleness)}
 	}
 
-	keys, err := v.lookupCandidates(ctx, kid, alg, "")
+	set, keys, err := v.lookupCandidates(ctx, kid, alg, "")
 	if err != nil {
 		return nil, err
 	}
-	if len(keys) == 0 && kid != "" {
-		// H1 unknown-kid recovery: one serialized refresh, then re-resolve.
-		// The negative cache suppresses a refresh for a kid we have already
-		// failed within the TTL.
-		if v.knownBadKID(kid) {
-			return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-				err: fmt.Errorf("kid %q not in JWKS (negative cache)", kid)}
-		}
-		// refreshOnce reports whether a fetch was actually attempted. When
-		// it skipped the fetch (inside refreshFloor), refreshed is false and
-		// the kid must NOT be negative-cached below: no fetch happened, so
-		// the kid may have been rotated in since the last refresh and simply
-		// not yet visible. Negative-caching here would blackhole a
-		// legitimately rotated kid for negativeCacheTTL.
+	if len(keys) > 0 || kid == "" {
+		return verificationKeySet(keys), nil
+	}
+	return v.resolveUnknownKID(ctx, set, kid, alg)
+}
+
+// resolveUnknownKID handles an exact-kid JWKS miss: rate-limited refresh,
+// negative-cache bookkeeping, and optional bounded fallback on the same set.
+func (v *Validator) resolveUnknownKID(ctx context.Context, set jwk.Set, kid, alg string) (any, error) {
+	if !v.knownBadKID(kid) {
 		refreshed, refreshErr := v.refreshOnce()
 		if refreshErr != nil {
 			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-				err: fmt.Errorf("JWKS refresh for unknown kid %q failed: %w", kid, refreshErr)}
+				err: fmt.Errorf("JWKS refresh for unknown kid %s failed: %w", quoteUntrusted(kid), refreshErr)}
 		}
-		keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
+		var keys []crypto.PublicKey
+		var err error
+		set, keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
 		if err != nil {
 			return nil, err
 		}
-		if len(keys) == 0 {
-			// Only record the kid as bad when a fetch actually happened. If
-			// refreshOnce skipped the fetch (inside refreshFloor), proceed to
-			// the unknown-kid error WITHOUT recording, so a later Validate
-			// past the floor can still recover a rotated key.
-			if refreshed {
-				v.recordBadKID(kid)
-			}
-			return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-				err: fmt.Errorf("kid %q not in JWKS", kid)}
+		if len(keys) > 0 {
+			return verificationKeySet(keys), nil
 		}
+		// Only cache an exact miss after an actual fetch, not after the
+		// refresh floor suppressed it. The cache does not track signatures.
+		if refreshed {
+			v.recordBadKID(kid)
+		}
+	} else if !v.cfg.UnknownKIDFallback {
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("kid %s not in JWKS (negative cache)", quoteUntrusted(kid))}
 	}
 
-	return exportCandidates(keys, alg)
+	if !v.cfg.UnknownKIDFallback {
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("kid %s not in JWKS", quoteUntrusted(kid))}
+	}
+	// Use the same snapshot that missed the exact kid. A background refresh
+	// must not introduce an exact match between lookup and fallback.
+	keys, why := candidateKeys(set, "", alg, maxFallbackKeyCandidates+1)
+	return fallbackKeySet(kid, keys, why)
 }
 
 // providerKeySet resolves candidates from the configured KeyProvider.
@@ -775,16 +785,19 @@ func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error
 // also true on a miss when there is no JWKS to fall back to. A false handled
 // with a nil error means "provider missed, try the JWKS".
 func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, bool, error) {
-	local, why, err := v.keysFromProvider(ctx, kid, alg)
+	provided, err := v.keysFromProvider(ctx)
 	if err != nil {
 		return nil, true, err
 	}
+	var local []crypto.PublicKey
+	var why keyRejection
+	if v.cfg.UnknownKIDFallback && kid != "" {
+		local, why = selectProviderCandidates(provided, kid, alg, maxKeyCandidates, true)
+	} else {
+		local, why = providerCandidates(provided, kid, alg)
+	}
 	if len(local) > 0 {
-		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(local))}
-		for _, k := range local {
-			set.Keys = append(set.Keys, k)
-		}
-		return set, true, nil
+		return verificationKeySet(local), true, nil
 	}
 	// The provider offered a key for this kid but it is unusable — a weak
 	// modulus, a declared alg that disagrees, a malformed key. That is permanent
@@ -794,14 +807,45 @@ func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, b
 		return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
 			err: fmt.Errorf("key provider offered no usable key for alg %q: %s", alg, why)}
 	}
-	// Provider miss. When there is no JWKS to fall back to (an embedded issuer
-	// with no reachable endpoint), report the kid as unknown rather than falling
-	// through to a cache that was never populated.
-	if v.jwksCache == nil {
-		return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-			err: fmt.Errorf("kid %q not offered by the key provider and no JWKS is configured", kid)}
+	// Provider miss. When there is no JWKS to fall back to (ProviderOnly, or an
+	// embedded issuer with no reachable endpoint), settle the miss here.
+	if v.jwksCache != nil {
+		return nil, false, nil
 	}
-	return nil, false, nil
+	if kid != "" && v.cfg.UnknownKIDFallback {
+		local, why = selectProviderCandidates(provided, "", alg, maxFallbackKeyCandidates+1, false)
+		set, err := fallbackKeySet(kid, local, why)
+		return set, true, err
+	}
+	return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+		err: fmt.Errorf("kid %s not offered by the key provider and no JWKS is configured", quoteUntrusted(kid))}
+}
+
+// fallbackKeySet refuses an overflow before any keys reach the verifier. Both
+// selectors stop at the first eligible key beyond the cap.
+func fallbackKeySet(kid string, keys []crypto.PublicKey, why keyRejection) (any, error) {
+	switch {
+	case len(keys) > maxFallbackKeyCandidates:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("fallback for unknown kid %s exceeds the limit of %d eligible keys",
+				quoteUntrusted(kid), maxFallbackKeyCandidates)}
+	case len(keys) > 0:
+		return verificationKeySet(keys), nil
+	case why != rejectNone:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("no eligible fallback key for unknown kid %s: %s", quoteUntrusted(kid), why)}
+	default:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("no eligible fallback key for unknown kid %s", quoteUntrusted(kid))}
+	}
+}
+
+func verificationKeySet(keys []crypto.PublicKey) jwt.VerificationKeySet {
+	set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
+	for _, key := range keys {
+		set.Keys = append(set.Keys, key)
+	}
+	return set
 }
 
 // lookupCandidates reads the cached JWKS and resolves eligible candidates,
@@ -816,25 +860,25 @@ func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, b
 //
 // stage is appended to the detail message ("" or " after refresh") so the two
 // call sites stay distinguishable in a log.
-func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string) ([]jwk.Key, error) {
+func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string) (jwk.Set, []crypto.PublicKey, error) {
 	set, err := v.lookupJWKS(ctx)
 	if err != nil {
 		// "Registered but first fetch pending" is reported distinctly; any
 		// other lookup failure also means key material is unreachable.
 		if errors.Is(err, httprc.ErrNotReady()) {
-			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+			return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 				err: fmt.Errorf("JWKS fetch pending for %s: %w", v.jwksURL, err)}
 		}
-		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: fmt.Errorf("JWKS unavailable for %s%s: %w", v.jwksURL, stage, err)}
 	}
 
-	keys, why := candidateKeys(set, kid, alg)
+	keys, why := candidateKeys(set, kid, alg, maxKeyCandidates)
 	if len(keys) == 0 && why != rejectNone {
-		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
+		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
 			err: fmt.Errorf("no usable key for alg %q%s: %s", alg, stage, why)}
 	}
-	return keys, nil
+	return set, keys, nil
 }
 
 // lookupJWKS reads the cached JWKS. The jwkfetch cache type-asserts the
@@ -866,10 +910,12 @@ func (v *Validator) recoverClosed(err *error) {
 	}
 }
 
-// candidateKeys filters the JWKS set down to the keys eligible to verify a
-// token with the given kid/alg, bounded to maxKeyCandidates.
-func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
-	var out []jwk.Key
+// candidateKeys selects up to limit eligible keys matching kid (or all
+// eligible keys when kid is empty). A fallback scan passes
+// maxFallbackKeyCandidates+1 as limit to detect overflow without exporting
+// further keys.
+func candidateKeys(set jwk.Set, kid, alg string, limit int) ([]crypto.PublicKey, keyRejection) {
+	var out []crypto.PublicKey
 	// why records the cause for a key that MATCHED the kid filter but was then
 	// found ineligible. It is what lets verificationKeys distinguish "no key
 	// carries that kid" from "the key is here and unusable"; the first cause wins,
@@ -887,16 +933,17 @@ func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
 				continue
 			}
 		}
-		if r := keyEligible(key, alg); r != rejectNone {
+		raw, r := keyEligible(key, alg)
+		if r != rejectNone {
 			if why == rejectNone {
 				why = r
 			}
 			continue
 		}
-		out = append(out, key)
-	}
-	if len(out) > maxKeyCandidates {
-		out = out[:maxKeyCandidates]
+		out = append(out, raw)
+		if len(out) == limit {
+			break
+		}
 	}
 	if len(out) > 0 {
 		// Something is usable, so any rejection along the way is not a failure.
@@ -905,40 +952,37 @@ func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
 	return out, why
 }
 
-// keyEligible applies the candidate filters: use/key_ops/alg eligibility plus
-// the kty-vs-alg backstop.
-func keyEligible(key jwk.Key, alg string) keyRejection {
+// keyEligible applies JWK metadata filters before exporting the public key
+// once, then checks the exported key's type, curve and strength.
+func keyEligible(key jwk.Key, alg string) (crypto.PublicKey, keyRejection) {
 	// use, when present, must be exactly "sig" (RFC 7517 §4.2 makes use
 	// optional, but a present value that isn't sig — "enc" or anything else —
 	// means the key was not published for verification). An absent use passes.
 	if use, hasUse := key.KeyUsage(); hasUse && use != string(jwk.ForSignature) {
-		return rejectKeyUse
+		return nil, rejectKeyUse
 	}
 	// key_ops, when present, must contain "verify" (RFC 7517 §4.3).
-	if ops, hasOps := key.KeyOps(); hasOps {
-		verify := false
-		for _, op := range ops {
-			if op == jwk.KeyOpVerify {
-				verify = true
-				break
-			}
-		}
-		if !verify {
-			return rejectKeyOps
-		}
+	if ops, hasOps := key.KeyOps(); hasOps && !slices.Contains(ops, jwk.KeyOpVerify) {
+		return nil, rejectKeyOps
 	}
 	// A JWK that declares alg must match the token's alg (RFC 8725 §3.9).
 	if keyAlg, hasAlg := key.Algorithm(); hasAlg && keyAlg.String() != alg {
-		return rejectDeclaredAlg
+		return nil, rejectDeclaredAlg
 	}
-	// Key-type backstop for JWKs that omit alg: the kty (and for EC the
-	// curve) must be consistent with the token's alg. Without this an EC key
-	// can be handed to an RS256 verify path.
-	return keyTypeMatchesAlg(key, alg)
+	if why := keyTypeMatchesAlg(key, alg); why != rejectNone {
+		return nil, why
+	}
+	raw, err := exportKey(key, alg)
+	if err != nil {
+		return nil, rejectExport
+	}
+	if why := providerKeyTypeMatchesAlg(raw, alg); why != rejectNone {
+		return nil, why
+	}
+	return raw, rejectNone
 }
 
-// keyTypeMatchesAlg enforces kty/curve consistency with the token alg, reporting
-// the rejection cause so an empty candidate set stays diagnosable.
+// keyTypeMatchesAlg checks JWK type and curve metadata before export.
 func keyTypeMatchesAlg(key jwk.Key, alg string) keyRejection {
 	switch {
 	case alg == algEdDSA:
@@ -947,74 +991,42 @@ func keyTypeMatchesAlg(key jwk.Key, alg string) keyRejection {
 		if key.KeyType().String() != "RSA" {
 			return rejectKeyType
 		}
-		// Export to reach the modulus: the strength floor cannot be checked from
-		// the JWK's metadata alone.
-		raw, err := jwk.Export[*rsa.PublicKey](key)
-		if err != nil {
-			return rejectExport
-		}
-		// A successful Export should always populate N; this guard is
-		// defence-in-depth against a nil-pointer panic on BitLen, not a known
-		// reachable path.
-		if raw.N == nil {
-			return rejectExport
-		}
-		if raw.N.BitLen() < minRSAKeyBits {
-			return rejectWeakRSA
-		}
 		return rejectNone
 	case strings.HasPrefix(alg, "ES"):
 		if key.KeyType().String() != "EC" {
 			return rejectKeyType
 		}
-		raw, err := jwk.Export[*ecdsa.PublicKey](key)
-		if err != nil {
+		ec, ok := key.(jwk.ECDSAPublicKey)
+		if !ok {
 			return rejectExport
 		}
-		// The Curve nil-check must precede Params(): the promoted raw.Params()
-		// IS raw.Curve.Params(), so it panics on a nil Curve just the same.
-		if raw.Curve == nil {
-			return rejectExport
-		}
-		params := raw.Params()
-		if params == nil {
-			return rejectExport
-		}
-		if !curveMatchesAlg(params.Name, alg) {
+		if crv, has := ec.Crv(); !has || !curveMatchesAlg(crv.String(), alg) {
 			return rejectCurve
 		}
 		return rejectNone
 	default:
-		// Unreachable via Validate: the alg gate rejects any alg off the
-		// configured allowlist before a keyfunc runs, and every alg it can
-		// admit has a case above.
+		// Unreachable via Validate: the alg gate runs before key selection.
 		return rejectKeyType
 	}
 }
 
-// ed25519KeyEligible accepts only an OKP key on Ed25519: Ed448 and the X*
-// curves are refused by curve, before any export.
+// ed25519KeyEligible checks only OKP metadata; export and size checks follow
+// in keyEligible.
 func ed25519KeyEligible(key jwk.Key) keyRejection {
 	if key.KeyType().String() != "OKP" {
 		return rejectKeyType
 	}
 	okp, ok := key.(jwk.OKPPublicKey)
 	if !ok {
-		return rejectKeyType
+		return rejectExport
 	}
 	if crv, has := okp.Crv(); !has || crv != jwa.Ed25519() {
 		return rejectCurve
 	}
-	raw, err := jwk.Export[ed25519.PublicKey](key)
-	if err != nil || len(raw) != ed25519.PublicKeySize {
-		return rejectExport
-	}
 	return rejectNone
 }
 
-// curveMatchesAlg maps the ES* alg to its required NIST curve. It is only
-// called with ES* algs (keyTypeMatchesAlg dispatches on the alg), so
-// the default branch is defensive, not reachable from Validate.
+// curveMatchesAlg maps the ES* alg to its required NIST curve.
 func curveMatchesAlg(curveName, alg string) bool {
 	switch alg {
 	case "ES256":
@@ -1026,21 +1038,6 @@ func curveMatchesAlg(curveName, alg string) bool {
 	default:
 		return false
 	}
-}
-
-// exportCandidates converts eligible JWKs to raw crypto keys for golang-jwt,
-// returning a VerificationKeySet so golang-jwt iterates the candidates.
-func exportCandidates(keys []jwk.Key, alg string) (any, error) {
-	set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
-	for _, key := range keys {
-		raw, err := exportKey(key, alg)
-		if err != nil {
-			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-				err: fmt.Errorf("failed to export JWK to crypto key: %w", err)}
-		}
-		set.Keys = append(set.Keys, raw)
-	}
-	return set, nil
 }
 
 // exportKey converts a single JWK to the *rsa.PublicKey, *ecdsa.PublicKey or
@@ -1081,7 +1078,8 @@ func exportKey(key jwk.Key, alg string) (any, error) {
 // refreshFloor the fetch is skipped and refreshed is false, so a caller can
 // avoid negative-caching a kid when no fetch actually happened (the kid may
 // have been rotated in but not yet visible because the floor suppressed the
-// fetch).
+// fetch). A skipped fetch still reports the last fetch's error so coalesced
+// callers see the same outage instead of falling through on stale keys.
 //
 // The refresh runs on a context derived from the validator's lifetime context
 // (v.ctx) with a bounded timeout, NOT the per-request context: the refresh
@@ -1091,7 +1089,7 @@ func (v *Validator) refreshOnce() (bool, error) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 	if time.Since(v.lastRefresh) < refreshFloor {
-		return false, nil
+		return false, v.lastRefreshErr
 	}
 	// The refresh outlives the request that triggered it: derive from the
 	// validator's lifetime context, not the per-request ctx.
@@ -1100,6 +1098,7 @@ func (v *Validator) refreshOnce() (bool, error) {
 	err := v.refreshJWKS(refreshCtx)
 	now := time.Now()
 	v.lastRefresh = now
+	v.lastRefreshErr = err
 	if err == nil {
 		v.lastSuccess = now
 	}
@@ -1113,11 +1112,9 @@ func (v *Validator) refreshOnce() (bool, error) {
 // bound safe to enable: this package cannot observe the jwx cache's BACKGROUND
 // refreshes (httprc exposes no last-success accessor), so a purely
 // timestamp-based check would reject perfectly fresh keys whenever the
-// background refresh happened to be the one keeping them current. Fetching
-// ourselves answers the only question that matters — can the issuer be reached
-// right now — and a healthy endpoint therefore never trips the bound. The
-// refreshFloor rate limit still applies, so this costs at most one fetch per
-// floor interval.
+// background refresh happened to be the one keeping them current. The
+// refreshFloor still applies: if it suppresses the fetch and the last observed
+// success is too old, validation refuses the keys.
 func (v *Validator) jwksFresh() bool {
 	if v.cfg.MaxJWKSStaleness <= 0 {
 		return true // bound disabled

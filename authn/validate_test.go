@@ -1075,6 +1075,374 @@ func TestUnknownKidRecovery(t *testing.T) {
 		"a repeat of an already-failed kid within the TTL must not re-fetch")
 }
 
+// TestUnknownKidRefreshFloorPropagatesOutage proves that a failed unknown-kid
+// refresh propagates 503 to subsequent callers within refreshFloor rather than
+// falling through to 401 unknown_kid.
+func TestUnknownKidRefreshFloorPropagatesOutage(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	js := newJWKSServer(t, good.jwk)
+	v, err := NewValidator(t.Context(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	js.settle(t)
+	baseline := js.hits.Load()
+
+	js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+		js.hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	token := good.mint(t, js.srv.URL, withKid("missing-during-outage"))
+
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	require.Equal(t, baseline+1, js.hits.Load())
+
+	setLastRefresh(v, time.Now())
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	assert.Equal(t, baseline+1, js.hits.Load(), "floor must suppress re-fetch while preserving the 503 outage error")
+}
+
+// TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh proves that a
+// negative-cached kid falls back directly on the cached JWKS without waiting
+// on refreshMu while an uncached kid is blocked in a slow JWKS fetch.
+func TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	js := newJWKSServer(t, good.jwk)
+	cfg := js.configFor()
+	cfg.UnknownKIDFallback = true
+	v, err := NewValidator(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	js.settle(t)
+
+	cached := good.mint(t, cfg.Issuer, withKid("cached"))
+	_, err = v.Validate(t.Context(), cached)
+	require.NoError(t, err)
+	require.True(t, v.knownBadKID("cached"))
+
+	jwksBody, err := json.Marshal(struct {
+		Keys []jwk.Key `json:"keys"`
+	}{Keys: []jwk.Key{good.jwk}})
+	require.NoError(t, err)
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+
+	baseline := js.hits.Load()
+	js.setOverride(func(w http.ResponseWriter, r *http.Request) {
+		js.hits.Add(1)
+		startOnce.Do(func() { close(fetchStarted) })
+		select {
+		case <-releaseFetch:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBody)
+	})
+
+	// Start an uncached unknown-kid refresh that holds refreshMu across the blocked fetch.
+	setLastRefresh(v, time.Time{})
+	otherDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid("other")))
+		otherDone <- err
+	}()
+	<-fetchStarted
+
+	// The cached-miss fallback must verify immediately without waiting on releaseFetch.
+	cachedDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), cached)
+		cachedDone <- err
+	}()
+	select {
+	case err := <-cachedDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cached-miss fallback blocked behind an in-flight JWKS refresh")
+	}
+	assert.Equal(t, baseline+1, js.hits.Load(), "cached misses must not trigger a fetch")
+
+	release()
+	require.NoError(t, <-otherDone)
+}
+
+func TestUnknownKIDFallbackJWKS(t *testing.T) {
+	t.Parallel()
+
+	const (
+		unknown = "missing"
+		goodKID = "fallback-signer"
+		encKID  = "encryption-only"
+	)
+	good := mintRSA(t, goodKID)
+	other := mintRSA(t, "other")
+	enc := mintRSA(t, encKID)
+	require.NoError(t, enc.jwk.Set(jwk.KeyUsageKey, jwk.ForEncryption))
+	declared := mintRSA(t, "declared")
+	require.NoError(t, declared.jwk.Set(jwk.AlgorithmKey, "RS384"))
+	longKID := "missing\r\n\x00" + strings.Repeat("x", 512)
+	tests := []struct {
+		name, kid   string
+		disabled    bool
+		algs        []string
+		rotated     jwk.Key
+		withinFloor bool
+		outage      bool
+		badSig      bool
+		wantReason  Reason
+		wantFetch   int32
+		wantCached  bool
+	}{
+		{name: "default off", kid: unknown, disabled: true, wantReason: ReasonUnknownKID, wantFetch: 1, wantCached: true},
+		{name: "kid-less"},
+		{name: "fallback uses refreshed snapshot", kid: unknown, rotated: good.jwk, wantFetch: 1, wantCached: true},
+		{name: "exact hit after refresh", kid: goodKID, rotated: good.jwk, wantFetch: 1},
+		{name: "ineligible exact hit after refresh", kid: encKID, rotated: enc.jwk, wantReason: ReasonKeyUnsupported, wantFetch: 1},
+		{name: "refresh floor does not cache", kid: unknown, withinFloor: true},
+		{name: "outage fails closed", kid: longKID, outage: true, wantReason: ReasonKeysUnavailable, wantFetch: 1},
+		{name: "exact hit has wrong signature", kid: "other", wantReason: ReasonSignature},
+		{name: "exact hit is encryption key", kid: encKID, wantReason: ReasonKeyUnsupported},
+		{name: "exact hit declares different algorithm", kid: "declared", wantReason: ReasonKeyUnsupported},
+		{name: "algorithm gate", kid: unknown, algs: []string{testAlgES256}, wantReason: ReasonUnsupportedAlg},
+		{name: "fallback signature failure", kid: longKID, badSig: true, wantReason: ReasonSignature, wantFetch: 1, wantCached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			keys := []jwk.Key{other.jwk, declared.jwk}
+			if tt.rotated != enc.jwk {
+				keys = append(keys, enc.jwk)
+			}
+			if tt.rotated == nil {
+				keys = append(keys, good.jwk)
+			}
+			js := newJWKSServer(t, keys...)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = !tt.disabled
+			cfg.Algs = tt.algs
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			js.settle(t)
+			baseline := js.hits.Load()
+
+			if tt.rotated != nil {
+				// Keep a verifying sibling when the new exact match is ineligible.
+				keys := []jwk.Key{good.jwk}
+				if tt.rotated != good.jwk {
+					keys = append(keys, tt.rotated)
+				}
+				js.rotate(t, keys...)
+			}
+			if tt.outage {
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					js.hits.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				})
+			}
+			token := good.mint(t, js.srv.URL, withKid(tt.kid))
+			if tt.badSig {
+				token = enc.mint(t, js.srv.URL, withKid(tt.kid))
+			}
+			if tt.withinFloor {
+				setLastRefresh(v, time.Now())
+			}
+			p, err := v.Validate(t.Context(), token)
+			if tt.wantReason == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+			} else {
+				code := CodeInvalidToken
+				if tt.outage {
+					code = CodeUnavailable
+				}
+				requireAuthnError(t, err, code, tt.wantReason)
+				assert.False(t, PossiblyOpaque(err))
+				if tt.kid == longKID {
+					assert.NotContains(t, err.Error(), longKID)
+					assert.NotContains(t, err.Error(), strings.Repeat("x", 128))
+					assert.NotContains(t, err.Error(), "\r")
+					assert.NotContains(t, err.Error(), "\n")
+					assert.NotContains(t, err.Error(), "\x00")
+				}
+			}
+			require.Equal(t, baseline+tt.wantFetch, js.hits.Load())
+			require.Equal(t, tt.wantCached, v.knownBadKID(tt.kid))
+
+			switch {
+			case tt.wantCached:
+				// Disable floor suppression so only the negative cache can prevent a fetch.
+				setLastRefresh(v, time.Time{})
+				if tt.badSig {
+					// A cached exact miss must not cache the signature verdict.
+					token = good.mint(t, js.srv.URL, withKid(tt.kid))
+				}
+				_, err := v.Validate(t.Context(), token)
+				if tt.disabled {
+					requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownKID)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, baseline+tt.wantFetch, js.hits.Load())
+			case tt.outage:
+				setLastRefresh(v, time.Now())
+				_, err := v.Validate(t.Context(), token)
+				requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+				assert.Equal(t, baseline+tt.wantFetch, js.hits.Load(), "the floor must not hide the failed refresh")
+			}
+		})
+	}
+}
+
+func TestUnknownKIDFallbackJWKSCap(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	decoy := mintRSA(t, "decoy")
+	longKID := "missing\r\n\x00" + strings.Repeat("x", 512)
+	tests := []struct {
+		name       string
+		kid        string // empty defaults to "unmatched"
+		enc, sig   int
+		wantReason Reason
+	}{
+		{"empty set", "", 0, 0, ReasonUnknownKID},
+		{"all encryption keys", "", 3, 0, ReasonUnknownKID},
+		{"mixed set", "", 10, 4, ""},
+		{"cap counts eligible keys only", "", 1, 16, ""},
+		{"over cap", longKID, 0, 17, ReasonUnknownKID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var keys []jwk.Key
+			for i := range tt.enc + tt.sig {
+				pub := &decoy.priv.PublicKey
+				if tt.sig > 0 && i == tt.enc+tt.sig-1 {
+					pub = &good.priv.PublicKey
+				}
+				key, err := jwk.Import[jwk.Key](pub)
+				require.NoError(t, err)
+				require.NoError(t, key.Set(jwk.KeyIDKey, fmt.Sprintf("key-%d", i)))
+				usage := jwk.ForSignature
+				if i < tt.enc {
+					usage = jwk.ForEncryption
+				}
+				require.NoError(t, key.Set(jwk.KeyUsageKey, usage))
+				keys = append(keys, key)
+			}
+			js := newJWKSServer(t, keys...)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			kid := tt.kid
+			if kid == "" {
+				kid = "unmatched"
+			}
+			p, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid(kid)))
+			if tt.wantReason == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.False(t, PossiblyOpaque(err))
+			if tt.sig == 17 {
+				assert.Contains(t, err.Error(), "limit of 16 eligible keys")
+				assert.NotContains(t, err.Error(), longKID)
+				assert.NotContains(t, err.Error(), strings.Repeat("x", 128))
+				assert.NotContains(t, err.Error(), "\r")
+				assert.NotContains(t, err.Error(), "\n")
+				assert.NotContains(t, err.Error(), "\x00")
+			}
+		})
+	}
+}
+
+func TestUnknownKIDFallbackJWKSFilters(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	goodEC := mintEC(t, "ec")
+	goodEd := mintEd(t, "ed")
+	wrongCurve := mintECCurve(t, "wrong-curve", elliptic.P384())
+	x25519 := okpJWK(t, "x25519", "X25519", 32)
+	malformedEC := map[string]any{"kty": "EC", "crv": "P-256", "kid": "bad-ec", "x": "AAAA", "y": "AAAA"}
+	weak, _ := mintRawRSA(t, "fallback-weak", 1536, validConfig().Issuer)
+	enc := mintRSA(t, "filtered-enc")
+	require.NoError(t, enc.jwk.Set(jwk.KeyUsageKey, jwk.ForEncryption))
+	signOnly := mintRSA(t, "sign-only")
+	require.NoError(t, signOnly.jwk.Set(jwk.KeyOpsKey, jwk.KeyOperationList{jwk.KeyOpSign}))
+	declared := mintRSA(t, "declared")
+	require.NoError(t, declared.jwk.Set(jwk.AlgorithmKey, "RS384"))
+
+	tests := []struct {
+		name  string
+		bad   any
+		good  jwk.Key
+		sign  func(*testing.T, string, ...mintOption) string
+		cause keyRejection
+	}{
+		{"use enc", enc.jwk, good.jwk, good.mint, rejectKeyUse},
+		{"key_ops without verify", signOnly.jwk, good.jwk, good.mint, rejectKeyOps},
+		{"mismatched alg", declared.jwk, good.jwk, good.mint, rejectDeclaredAlg},
+		{"wrong EC curve", wrongCurve.jwk, goodEC.jwk, goodEC.mint, rejectCurve},
+		{"malformed EC placeholder", malformedEC, goodEC.jwk, goodEC.mint, rejectExport},
+		{"X25519 for EdDSA", x25519, goodEd.jwk, goodEd.mint, rejectCurve},
+		// jwx retains a placeholder for the weak RSA key that fails export.
+		{"weak RSA", rsaJWKJSON(t, "weak", &weak.PublicKey), good.jwk, good.mint, rejectExport},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			js := newJWKSServer(t)
+			serve := func(keys ...any) {
+				t.Helper()
+				doc, err := json.Marshal(map[string]any{"keys": keys})
+				require.NoError(t, err)
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(doc)
+				})
+			}
+			serve(tt.bad)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			_, err = v.Validate(t.Context(), tt.sign(t, cfg.Issuer, withKid("missing")))
+			requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownKID)
+			assert.Contains(t, err.Error(), tt.cause.String())
+			assert.False(t, PossiblyOpaque(err))
+
+			serve(tt.bad, tt.good)
+			setLastRefresh(v, time.Time{})
+			p, err := v.Validate(t.Context(), tt.sign(t, cfg.Issuer, withKid("another-miss")))
+			require.NoError(t, err, "an ineligible key must not disqualify its sibling")
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
+}
+
 // TestConcurrentUnknownKidSingleRefresh proves the mutex+floor serializes
 // concurrent unknown-kid recoveries into exactly one refresh fetch.
 func TestConcurrentUnknownKidSingleRefresh(t *testing.T) {
@@ -1112,6 +1480,59 @@ func TestConcurrentUnknownKidSingleRefresh(t *testing.T) {
 	// refreshMu sees a fresh timestamp and skips the network. No race window.
 	assert.Equal(t, int32(1), js.hits.Load()-baseline,
 		"concurrent unknown-kid recoveries must be collapsed to exactly one refresh fetch")
+}
+
+func TestConcurrentUnknownKIDFallbackSingleRefresh(t *testing.T) {
+	t.Parallel()
+
+	for _, outage := range []bool{false, true} {
+		name := "success"
+		if outage {
+			name = "outage fails closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			good := mintRSA(t, "good")
+			js := newJWKSServer(t, good.jwk)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			js.settle(t)
+			baseline := js.hits.Load()
+
+			if outage {
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					js.hits.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				})
+			}
+			token := good.mint(t, js.srv.URL, withKid("unmatched"))
+
+			const callers = 16
+			errs := make([]error, callers)
+			var wg sync.WaitGroup
+			wg.Add(callers)
+			for i := range callers {
+				go func() {
+					defer wg.Done()
+					_, errs[i] = v.Validate(t.Context(), token)
+				}()
+			}
+			wg.Wait()
+
+			for _, err := range errs {
+				if outage {
+					requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			assert.Equal(t, int32(1), js.hits.Load()-baseline)
+		})
+	}
 }
 
 // TestUnknownKidNotNegativeCachedWithinFloor covers FIX 4: when an unknown kid

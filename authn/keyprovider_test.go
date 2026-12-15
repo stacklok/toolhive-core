@@ -456,6 +456,106 @@ func TestProviderOnly(t *testing.T) {
 	assert.Zero(t, hits.Load(), "a ProviderOnly validator must never contact the issuer")
 }
 
+func TestProviderOnlyUnknownKIDFallback(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	other := mintRSA(t, "other")
+	const (
+		unknown   = "missing"
+		signerKID = "provider-signer"
+		otherKID  = "other-0"
+	)
+	tests := []struct {
+		name, kid  string
+		fallback   bool
+		keys       []PublicKey
+		wantReason Reason
+	}{
+		{"default off", unknown, false, []PublicKey{{KeyID: signerKID, Key: good.priv.Public()}}, ReasonUnknownKID},
+		{"enabled", unknown, true, []PublicKey{{KeyID: signerKID, Key: good.priv.Public()}}, ""},
+		{"empty provider", unknown, true, nil, ReasonUnknownKID},
+		{"all ineligible", unknown, true, []PublicKey{{KeyID: "wrong-alg", Alg: testAlgES256, Key: good.priv.Public()}}, ReasonUnknownKID},
+		{
+			"ineligible exact match is final", "bad-alg", true,
+			[]PublicKey{
+				{KeyID: "bad-alg", Alg: testAlgES256, Key: other.priv.Public()},
+				{KeyID: signerKID, Key: good.priv.Public()},
+			},
+			ReasonKeyUnsupported,
+		},
+		{
+			"matched kid is final over kid-less provider key", otherKID, true,
+			[]PublicKey{
+				{KeyID: otherKID, Key: other.priv.Public()},
+				{KeyID: "", Key: good.priv.Public()},
+			},
+			ReasonSignature,
+		},
+		{
+			"kid-less provider key verifies via fallback", unknown, true,
+			[]PublicKey{
+				{KeyID: otherKID, Key: other.priv.Public()},
+				{KeyID: "", Key: good.priv.Public()},
+			},
+			"",
+		},
+	}
+	for _, n := range []int{16, 17} {
+		keys := make([]PublicKey, 0, n)
+		for i := range n - 1 {
+			keys = append(keys, PublicKey{KeyID: fmt.Sprintf("other-%d", i), Key: other.priv.Public()})
+		}
+		keys = append(keys, PublicKey{KeyID: signerKID, Key: good.priv.Public()})
+		name, want := "at cap", Reason("")
+		if n > 16 {
+			name, want = "over cap", ReasonUnknownKID
+		}
+		tests = append(tests, struct {
+			name, kid  string
+			fallback   bool
+			keys       []PublicKey
+			wantReason Reason
+		}{name, unknown, true, keys, want})
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			kp := &fakeKeyProvider{keys: tt.keys}
+			cfg := validConfig()
+			cfg.KeyProvider, cfg.ProviderOnly = kp, true
+			cfg.UnknownKIDFallback = tt.fallback
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			p, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid(tt.kid)))
+			if tt.wantReason == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+			} else {
+				requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+				assert.False(t, PossiblyOpaque(err))
+			}
+			assert.Equal(t, 1, kp.calls, "fallback must reuse the fetched provider keys")
+		})
+	}
+}
+
+func TestUnknownKIDFallbackRejectsHybridKeyProvider(t *testing.T) {
+	t.Parallel()
+
+	cfg := validConfig()
+	cfg.KeyProvider = &fakeKeyProvider{}
+	cfg.UnknownKIDFallback = true
+
+	_, err := ValidateConfig(cfg)
+	require.ErrorContains(t, err, "unknown_kid_fallback")
+	_, nvErr := NewValidator(t.Context(), cfg)
+	require.ErrorContains(t, nvErr, "unknown_kid_fallback", "NewValidator must agree with ValidateConfig")
+}
+
 func TestProviderOnlyValidation(t *testing.T) {
 	t.Parallel()
 
@@ -482,6 +582,7 @@ func TestProviderOnlyValidation(t *testing.T) {
 			c.TrustedProxy, c.ProxyResolvesTargets = true, true
 		}, "trusted_proxy, proxy_resolves_targets must not be set"},
 		{"max jwks staleness", func(c *Config) { c.MaxJWKSStaleness = time.Minute }, "max_jwks_staleness must not be set"},
+		{"jwks refresh interval", func(c *Config) { c.JWKSRefreshInterval = time.Minute }, "jwks_refresh_interval must not be set"},
 		{"several fetch settings", func(c *Config) {
 			c.JWKSURL = "https://keys.example.com/jwks"
 			c.AllowPrivateIP = true
