@@ -6,7 +6,7 @@ require (
 	github.com/aws/aws-sdk-go-v2 v1.50.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.0
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.14
-	github.com/stacklok/toolhive-core/redisconn v0.0.65
+	github.com/stacklok/toolhive-core/redisconn v0.0.66
 )
 
 require (
