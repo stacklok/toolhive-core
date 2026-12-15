@@ -109,6 +109,13 @@
 //   - Qualify every claim by Principal.Trust. A claim such as email or groups
 //     means something only for the issuer that signed it. Never compare a
 //     claim from one trust with a claim from another.
+//   - Read how the token was verified from Principal.Verification, not from
+//     your own Config. KeySource says whether an in-process KeyProvider key
+//     or a JWKS key checked the signature, Audience is the configured
+//     audience that matched, and IssuerEnforced says Config.Issuer was set.
+//     The facts are relative to the trust that verified the token. A
+//     Principal you build yourself reads as no key source, so extra trust
+//     granted on KeySourceProvider fails closed.
 //   - Read Principal.Claims as JSON types. A number is a float64. An array is
 //     a []any. An object is a map[string]any. For the exact bytes of a claim,
 //     such as a large integer or a value you hash, call Principal.RawClaim.

@@ -73,7 +73,8 @@ func validateExpiredTokenAdmission(ea *ExpiredTokenAdmission, leeway time.Durati
 // admitExpired considers admission only after signature verification and a
 // claim validation failure that includes expiration.
 func (v *Validator) admitExpired(
-	ctx context.Context, claims jwt.MapClaims, header map[string]any, payload []byte, now time.Time, origErr error,
+	ctx context.Context, claims jwt.MapClaims, header map[string]any, payload []byte, source KeySource,
+	now time.Time, origErr error,
 ) (Principal, error) {
 	admission := v.cfg.ExpiredTokenAdmission
 	exp, err := claims.GetExpirationTime()
@@ -97,7 +98,8 @@ func (v *Validator) admitExpired(
 		return Principal{}, origErr
 	}
 
-	candidate := buildPrincipal(claims, payload, v.trustRef, expTime)
+	ver := v.verification(claims, source)
+	candidate := buildPrincipal(claims, payload, v.trustRef, ver, expTime)
 	admitted, panicked := callAdmit(ctx, admission.Admit, candidate)
 	if panicked {
 		var ae *Error
@@ -112,7 +114,7 @@ func (v *Validator) admitExpired(
 		return Principal{}, origErr
 	}
 	// Give the caller fresh claims and scopes, independent of the callback.
-	return buildPrincipal(claims, payload, v.trustRef, expTime), nil
+	return buildPrincipal(claims, payload, v.trustRef, ver, expTime), nil
 }
 
 func callAdmit(ctx context.Context, admit func(context.Context, Principal) bool, p Principal) (admitted, panicked bool) {

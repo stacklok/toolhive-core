@@ -25,6 +25,43 @@ type TrustRef struct {
 	Tag any
 }
 
+// KeySource names where the key that verified a token's signature came from.
+type KeySource string
+
+const (
+	// KeySourceNone is the zero value: the principal was not verified by a
+	// Validator or TrustSet, for example a hand-built Principal.
+	KeySourceNone KeySource = ""
+	// KeySourceJWKS means the key came from the JWKS fetched over HTTP.
+	KeySourceJWKS KeySource = "jwks"
+	// KeySourceProvider means the key came from Config.KeyProvider, in process.
+	KeySourceProvider KeySource = "provider"
+)
+
+// Verification reports how a token was verified, relative to the trust that
+// verified it: which key source checked the signature, which configured
+// audience matched, and whether the issuer was enforced. It says how the token
+// was verified, not how the caller authenticated.
+//
+// It is set only by Validator.Validate and TrustSet.Verify. The zero value, as
+// on a hand-built Principal, reports no key source, no audience and no issuer
+// check, so code that grants extra trust on these facts fails closed.
+type Verification struct {
+	// KeySource is where the signing key came from. A KeyProvider is consulted
+	// before the JWKS, and a provider key that fails to verify is an error
+	// with no fallback to the JWKS, so a verified token is never mislabelled.
+	KeySource KeySource
+	// Audience is the first entry of Config.Audiences, in configured order,
+	// that the token's aud carries. Configured order is used because the order
+	// of values in aud is chosen by the token's issuer. It is empty when
+	// Config.AllowAnyAudience is set.
+	Audience string
+	// IssuerEnforced reports that Config.Issuer was set, so the iss claim was
+	// required to equal it. It is always true for a TrustSet principal, and it
+	// says nothing beyond that.
+	IssuerEnforced bool
+}
+
 // RequireScopes returns nil when the principal holds every scope in scopes (and
 // when none are given). Otherwise it returns an *Error with CodeInsufficientScope
 // and ReasonScope that carries the requested scopes.
