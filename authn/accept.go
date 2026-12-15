@@ -89,7 +89,7 @@ func validateTypeEntries(field string, entries []string) error {
 // audience, then `typ`, then `cnf`, then the remaining lifetime, then the Checks.
 func accept(p *acceptPolicy, claims jwt.MapClaims, header map[string]any, now time.Time) error {
 	if !p.allowAnyAudience {
-		if err := checkAudience(claims["aud"], p.audiences); err != nil {
+		if _, err := checkAudience(claims["aud"], p.audiences); err != nil {
 			return err
 		}
 	}
@@ -108,8 +108,11 @@ func accept(p *acceptPolicy, claims jwt.MapClaims, header map[string]any, now ti
 }
 
 // checkAudience accepts a string or a non-empty array of non-empty strings, and
-// requires one value to be byte-equal to a configured audience.
-func checkAudience(raw any, want []string) error {
+// requires one value to be byte-equal to a configured audience. It returns the
+// first configured audience, in configured order, that the claim carries: the
+// order of the claim's values is chosen by the token's issuer, so it never
+// decides which audience is reported.
+func checkAudience(raw any, want []string) (string, error) {
 	var values []string
 	switch a := raw.(type) {
 	case string:
@@ -118,20 +121,22 @@ func checkAudience(raw any, want []string) error {
 		for _, e := range a {
 			s, ok := e.(string)
 			if !ok {
-				return audienceErr(errors.New("aud array holds a non-string value"))
+				return "", audienceErr(errors.New("aud array holds a non-string value"))
 			}
 			values = append(values, s)
 		}
 	default:
-		return audienceErr(fmt.Errorf("aud claim is missing or has unsupported type %T", raw))
+		return "", audienceErr(fmt.Errorf("aud claim is missing or has unsupported type %T", raw))
 	}
 	if len(values) == 0 || slices.Contains(values, "") {
-		return audienceErr(errors.New("aud claim is empty or holds an empty value"))
+		return "", audienceErr(errors.New("aud claim is empty or holds an empty value"))
 	}
-	if !slices.ContainsFunc(values, func(v string) bool { return slices.Contains(want, v) }) {
-		return audienceErr(errors.New("aud claim does not match a configured audience"))
+	for _, w := range want {
+		if slices.Contains(values, w) {
+			return w, nil
+		}
 	}
-	return nil
+	return "", audienceErr(errors.New("aud claim does not match a configured audience"))
 }
 
 func audienceErr(err error) error {

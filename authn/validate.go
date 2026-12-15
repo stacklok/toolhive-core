@@ -157,6 +157,10 @@ type Principal struct {
 	AdmittedAfterExpiry time.Time `json:",omitzero"`
 	// Trust identifies the trust that verified the token; zero for a Validator.
 	Trust TrustRef
+	// Verification reports how the token was verified: the key source, the
+	// matched audience and whether the issuer was enforced. It is zero on a
+	// Principal not returned by a Validator or TrustSet.
+	Verification Verification
 	// payload is the verified payload as sent, not a re-encoding.
 	payload *verifiedPayload
 }
@@ -257,7 +261,7 @@ func (v *Validator) Validate(ctx context.Context, token string) (Principal, erro
 // validateAt is Validate with the clock reading supplied, so a TrustSet can
 // use one reading for its own checks and the validator's.
 func (v *Validator) validateAt(ctx context.Context, token string, now time.Time) (Principal, error) {
-	claims, header, payload, err := v.verifySignature(ctx, token)
+	claims, header, payload, source, err := v.verifySignature(ctx, token)
 	if err != nil {
 		return Principal{}, err
 	}
@@ -267,7 +271,7 @@ func (v *Validator) validateAt(ctx context.Context, token string, now time.Time)
 		wrapped := fmt.Errorf("%w: %w", jwt.ErrTokenInvalidClaims, claimErr)
 		origErr := mapParseError(wrapped, false)
 		if v.cfg.ExpiredTokenAdmission != nil && errors.Is(claimErr, jwt.ErrTokenExpired) {
-			return v.admitExpired(ctx, claims, header, payload, now, origErr)
+			return v.admitExpired(ctx, claims, header, payload, source, now, origErr)
 		}
 		return Principal{}, origErr
 	}
@@ -277,26 +281,39 @@ func (v *Validator) validateAt(ctx context.Context, token string, now time.Time)
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims, payload, v.trustRef, time.Time{}), nil
+	return buildPrincipal(claims, payload, v.trustRef, v.verification(claims, source), time.Time{}), nil
+}
+
+// verification reports how claims that passed accept were verified, given the
+// source of the key that checked their signature.
+func (v *Validator) verification(claims jwt.MapClaims, source KeySource) Verification {
+	ver := Verification{KeySource: source, IssuerEnforced: v.cfg.Issuer != ""}
+	if !v.policy.allowAnyAudience {
+		ver.Audience, _ = checkAudience(claims["aud"], v.policy.audiences)
+	}
+	return ver
 }
 
 // verifySignature authenticates the claims, JOSE header, and original payload
-// bytes. It does not validate the claims.
+// bytes, and reports the source of the key that verified the signature. It
+// does not validate the claims.
 //
 // Nothing touching key material runs before the algorithm gate (RFC 8725 §3.1).
-func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapClaims, map[string]any, []byte, error) {
+func (v *Validator) verifySignature(
+	ctx context.Context, token string,
+) (jwt.MapClaims, map[string]any, []byte, KeySource, error) {
 	// A closed validator cannot reach key material, so say so plainly rather
 	// than letting the caller discover it as a context error from deeper down.
 	if v.closed() {
-		return nil, nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: errors.New("validator is closed")}
 	}
 	if token == "" {
-		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
 			err: errors.New("empty token")}
 	}
 	if len(token) > maxTokenLength {
-		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
 			err: fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength)}
 	}
 
@@ -309,10 +326,10 @@ func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapC
 	// one reading of the header.
 	alg, hdrErr := unverifiedAlg(token)
 	if hdrErr != nil {
-		return nil, nil, nil, hdrErr
+		return nil, nil, nil, KeySourceNone, hdrErr
 	}
 	if !slices.Contains(v.algs, alg) {
-		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
 			err: fmt.Errorf("alg %q is not in the allow-list", alg)}
 	}
 
@@ -321,7 +338,7 @@ func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapC
 	// after verification succeeds.
 	payload, payErr := unverifiedPayload(token)
 	if payErr != nil {
-		return nil, nil, nil, payErr
+		return nil, nil, nil, KeySourceNone, payErr
 	}
 
 	parser := jwt.NewParser(jwt.WithValidMethods(v.algs), jwt.WithStrictDecoding(), jwt.WithoutClaimsValidation())
@@ -332,6 +349,9 @@ func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapC
 	// present, not found) from ReasonSignature (kid absent, nothing matched).
 	var kidSeen bool
 	var header map[string]any
+	// source records which key source supplied the keys the signature was
+	// checked against. It is read only when verification succeeds.
+	var source KeySource
 	tok, err := parser.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
 		header = tok.Header
 		// RFC 7515 §4.1.11: we understand NO crit extensions, so any token
@@ -355,15 +375,18 @@ func (v *Validator) verifySignature(ctx context.Context, token string) (jwt.MapC
 			kid = k
 		}
 		kidSeen = kid != ""
-		return v.verificationKeys(ctx, kid, tok.Method.Alg())
+		keys, src, keyErr := v.verificationKeys(ctx, kid, tok.Method.Alg())
+		source = src
+		return keys, keyErr
 	})
 	if err != nil {
-		return nil, nil, nil, mapParseError(err, kidSeen)
+		return nil, nil, nil, KeySourceNone, mapParseError(err, kidSeen)
 	}
 	if tok == nil || !tok.Valid {
-		return nil, nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: jwt.ErrTokenSignatureInvalid}
+		return nil, nil, nil, KeySourceNone,
+			&Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: jwt.ErrTokenSignatureInvalid}
 	}
-	return claims, header, payload, nil
+	return claims, header, payload, source, nil
 }
 
 // checkVerifiedClaims applies additional checks to the original verified claims.
@@ -384,7 +407,9 @@ func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) error {
 // Issuer comes from the VERIFIED claim rather than from Config: when
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
-func buildPrincipal(claims jwt.MapClaims, payload []byte, trust TrustRef, admittedAfterExpiry time.Time) Principal {
+func buildPrincipal(
+	claims jwt.MapClaims, payload []byte, trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
+) Principal {
 	p := Principal{
 		Issuer:              stringClaim(claims, "iss"),
 		Subject:             stringClaim(claims, "sub"),
@@ -393,6 +418,7 @@ func buildPrincipal(claims jwt.MapClaims, payload []byte, trust TrustRef, admitt
 		Scopes:              parseScopes(claims),
 		AdmittedAfterExpiry: admittedAfterExpiry,
 		Trust:               trust,
+		Verification:        ver,
 	}
 	if payload != nil {
 		p.payload = &verifiedPayload{data: &payload}
@@ -664,7 +690,12 @@ func stringClaim(claims jwt.MapClaims, name string) string {
 // JWKS endpoint that is not yet listening (or not routable) never blocks
 // validation. On a provider miss the JWKS path below still runs, so a validator
 // with both sources configured can verify tokens from either.
-func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any, error) {
+//
+// It also reports which source supplied the keys. A provider hit returns only
+// provider keys, so a signature that fails against them is an error and never
+// falls back to the JWKS: the source of a verified token is always the source
+// whose key verified it.
+func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any, KeySource, error) {
 	// Bind every cache operation to the validator's lifetime as well as the
 	// request. The jwx cache's controller goroutines stop when v.ctx is
 	// canceled, so a Lookup issued with only the request context after Close
@@ -676,10 +707,17 @@ func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any,
 	if v.cfg.KeyProvider != nil {
 		set, handled, err := v.providerKeySet(ctx, kid, alg)
 		if handled || err != nil {
-			return set, err
+			return set, KeySourceProvider, err
 		}
 	}
 
+	set, err := v.jwksKeySet(ctx, kid, alg)
+	return set, KeySourceJWKS, err
+}
+
+// jwksKeySet resolves candidates from the cached JWKS, refreshing once for an
+// unknown kid. ctx must already be bound to the validator's lifetime.
+func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error) {
 	// The staleness bound applies only to JWKS material: KeyProvider keys are
 	// resolved in-process above and are never stale.
 	if !v.jwksFresh() {
