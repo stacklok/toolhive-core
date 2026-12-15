@@ -164,7 +164,7 @@ func (v *JWTVerifier) Verify(ctx context.Context, raw string) (authn.Principal, 
 		return authn.Principal{}, err
 	}
 	now := v.clock()
-	if !route.notAfter.IsZero() && !now.Before(route.notAfter) {
+	if trustStale(route.notAfter, now) {
 		return authn.Principal{}, authnint.NewError(string(authn.CodeUnavailable), string(authn.ReasonTrustStale), true,
 			fmt.Errorf("JWT trust %q is past its NotAfter", route.ref.ID))
 	}
@@ -326,13 +326,8 @@ type bundleKeyProvider struct{ source BundleSource }
 
 func (p bundleKeyProvider) PublicKeys(ctx context.Context) ([]authn.PublicKey, error) {
 	bundle, err := p.source.Bundle(ctx)
-	if errors.Is(err, ErrBundleStale) {
-		return nil, authnint.NewError(string(authn.CodeUnavailable), string(authn.ReasonKeysStale), true,
-			fmt.Errorf("JWT-SVID bundle is stale: %w", err))
-	}
 	if err != nil {
-		return nil, authnint.NewError(string(authn.CodeUnavailable), string(authn.ReasonKeysUnavailable), true,
-			fmt.Errorf("JWT-SVID bundle is unavailable: %w", err))
+		return nil, bundleSourceError(err, "JWT-SVID")
 	}
 	// Never give the shared verifier a wildcard kid, and don't edit the snapshot.
 	keys := make([]authn.PublicKey, 0, len(bundle.JWTAuthorities))

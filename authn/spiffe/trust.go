@@ -105,3 +105,9 @@ func nilBundleSource(source BundleSource) bool {
 	// initialization. Do not reject value sources just for being zero-valued.
 	return (v.Kind() == reflect.Pointer || v.Kind() == reflect.Func) && v.IsNil()
 }
+
+// trustStale reports whether a trust with the given NotAfter is stale at now.
+// NotAfter is exclusive: a trust is stale from that instant on.
+func trustStale(notAfter, now time.Time) bool {
+	return !notAfter.IsZero() && !now.Before(notAfter)
+}
