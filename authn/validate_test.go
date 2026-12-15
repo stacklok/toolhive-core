@@ -1105,7 +1105,10 @@ func TestUnknownKidRefreshFloorPropagatesOutage(t *testing.T) {
 	assert.Equal(t, baseline+1, js.hits.Load(), "floor must suppress re-fetch while preserving the 503 outage error")
 }
 
-func TestUnknownKIDFallbackCachedMissDuringOutage(t *testing.T) {
+// TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh proves that a
+// negative-cached kid falls back directly on the cached JWKS without waiting
+// on refreshMu while an uncached kid is blocked in a slow JWKS fetch.
+func TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh(t *testing.T) {
 	t.Parallel()
 
 	good := mintRSA(t, "good")
@@ -1122,27 +1125,56 @@ func TestUnknownKIDFallbackCachedMissDuringOutage(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, v.knownBadKID("cached"))
 
-	baseline := js.hits.Load()
-	js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
-		js.hits.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
-	})
-	setLastRefresh(v, time.Time{})
-	_, err = v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid("other")))
-	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
-	require.Equal(t, baseline+1, js.hits.Load())
-
-	// Within refreshFloor, a cached miss shares the outage failure without fetching.
-	setLastRefresh(v, time.Now())
-	_, err = v.Validate(t.Context(), cached)
-	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
-	assert.Equal(t, baseline+1, js.hits.Load(), "cached misses must not fetch")
-
-	// Once the floor has passed, fallback resumes without fetching.
-	setLastRefresh(v, time.Time{})
-	_, err = v.Validate(t.Context(), cached)
+	jwksBody, err := json.Marshal(struct {
+		Keys []jwk.Key `json:"keys"`
+	}{Keys: []jwk.Key{good.jwk}})
 	require.NoError(t, err)
-	assert.Equal(t, baseline+1, js.hits.Load(), "cached misses must not fetch")
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+
+	baseline := js.hits.Load()
+	js.setOverride(func(w http.ResponseWriter, r *http.Request) {
+		js.hits.Add(1)
+		startOnce.Do(func() { close(fetchStarted) })
+		select {
+		case <-releaseFetch:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBody)
+	})
+
+	// Start an uncached unknown-kid refresh that holds refreshMu across the blocked fetch.
+	setLastRefresh(v, time.Time{})
+	otherDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid("other")))
+		otherDone <- err
+	}()
+	<-fetchStarted
+
+	// The cached-miss fallback must verify immediately without waiting on releaseFetch.
+	cachedDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), cached)
+		cachedDone <- err
+	}()
+	select {
+	case err := <-cachedDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cached-miss fallback blocked behind an in-flight JWKS refresh")
+	}
+	assert.Equal(t, baseline+1, js.hits.Load(), "cached misses must not trigger a fetch")
+
+	release()
+	require.NoError(t, <-otherDone)
 }
 
 func TestUnknownKIDFallbackJWKS(t *testing.T) {

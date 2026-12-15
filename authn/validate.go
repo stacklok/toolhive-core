@@ -706,17 +706,12 @@ func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any,
 // resolveUnknownKID handles an exact-kid JWKS miss: rate-limited refresh,
 // negative-cache bookkeeping, and optional bounded fallback on the same set.
 func (v *Validator) resolveUnknownKID(ctx context.Context, set jwk.Set, kid, alg string) (any, error) {
-	cachedMiss := v.knownBadKID(kid)
-	if cachedMiss && !v.cfg.UnknownKIDFallback {
-		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-			err: fmt.Errorf("kid %s not in JWKS (negative cache)", quoteUntrusted(kid))}
-	}
-	refreshed, refreshErr := v.refreshOnce(cachedMiss)
-	if refreshErr != nil {
-		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-			err: fmt.Errorf("JWKS refresh for unknown kid %s failed: %w", quoteUntrusted(kid), refreshErr)}
-	}
-	if !cachedMiss {
+	if !v.knownBadKID(kid) {
+		refreshed, refreshErr := v.refreshOnce()
+		if refreshErr != nil {
+			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+				err: fmt.Errorf("JWKS refresh for unknown kid %s failed: %w", quoteUntrusted(kid), refreshErr)}
+		}
 		var keys []crypto.PublicKey
 		var err error
 		set, keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
@@ -731,6 +726,9 @@ func (v *Validator) resolveUnknownKID(ctx context.Context, set jwk.Set, kid, alg
 		if refreshed {
 			v.recordBadKID(kid)
 		}
+	} else if !v.cfg.UnknownKIDFallback {
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("kid %s not in JWKS (negative cache)", quoteUntrusted(kid))}
 	}
 
 	if !v.cfg.UnknownKIDFallback {
@@ -1049,15 +1047,11 @@ func exportKey(key jwk.Key, alg string) (any, error) {
 // (v.ctx) with a bounded timeout, NOT the per-request context: the refresh
 // outlives the request that triggered it, and a client disconnect mid-refresh
 // must not cancel a shared JWKS fetch.
-func (v *Validator) refreshOnce(cachedMiss bool) (bool, error) {
+func (v *Validator) refreshOnce() (bool, error) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 	if time.Since(v.lastRefresh) < refreshFloor {
 		return false, v.lastRefreshErr
-	}
-	// A cached miss suppresses the fetch, not an outage inside the floor.
-	if cachedMiss {
-		return false, nil
 	}
 	// The refresh outlives the request that triggered it: derive from the
 	// validator's lifetime context, not the per-request ctx.
@@ -1091,7 +1085,7 @@ func (v *Validator) jwksFresh() bool {
 		return true
 	}
 	// Stale: try to prove the issuer is reachable before refusing to serve.
-	if _, err := v.refreshOnce(false); err != nil {
+	if _, err := v.refreshOnce(); err != nil {
 		return false
 	}
 	return v.staleness() <= v.cfg.MaxJWKSStaleness
