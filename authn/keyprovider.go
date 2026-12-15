@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -37,7 +38,10 @@ type KeyProvider interface {
 	// PublicKeys returns the currently valid verification keys. It is called
 	// per validation, so an implementation that computes or reads keys should
 	// cache them itself; this package deliberately does not, so that key
-	// rotation inside the provider takes effect immediately.
+	// rotation inside the provider takes effect immediately. An error is
+	// reported as CodeUnavailable with ReasonKeysUnavailable. To report
+	// ReasonKeysStale instead, return (or wrap) an *Error with CodeUnavailable
+	// and that reason; other reasons are normalized to ReasonKeysUnavailable.
 	PublicKeys(ctx context.Context) ([]PublicKey, error)
 }
 
@@ -181,8 +185,20 @@ func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 func (v *Validator) keysFromProvider(ctx context.Context) ([]PublicKey, error) {
 	keys, err := v.cfg.KeyProvider.PublicKeys(ctx)
 	if err != nil {
-		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		// Keep a provider's keys_stale reason and retry hint, but always return
+		// a fresh *Error that wraps the whole provider error, so errors.Is and
+		// errors.As still reach every cause. Any other reason is normalized to
+		// keys_unavailable, so a provider cannot turn an outage into a
+		// credential failure or a routing signal.
+		out := &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: fmt.Errorf("key provider failed: %w", err)}
+		var unavailable *Error
+		if errors.As(err, &unavailable) && unavailable != nil && unavailable.Code == CodeUnavailable &&
+			(unavailable.Reason == ReasonKeysStale || unavailable.Reason == ReasonKeysUnavailable) {
+			out.Reason = unavailable.Reason
+			out.retryAfter = unavailable.retryAfter
+		}
+		return nil, out
 	}
 	return keys, nil
 }

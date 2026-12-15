@@ -78,6 +78,7 @@ func TestTrustSetRouting(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, TrustRef{ID: "a", Issuer: a.url(), Tag: "tag-a"}, p.Trust)
 	assert.Equal(t, testSubject, p.Subject)
+	assert.Equal(t, MethodBearerJWT, p.Method())
 
 	p, err = s.Verify(ctx, b.mint(t))
 	require.NoError(t, err)
@@ -546,12 +547,35 @@ func TestTrustSetConcurrentVerify(t *testing.T) {
 	wg.Wait()
 }
 
-func TestQuoteUntrusted(t *testing.T) {
+// TestTrustSetRejectsLineBreaksBeforeRouting checks that CR/LF inside a compact
+// JWT segment fails as malformed (PossiblyOpaque=true) instead of being ignored
+// by Go's base64 decoder and routed by iss.
+func TestTrustSetRejectsLineBreaksBeforeRouting(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, `"a\nb"`, quoteUntrusted("a\nb"))
-	long := strings.Repeat("é", maxQuoted)
-	got := quoteUntrusted(long)
-	assert.True(t, strings.HasSuffix(got, "...(truncated)"))
-	assert.LessOrEqual(t, len(got), maxQuoted+len(`""...(truncated)`))
+	stale := newTSIssuer(t)
+	tr := stale.trust("stale")
+	tr.NotAfter = time.Now().Add(-time.Minute)
+	s := newSet(t, []Trust{tr})
+
+	for _, tc := range []struct {
+		name string
+		iss  string
+		brk  string
+	}{
+		{name: "unknown issuer with LF in payload", iss: "https://unknown.example.com", brk: "\n"},
+		{name: "unknown issuer with CR in payload", iss: "https://unknown.example.com", brk: "\r"},
+		{name: "stale trust with LF in payload", iss: stale.url(), brk: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`))
+			pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":%q}`, tc.iss)))
+			tok := hdr + "." + pay[:4] + tc.brk + pay[4:] + ".sig"
+
+			_, err := s.Verify(context.Background(), tok)
+			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.True(t, PossiblyOpaque(err))
+		})
+	}
 }

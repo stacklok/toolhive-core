@@ -80,6 +80,7 @@ func TestKeyProviderConstructionSurvivesUnreachableJWKS(t *testing.T) {
 	p, err := v.Validate(context.Background(), rsaKey.mint(t, validConfig().Issuer))
 	require.NoError(t, err, "a provider key must verify a token with no JWKS fetch")
 	assert.Equal(t, testSubject, p.Subject)
+	assert.Equal(t, MethodBearerJWT, p.Method())
 	assert.Positive(t, kp.calls, "the provider must be consulted")
 }
 
@@ -165,6 +166,56 @@ func TestKeyProviderUnresolvableKid(t *testing.T) {
 		"an unresolvable kid must report keys_unavailable or unknown_kid, got %q", authnErr.Reason)
 	assert.NotEqual(t, ReasonSignature, authnErr.Reason,
 		"a kid that could not be resolved must not be reported as a signature failure")
+}
+
+func TestKeyProviderUnavailableReason(t *testing.T) {
+	t.Parallel()
+	key := mintRSA(t, "provider")
+	stale := &Error{Code: CodeUnavailable, Reason: ReasonKeysStale, retryAfter: 7 * time.Second}
+	for _, tt := range []struct {
+		name       string
+		err        error
+		want       Reason
+		retryAfter time.Duration
+	}{
+		{"stale", stale, ReasonKeysStale, 7 * time.Second},
+		{"wrapped stale", fmt.Errorf("bundle source: %w", stale), ReasonKeysStale, 7 * time.Second},
+		{"joined stale", errors.Join(stale, context.DeadlineExceeded), ReasonKeysStale, 7 * time.Second},
+		{"explicit unavailable", &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable},
+			ReasonKeysUnavailable, defaultRetryAfter},
+		{"unavailable code, credential reason", &Error{Code: CodeUnavailable, Reason: ReasonMissingHeader},
+			ReasonKeysUnavailable, defaultRetryAfter},
+		{"unavailable code, routing reason", &Error{Code: CodeUnavailable, Reason: ReasonUnknownIssuer},
+			ReasonKeysUnavailable, defaultRetryAfter},
+		{"unavailable code, trust stale", &Error{Code: CodeUnavailable, Reason: ReasonTrustStale},
+			ReasonKeysUnavailable, defaultRetryAfter},
+		{"other code", &Error{Code: CodeInvalidToken, Reason: ReasonSignature}, ReasonKeysUnavailable, defaultRetryAfter},
+		{"typed nil", (*Error)(nil), ReasonKeysUnavailable, defaultRetryAfter},
+		{"untyped", errors.New("keystore offline"), ReasonKeysUnavailable, defaultRetryAfter},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validConfig()
+			cfg.ProviderOnly = true
+			cfg.KeyProvider = &fakeKeyProvider{err: tt.err}
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			_, err = v.Validate(t.Context(), key.mint(t, cfg.Issuer))
+			requireAuthnError(t, err, CodeUnavailable, tt.want)
+			var got *Error
+			require.ErrorAs(t, err, &got)
+			assert.Equal(t, tt.retryAfter, got.RetryAfter())
+			assert.Equal(t, http.StatusServiceUnavailable, got.HTTPStatus())
+			assert.Contains(t, err.Error(), "key provider failed")
+			if tt.err != error((*Error)(nil)) {
+				assert.ErrorIs(t, err, tt.err, "the provider's error chain must be preserved")
+			}
+			if errors.Is(tt.err, context.DeadlineExceeded) {
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+			}
+		})
+	}
 }
 
 // TestKeyProviderError covers a provider that fails: that is an availability

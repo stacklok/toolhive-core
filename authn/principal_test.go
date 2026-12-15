@@ -5,6 +5,8 @@ package authn
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,4 +84,23 @@ func TestAlgs(t *testing.T) {
 
 	_, err = v.Validate(context.Background(), key.mint(t, js.srv.URL))
 	requireAuthnError(t, err, CodeInvalidToken, ReasonUnsupportedAlg)
+}
+
+func TestTrustRefJSONOmitsEmptyTrustDomain(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		ref  TrustRef
+		want bool
+	}{
+		{name: "empty trust domain is omitted", ref: TrustRef{ID: "a"}},
+		{name: "trust domain is kept", ref: TrustRef{ID: "a", TrustDomain: "example.org"}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data, err := json.Marshal(tt.ref)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, strings.Contains(string(data), "TrustDomain"))
+		})
+	}
 }
