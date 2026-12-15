@@ -117,8 +117,9 @@ const (
 	// ReasonIssuedInFuture indicates the "iat" claim is in the future
 	// beyond the configured clock skew.
 	ReasonIssuedInFuture Reason = "issued_in_future"
-	// ReasonLifetime indicates the token's total lifetime (exp - iat)
-	// exceeds the configured maximum.
+	// ReasonLifetime indicates the token's lifetime exceeds a configured
+	// bound: the total lifetime (exp - iat), the remaining lifetime (exp - now),
+	// or an exp too large to represent.
 	ReasonLifetime Reason = "lifetime"
 	// ReasonIssuer indicates the "iss" claim is missing or not in the
 	// trusted set.
@@ -188,7 +189,8 @@ const (
 	// ReasonUnknownTrustDomain indicates that a SPIFFE verifier did not claim
 	// the credential's trust domain. No key was tried; another verifier may try it.
 	ReasonUnknownTrustDomain Reason = "unknown_trust_domain"
-	// ReasonTrustStale indicates the TrustSet trust for the token's issuer is
+	// ReasonTrustStale indicates the trust that would verify the token (a
+	// TrustSet trust for its issuer, or a SPIFFE trust for its trust domain) is
 	// past its NotAfter; paired with CodeUnavailable.
 	ReasonTrustStale Reason = "trust_stale"
 	// ReasonScope indicates the token is valid but lacks a required scope;

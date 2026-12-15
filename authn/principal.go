@@ -4,11 +4,15 @@
 package authn
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/stacklok/toolhive-core/authn/internal/jwtpeek"
 )
 
 const (
@@ -35,6 +39,31 @@ const (
 // decoding into a reused Principal does not clear its method; decode into a
 // fresh Principal or reset it to Principal{} first to avoid stale provenance.
 func (p Principal) Method() AuthMethod { return p.method }
+
+// Expiry returns the numeric `exp` claim as a UTC time, keeping fractional
+// seconds to the nanosecond precision a float64 holds. It reads the verified
+// claim bytes (see [Principal.RawClaim]) when the principal has them. Only a
+// principal reporting [MethodUnknown], such as a struct literal, falls back to
+// a float64 in Claims; a verified principal never trusts its mutable Claims
+// map. Expiry does not verify the principal or apply leeway. A missing,
+// non-numeric, or out-of-range value returns the zero time and false.
+func (p Principal) Expiry() (time.Time, bool) {
+	var exp float64
+	if raw, ok := p.RawClaim("exp"); ok {
+		var number *float64
+		if err := json.Unmarshal(raw, &number); err != nil || number == nil {
+			return time.Time{}, false
+		}
+		exp = *number
+	} else {
+		var ok bool
+		exp, ok = p.Claims["exp"].(float64)
+		if !ok || p.method != MethodUnknown {
+			return time.Time{}, false
+		}
+	}
+	return jwtpeek.NumericDate(exp)
+}
 
 // TrustRef identifies the trust that verified a credential.
 type TrustRef struct {

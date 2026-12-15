@@ -19,9 +19,9 @@ import (
 //
 // Each call returns a new copy that the caller may change. A claim with the
 // JSON value `null` returns the four bytes `null` and true. RawClaim returns
-// false for an absent claim and for a Principal that did not come from
-// Validator.Validate or TrustSet.Verify, such as a zero value, a struct
-// literal, or a Principal rebuilt from JSON. The payload is unexported and is
+// false for an absent claim and for a Principal that no verifier in this module
+// returned (Validator.Validate, TrustSet.Verify, or a SPIFFE verifier), such
+// as a zero value, a struct literal, or a Principal rebuilt from JSON. The payload is unexported and is
 // not marshaled. Decoding JSON into a reused Principal does not clear the
 // retained payload; decode into a fresh Principal or reset it to Principal{}
 // first to avoid stale provenance.

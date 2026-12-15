@@ -33,6 +33,7 @@ The ToolHive ecosystem spans multiple Go repositories, and several of these proj
 | `oci/skills` | Alpha | OCI artifact types, media types, and registry operations for skills |
 | `oci/plugins` | Alpha | OCI artifact types, media types, and registry operations for plugins |
 | `authn` | Alpha | Inbound OIDC/JWT bearer-token validation for resource servers |
+| `authn/spiffe` | Alpha | SPIFFE JWT-SVID verification against per-trust-domain bundles, and SPIFFE ID parsing |
 | `jose` | Alpha | JOSE `typ` header values and `IsJOSEType` comparison |
 | `networking` | Alpha | Outbound HTTP client construction with SSRF egress policy: private-IP/link-local dial blocking, `HTTPS_PROXY`/`NO_PROXY` support (opt-in via `WithTrustedProxy` when private IPs are disallowed, with a pre-flight private-target check for proxied requests; `WithProxyResolvesTargets` leaves hostname resolution to the proxy), redirect policy, body-capped JSON fetch, endpoint/issuer URL + private-IP validation helpers, and port allocation/validation utilities |
 | `postgres` | Alpha | PostgreSQL connection pool with optional cloud IAM dynamic auth |

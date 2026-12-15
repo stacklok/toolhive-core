@@ -6,6 +6,7 @@ package authn
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -103,4 +104,61 @@ func TestTrustRefJSONOmitsEmptyTrustDomain(t *testing.T) {
 			assert.Equal(t, tt.want, strings.Contains(string(data), "TrustDomain"))
 		})
 	}
+}
+
+func TestPrincipalExpiry(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		claims  map[string]any
+		method  AuthMethod
+		want    bool
+		seconds int64
+		nanos   int
+	}{
+		{name: "whole seconds", claims: map[string]any{claimExp: float64(123)}, want: true, seconds: 123},
+		{name: "fraction kept", claims: map[string]any{claimExp: 123.125}, want: true, seconds: 123, nanos: 125_000_000},
+		{name: "out of range", claims: map[string]any{claimExp: 1e20}},
+		{name: "missing"},
+		{name: "null", claims: map[string]any{claimExp: nil}},
+		{name: "string", claims: map[string]any{claimExp: "123.125"}},
+		{name: "non-float Go number", claims: map[string]any{claimExp: int64(123)}},
+		{name: "verified method without raw claim ignores Claims", claims: map[string]any{claimExp: 123.125}, method: MethodSPIFFEJWT},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := Principal{Claims: tt.claims, method: tt.method}
+			got, ok := p.Expiry()
+			require.Equal(t, tt.want, ok)
+			if !tt.want {
+				require.Equal(t, time.Time{}, got)
+				return
+			}
+			require.Equal(t, tt.seconds, got.Unix())
+			require.Equal(t, tt.nanos, got.Nanosecond())
+			require.Same(t, time.UTC, got.Location())
+		})
+	}
+}
+
+func TestPrincipalExpiryVerifiedBearer(t *testing.T) {
+	t.Parallel()
+
+	key, js, v := newRawClaimValidator(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	claims := defaultClaims(js.srv.URL)
+	claims[claimExp] = json.RawMessage(fmt.Sprintf("%d.5", exp))
+	payload, err := json.Marshal(claims)
+	require.NoError(t, err)
+	token := signRaw(t, jwt.SigningMethodRS256, key.priv, []byte(`{"alg":"RS256","kid":"k1"}`), payload)
+	p, err := v.Validate(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, MethodBearerJWT, p.Method())
+
+	// The mutable Claims map is not authoritative for a verified principal.
+	p.Claims[claimExp] = float64(42)
+	got, ok := p.Expiry()
+	require.True(t, ok)
+	require.Equal(t, time.Unix(exp, 500_000_000).UTC(), got)
 }
