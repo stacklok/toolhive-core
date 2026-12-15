@@ -1258,19 +1258,12 @@ func TestDefaultClientHonoursProxyEnv(t *testing.T) {
 // forward proxy with an issuer this host cannot resolve, so the Config fields
 // are pinned through the public constructor rather than newHTTPClient. It
 // cannot run in parallel because it sets process environment variables.
+//
+// Each subtest gets its own proxy and counters: a validator from an earlier
+// subtest can still have a JWKS request in flight after it is closed, and a
+// shared proxy would count that request against the next subtest.
 func TestNewValidatorThroughTrustedProxy(t *testing.T) {
 	const issuer = "http://idp.unresolvable.invalid"
-	var jwksHits, proxyHits atomic.Int32
-	discovery := serveDiscovery(issuer, issuer+"/jwks.json", &jwksHits)
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyHits.Add(1)
-		discovery(w, r)
-	}))
-	t.Cleanup(proxy.Close)
-
-	t.Setenv("HTTP_PROXY", proxy.URL)
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
 
 	tests := []struct {
 		name                 string
@@ -1296,8 +1289,18 @@ func TestNewValidatorThroughTrustedProxy(t *testing.T) {
 	//nolint:paralleltest // the parent sets process environment variables
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			jwksHits.Store(0)
-			proxyHits.Store(0)
+			var jwksHits, proxyHits atomic.Int32
+			discovery := serveDiscovery(issuer, issuer+"/jwks.json", &jwksHits)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				proxyHits.Add(1)
+				discovery(w, r)
+			}))
+			t.Cleanup(proxy.Close)
+
+			t.Setenv("HTTP_PROXY", proxy.URL)
+			t.Setenv("NO_PROXY", "")
+			t.Setenv("no_proxy", "")
+
 			cfg := validConfig()
 			cfg.Issuer = issuer
 			cfg.InsecureAllowHTTP = true
