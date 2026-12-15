@@ -32,6 +32,10 @@ import (
 
 // Test-only constants for claim names/values used repeatedly across cases.
 const (
+	testHeaderWithoutTyp     = `{"alg":"RS256","kid":"k1"}`
+	testHeaderExtraDeniedTyp = `{"alg":"RS256","kid":"k1","typ":"` + typExtraDenied + `"}`
+	testHeaderAccessTokenTyp = `{"alg":"RS256","kid":"k1","typ":"` + typAccessToken + `"}`
+
 	claimIss = "iss"
 	claimSub = "sub"
 	claimAud = "aud"
@@ -260,6 +264,20 @@ func sign(t *testing.T, spec mintSpec) string {
 	signed, err := tok.SignedString(spec.key)
 	require.NoError(t, err)
 	return signed
+}
+
+// signRaw signs the given header and payload bytes exactly as given: each
+// segment is base64url-encoded (no padding) without re-marshalling, so repeated
+// JSON names and invalid UTF-8 survive into the token. jwt.MapClaims cannot
+// represent such payloads, which is why tests that need them use this instead
+// of sign.
+func signRaw(t *testing.T, method jwt.SigningMethod, key any, header, payload []byte) string {
+	t.Helper()
+	signingString := base64.RawURLEncoding.EncodeToString(header) + "." +
+		base64.RawURLEncoding.EncodeToString(payload)
+	sig, err := method.Sign(signingString, key)
+	require.NoError(t, err)
+	return signingString + "." + base64.RawURLEncoding.EncodeToString(sig)
 }
 
 func defaultClaims(issuer string) jwt.MapClaims {
@@ -978,8 +996,23 @@ func TestValidateWrongTypedClaim(t *testing.T) {
 			requireAuthnError(t, err, CodeInvalidToken, ReasonInvalidClaims)
 			assert.NotEqual(t, ReasonMalformed, err.(*Error).Reason,
 				"a wrong-typed claim on a signed JWT must NOT map to ReasonMalformed (introspection trigger)")
+			assert.Contains(t, err.Error(), "token claims are invalid: \"",
+				"parser text must be quoted")
 		})
 	}
+}
+
+// TestMapParseErrorMalformedIsQuoted checks that the malformed arm quotes
+// parser text, which can carry attacker-controlled bytes, and does not expose
+// the upstream sentinel to callers.
+func TestMapParseErrorMalformedIsQuoted(t *testing.T) {
+	t.Parallel()
+
+	err := mapParseError(fmt.Errorf("a\nb: %w", jwt.ErrTokenMalformed), false)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.NotContains(t, err.Error(), "\n")
+	assert.Contains(t, err.Error(), `token payload is not a valid claim set: "a\nb`)
+	assert.False(t, errors.Is(err, jwt.ErrTokenMalformed))
 }
 
 // --- H1 unknown-kid recovery ----------------------------------------------
@@ -1042,6 +1075,374 @@ func TestUnknownKidRecovery(t *testing.T) {
 		"a repeat of an already-failed kid within the TTL must not re-fetch")
 }
 
+// TestUnknownKidRefreshFloorPropagatesOutage proves that a failed unknown-kid
+// refresh propagates 503 to subsequent callers within refreshFloor rather than
+// falling through to 401 unknown_kid.
+func TestUnknownKidRefreshFloorPropagatesOutage(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	js := newJWKSServer(t, good.jwk)
+	v, err := NewValidator(t.Context(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	js.settle(t)
+	baseline := js.hits.Load()
+
+	js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+		js.hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	token := good.mint(t, js.srv.URL, withKid("missing-during-outage"))
+
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	require.Equal(t, baseline+1, js.hits.Load())
+
+	setLastRefresh(v, time.Now())
+	_, err = v.Validate(t.Context(), token)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+	assert.Equal(t, baseline+1, js.hits.Load(), "floor must suppress re-fetch while preserving the 503 outage error")
+}
+
+// TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh proves that a
+// negative-cached kid falls back directly on the cached JWKS without waiting
+// on refreshMu while an uncached kid is blocked in a slow JWKS fetch.
+func TestUnknownKIDFallbackCachedMissDoesNotBlockOnRefresh(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	js := newJWKSServer(t, good.jwk)
+	cfg := js.configFor()
+	cfg.UnknownKIDFallback = true
+	v, err := NewValidator(t.Context(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+	js.settle(t)
+
+	cached := good.mint(t, cfg.Issuer, withKid("cached"))
+	_, err = v.Validate(t.Context(), cached)
+	require.NoError(t, err)
+	require.True(t, v.knownBadKID("cached"))
+
+	jwksBody, err := json.Marshal(struct {
+		Keys []jwk.Key `json:"keys"`
+	}{Keys: []jwk.Key{good.jwk}})
+	require.NoError(t, err)
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var startOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+
+	baseline := js.hits.Load()
+	js.setOverride(func(w http.ResponseWriter, r *http.Request) {
+		js.hits.Add(1)
+		startOnce.Do(func() { close(fetchStarted) })
+		select {
+		case <-releaseFetch:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(jwksBody)
+	})
+
+	// Start an uncached unknown-kid refresh that holds refreshMu across the blocked fetch.
+	setLastRefresh(v, time.Time{})
+	otherDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid("other")))
+		otherDone <- err
+	}()
+	<-fetchStarted
+
+	// The cached-miss fallback must verify immediately without waiting on releaseFetch.
+	cachedDone := make(chan error, 1)
+	go func() {
+		_, err := v.Validate(t.Context(), cached)
+		cachedDone <- err
+	}()
+	select {
+	case err := <-cachedDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cached-miss fallback blocked behind an in-flight JWKS refresh")
+	}
+	assert.Equal(t, baseline+1, js.hits.Load(), "cached misses must not trigger a fetch")
+
+	release()
+	require.NoError(t, <-otherDone)
+}
+
+func TestUnknownKIDFallbackJWKS(t *testing.T) {
+	t.Parallel()
+
+	const (
+		unknown = "missing"
+		goodKID = "fallback-signer"
+		encKID  = "encryption-only"
+	)
+	good := mintRSA(t, goodKID)
+	other := mintRSA(t, "other")
+	enc := mintRSA(t, encKID)
+	require.NoError(t, enc.jwk.Set(jwk.KeyUsageKey, jwk.ForEncryption))
+	declared := mintRSA(t, "declared")
+	require.NoError(t, declared.jwk.Set(jwk.AlgorithmKey, "RS384"))
+	longKID := "missing\r\n\x00" + strings.Repeat("x", 512)
+	tests := []struct {
+		name, kid   string
+		disabled    bool
+		algs        []string
+		rotated     jwk.Key
+		withinFloor bool
+		outage      bool
+		badSig      bool
+		wantReason  Reason
+		wantFetch   int32
+		wantCached  bool
+	}{
+		{name: "default off", kid: unknown, disabled: true, wantReason: ReasonUnknownKID, wantFetch: 1, wantCached: true},
+		{name: "kid-less"},
+		{name: "fallback uses refreshed snapshot", kid: unknown, rotated: good.jwk, wantFetch: 1, wantCached: true},
+		{name: "exact hit after refresh", kid: goodKID, rotated: good.jwk, wantFetch: 1},
+		{name: "ineligible exact hit after refresh", kid: encKID, rotated: enc.jwk, wantReason: ReasonKeyUnsupported, wantFetch: 1},
+		{name: "refresh floor does not cache", kid: unknown, withinFloor: true},
+		{name: "outage fails closed", kid: longKID, outage: true, wantReason: ReasonKeysUnavailable, wantFetch: 1},
+		{name: "exact hit has wrong signature", kid: "other", wantReason: ReasonSignature},
+		{name: "exact hit is encryption key", kid: encKID, wantReason: ReasonKeyUnsupported},
+		{name: "exact hit declares different algorithm", kid: "declared", wantReason: ReasonKeyUnsupported},
+		{name: "algorithm gate", kid: unknown, algs: []string{testAlgES256}, wantReason: ReasonUnsupportedAlg},
+		{name: "fallback signature failure", kid: longKID, badSig: true, wantReason: ReasonSignature, wantFetch: 1, wantCached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			keys := []jwk.Key{other.jwk, declared.jwk}
+			if tt.rotated != enc.jwk {
+				keys = append(keys, enc.jwk)
+			}
+			if tt.rotated == nil {
+				keys = append(keys, good.jwk)
+			}
+			js := newJWKSServer(t, keys...)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = !tt.disabled
+			cfg.Algs = tt.algs
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			js.settle(t)
+			baseline := js.hits.Load()
+
+			if tt.rotated != nil {
+				// Keep a verifying sibling when the new exact match is ineligible.
+				keys := []jwk.Key{good.jwk}
+				if tt.rotated != good.jwk {
+					keys = append(keys, tt.rotated)
+				}
+				js.rotate(t, keys...)
+			}
+			if tt.outage {
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					js.hits.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				})
+			}
+			token := good.mint(t, js.srv.URL, withKid(tt.kid))
+			if tt.badSig {
+				token = enc.mint(t, js.srv.URL, withKid(tt.kid))
+			}
+			if tt.withinFloor {
+				setLastRefresh(v, time.Now())
+			}
+			p, err := v.Validate(t.Context(), token)
+			if tt.wantReason == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+			} else {
+				code := CodeInvalidToken
+				if tt.outage {
+					code = CodeUnavailable
+				}
+				requireAuthnError(t, err, code, tt.wantReason)
+				assert.False(t, PossiblyOpaque(err))
+				if tt.kid == longKID {
+					assert.NotContains(t, err.Error(), longKID)
+					assert.NotContains(t, err.Error(), strings.Repeat("x", 128))
+					assert.NotContains(t, err.Error(), "\r")
+					assert.NotContains(t, err.Error(), "\n")
+					assert.NotContains(t, err.Error(), "\x00")
+				}
+			}
+			require.Equal(t, baseline+tt.wantFetch, js.hits.Load())
+			require.Equal(t, tt.wantCached, v.knownBadKID(tt.kid))
+
+			switch {
+			case tt.wantCached:
+				// Disable floor suppression so only the negative cache can prevent a fetch.
+				setLastRefresh(v, time.Time{})
+				if tt.badSig {
+					// A cached exact miss must not cache the signature verdict.
+					token = good.mint(t, js.srv.URL, withKid(tt.kid))
+				}
+				_, err := v.Validate(t.Context(), token)
+				if tt.disabled {
+					requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownKID)
+				} else {
+					require.NoError(t, err)
+				}
+				assert.Equal(t, baseline+tt.wantFetch, js.hits.Load())
+			case tt.outage:
+				setLastRefresh(v, time.Now())
+				_, err := v.Validate(t.Context(), token)
+				requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+				assert.Equal(t, baseline+tt.wantFetch, js.hits.Load(), "the floor must not hide the failed refresh")
+			}
+		})
+	}
+}
+
+func TestUnknownKIDFallbackJWKSCap(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	decoy := mintRSA(t, "decoy")
+	longKID := "missing\r\n\x00" + strings.Repeat("x", 512)
+	tests := []struct {
+		name       string
+		kid        string // empty defaults to "unmatched"
+		enc, sig   int
+		wantReason Reason
+	}{
+		{"empty set", "", 0, 0, ReasonUnknownKID},
+		{"all encryption keys", "", 3, 0, ReasonUnknownKID},
+		{"mixed set", "", 10, 4, ""},
+		{"cap counts eligible keys only", "", 1, 16, ""},
+		{"over cap", longKID, 0, 17, ReasonUnknownKID},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var keys []jwk.Key
+			for i := range tt.enc + tt.sig {
+				pub := &decoy.priv.PublicKey
+				if tt.sig > 0 && i == tt.enc+tt.sig-1 {
+					pub = &good.priv.PublicKey
+				}
+				key, err := jwk.Import[jwk.Key](pub)
+				require.NoError(t, err)
+				require.NoError(t, key.Set(jwk.KeyIDKey, fmt.Sprintf("key-%d", i)))
+				usage := jwk.ForSignature
+				if i < tt.enc {
+					usage = jwk.ForEncryption
+				}
+				require.NoError(t, key.Set(jwk.KeyUsageKey, usage))
+				keys = append(keys, key)
+			}
+			js := newJWKSServer(t, keys...)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			kid := tt.kid
+			if kid == "" {
+				kid = "unmatched"
+			}
+			p, err := v.Validate(t.Context(), good.mint(t, cfg.Issuer, withKid(kid)))
+			if tt.wantReason == "" {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.False(t, PossiblyOpaque(err))
+			if tt.sig == 17 {
+				assert.Contains(t, err.Error(), "limit of 16 eligible keys")
+				assert.NotContains(t, err.Error(), longKID)
+				assert.NotContains(t, err.Error(), strings.Repeat("x", 128))
+				assert.NotContains(t, err.Error(), "\r")
+				assert.NotContains(t, err.Error(), "\n")
+				assert.NotContains(t, err.Error(), "\x00")
+			}
+		})
+	}
+}
+
+func TestUnknownKIDFallbackJWKSFilters(t *testing.T) {
+	t.Parallel()
+
+	good := mintRSA(t, "good")
+	goodEC := mintEC(t, "ec")
+	goodEd := mintEd(t, "ed")
+	wrongCurve := mintECCurve(t, "wrong-curve", elliptic.P384())
+	x25519 := okpJWK(t, "x25519", "X25519", 32)
+	malformedEC := map[string]any{"kty": "EC", "crv": "P-256", "kid": "bad-ec", "x": "AAAA", "y": "AAAA"}
+	weak, _ := mintRawRSA(t, "fallback-weak", 1536, validConfig().Issuer)
+	enc := mintRSA(t, "filtered-enc")
+	require.NoError(t, enc.jwk.Set(jwk.KeyUsageKey, jwk.ForEncryption))
+	signOnly := mintRSA(t, "sign-only")
+	require.NoError(t, signOnly.jwk.Set(jwk.KeyOpsKey, jwk.KeyOperationList{jwk.KeyOpSign}))
+	declared := mintRSA(t, "declared")
+	require.NoError(t, declared.jwk.Set(jwk.AlgorithmKey, "RS384"))
+
+	tests := []struct {
+		name  string
+		bad   any
+		good  jwk.Key
+		sign  func(*testing.T, string, ...mintOption) string
+		cause keyRejection
+	}{
+		{"use enc", enc.jwk, good.jwk, good.mint, rejectKeyUse},
+		{"key_ops without verify", signOnly.jwk, good.jwk, good.mint, rejectKeyOps},
+		{"mismatched alg", declared.jwk, good.jwk, good.mint, rejectDeclaredAlg},
+		{"wrong EC curve", wrongCurve.jwk, goodEC.jwk, goodEC.mint, rejectCurve},
+		{"malformed EC placeholder", malformedEC, goodEC.jwk, goodEC.mint, rejectExport},
+		{"X25519 for EdDSA", x25519, goodEd.jwk, goodEd.mint, rejectCurve},
+		// jwx retains a placeholder for the weak RSA key that fails export.
+		{"weak RSA", rsaJWKJSON(t, "weak", &weak.PublicKey), good.jwk, good.mint, rejectExport},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			js := newJWKSServer(t)
+			serve := func(keys ...any) {
+				t.Helper()
+				doc, err := json.Marshal(map[string]any{"keys": keys})
+				require.NoError(t, err)
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write(doc)
+				})
+			}
+			serve(tt.bad)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			_, err = v.Validate(t.Context(), tt.sign(t, cfg.Issuer, withKid("missing")))
+			requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownKID)
+			assert.Contains(t, err.Error(), tt.cause.String())
+			assert.False(t, PossiblyOpaque(err))
+
+			serve(tt.bad, tt.good)
+			setLastRefresh(v, time.Time{})
+			p, err := v.Validate(t.Context(), tt.sign(t, cfg.Issuer, withKid("another-miss")))
+			require.NoError(t, err, "an ineligible key must not disqualify its sibling")
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
+}
+
 // TestConcurrentUnknownKidSingleRefresh proves the mutex+floor serializes
 // concurrent unknown-kid recoveries into exactly one refresh fetch.
 func TestConcurrentUnknownKidSingleRefresh(t *testing.T) {
@@ -1079,6 +1480,59 @@ func TestConcurrentUnknownKidSingleRefresh(t *testing.T) {
 	// refreshMu sees a fresh timestamp and skips the network. No race window.
 	assert.Equal(t, int32(1), js.hits.Load()-baseline,
 		"concurrent unknown-kid recoveries must be collapsed to exactly one refresh fetch")
+}
+
+func TestConcurrentUnknownKIDFallbackSingleRefresh(t *testing.T) {
+	t.Parallel()
+
+	for _, outage := range []bool{false, true} {
+		name := "success"
+		if outage {
+			name = "outage fails closed"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			good := mintRSA(t, "good")
+			js := newJWKSServer(t, good.jwk)
+			cfg := js.configFor()
+			cfg.UnknownKIDFallback = true
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			js.settle(t)
+			baseline := js.hits.Load()
+
+			if outage {
+				js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+					js.hits.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				})
+			}
+			token := good.mint(t, js.srv.URL, withKid("unmatched"))
+
+			const callers = 16
+			errs := make([]error, callers)
+			var wg sync.WaitGroup
+			wg.Add(callers)
+			for i := range callers {
+				go func() {
+					defer wg.Done()
+					_, errs[i] = v.Validate(t.Context(), token)
+				}()
+			}
+			wg.Wait()
+
+			for _, err := range errs {
+				if outage {
+					requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+			assert.Equal(t, int32(1), js.hits.Load()-baseline)
+		})
+	}
 }
 
 // TestUnknownKidNotNegativeCachedWithinFloor covers FIX 4: when an unknown kid
@@ -1237,6 +1691,248 @@ func TestMalformedTokens(t *testing.T) {
 			_, err := v.Validate(context.Background(), tt.token)
 			// PIN: CodeInvalidToken + ReasonMalformed (§8).
 			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.True(t, PossiblyOpaque(err), "not a JWT, so possibly opaque")
+		})
+	}
+}
+
+func TestStrictHeader(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+
+	hdr := func(format string, args ...any) []byte { return fmt.Appendf(nil, format, args...) }
+	tests := []struct {
+		name       string
+		header     []byte
+		wantOK     bool
+		wantReason Reason
+		wantOpaque bool
+	}{
+		{name: "kid twice", header: hdr(`{"alg":"RS256","kid":%q,"kid":%q}`, kid, kid), wantReason: ReasonMalformed},
+		{name: "alg twice, same value", header: hdr(`{"alg":"RS256","alg":"RS256","kid":%q}`, kid), wantReason: ReasonMalformed},
+		{name: "alg twice, none then RS256", header: hdr(`{"alg":"none","alg":"RS256","kid":%q}`, kid), wantReason: ReasonMalformed},
+		{name: "invalid UTF-8 in a string member", header: hdr("{\"alg\":\"RS256\",\"kid\":%q,\"typ\":\"\xff\"}", kid), wantReason: ReasonMalformed},
+		{name: "member Alg is an unknown member", header: hdr(`{"alg":"RS256","Alg":"none","kid":%q}`, kid), wantOK: true},
+		{name: "trailing data after the object", header: hdr(`{"alg":"RS256","kid":%q}x`, kid), wantReason: ReasonMalformed, wantOpaque: true},
+		// Only "Alg" is present, so the exact-name alg gate sees no alg.
+		{name: "capitalised Alg only", header: hdr(`{"Alg":"RS256","kid":%q}`, kid), wantReason: ReasonUnsupportedAlg},
+		{name: "lone surrogate escape in a string member", header: []byte(`{"alg":"RS256","kid":"` + kid + `","typ":"\ud800"}`), wantReason: ReasonMalformed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			token := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, tt.header, payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.wantOK {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.Equal(t, tt.wantOpaque, PossiblyOpaque(err))
+		})
+	}
+}
+
+// TestNonCanonicalHeaderBase64 pins that the header is decoded with the same
+// strict base64url as the verified parser, before the alg gate. The header
+// {"typ":"JWT"} is 13 bytes, so its raw base64url form is 18 characters
+// (length mod 4 == 2). Flipping the low bit of the last character sets one of
+// its four padding bits, which lax decoding ignores but strict decoding
+// refuses. The header has no alg, so the only way to get ReasonMalformed here
+// is the strict base64 check.
+func TestNonCanonicalHeaderBase64(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	header := []byte(`{"typ":"JWT"}`)
+	canonical := base64.RawURLEncoding.EncodeToString(header)
+	require.Equal(t, 2, len(canonical)%4, "header must encode to length mod 4 == 2")
+
+	last := strings.IndexByte(alphabet, canonical[len(canonical)-1])
+	require.GreaterOrEqual(t, last, 0)
+	altered := canonical[:len(canonical)-1] + string(alphabet[last^1])
+	require.NotEqual(t, canonical, altered)
+
+	// The test is only meaningful if strict rejects the altered segment and
+	// lax decodes it to the same bytes as the canonical header.
+	_, err = base64.RawURLEncoding.Strict().DecodeString(altered)
+	require.Error(t, err, "strict decoding must reject non-zero padding bits")
+	lax, err := base64.RawURLEncoding.DecodeString(altered)
+	require.NoError(t, err)
+	require.Equal(t, header, lax)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+	signed := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, fmt.Appendf(nil, `{"alg":%q,"kid":%q}`, testAlgRS256, kid), payload)
+	_, payloadAndSig, _ := strings.Cut(signed, ".")
+	token := altered + "." + payloadAndSig
+
+	_, err = v.Validate(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.True(t, PossiblyOpaque(err), "a header that fails strict base64 is not JWT-shaped")
+}
+
+func TestStrictPayload(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+	header := fmt.Appendf(nil, `{"alg":%q,"kid":%q,"typ":"JWT"}`, testAlgRS256, kid)
+
+	// basePayload is the default claims as JSON, without its closing brace, so
+	// a row can splice extra members on the end. Each row's extra member is
+	// appended after the real claims.
+	basePayload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+	withMembers := func(extra string) []byte {
+		return []byte(string(basePayload[:len(basePayload)-1]) + "," + extra + "}")
+	}
+
+	tests := []struct {
+		name       string
+		header     []byte
+		payload    []byte
+		method     jwt.SigningMethod
+		key        any
+		wantOK     bool
+		wantReason Reason
+		wantOpaque bool
+	}{
+		{
+			name:       "sub twice",
+			header:     header,
+			payload:    withMembers(`"sub":"bob"`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "act.sub twice",
+			header:     header,
+			payload:    withMembers(`"act":{"sub":"a","sub":"b"}`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "invalid UTF-8 in a string claim",
+			header:     header,
+			payload:    withMembers("\"name\":\"\xff\""),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "lone surrogate escape in a string claim",
+			header:     header,
+			payload:    withMembers(`"name":"\ud800"`),
+			wantReason: ReasonMalformed,
+		},
+		{
+			name:       "trailing data after the payload object",
+			header:     header,
+			payload:    []byte(string(basePayload) + " x"),
+			wantReason: ReasonMalformed,
+			wantOpaque: true,
+		},
+		{
+			// The alg gate runs first, so the repeated sub is never examined.
+			name:       "disallowed alg with a repeated sub",
+			header:     []byte(`{"alg":"HS256","typ":"JWT"}`),
+			payload:    withMembers(`"sub":"bob"`),
+			method:     jwt.SigningMethodHS256,
+			key:        []byte("unused-test-secret"),
+			wantReason: ReasonUnsupportedAlg,
+		},
+		{
+			name:    "valid nested act without repeats",
+			header:  header,
+			payload: withMembers(`"act":{"sub":"agent-1"}`),
+			wantOK:  true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			method, key := jwt.SigningMethod(jwt.SigningMethodRS256), any(rsaKey.priv)
+			if tt.method != nil {
+				method, key = tt.method, tt.key
+			}
+			token := signRaw(t, method, key, tt.header, tt.payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.wantOK {
+				require.NoError(t, err)
+				assert.Equal(t, testSubject, p.Subject)
+				return
+			}
+			requireAuthnError(t, err, CodeInvalidToken, tt.wantReason)
+			assert.Equal(t, tt.wantOpaque, PossiblyOpaque(err))
+		})
+	}
+}
+
+func TestSignRawRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	v, err := NewValidator(context.Background(), js.configFor())
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	kid, _ := rsaKey.jwk.KeyID()
+
+	// Field order gives the canonical member order: alg, kid, typ.
+	type jwsHeader struct {
+		Alg string `json:"alg"`
+		Kid string `json:"kid"`
+		Typ string `json:"typ,omitempty"`
+	}
+
+	tests := []struct {
+		name   string
+		header jwsHeader
+	}{
+		{name: "alg and kid", header: jwsHeader{Alg: testAlgRS256, Kid: kid}},
+		{name: "alg, kid and typ", header: jwsHeader{Alg: testAlgRS256, Kid: kid, Typ: "JWT"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			header, err := json.Marshal(tt.header)
+			require.NoError(t, err)
+
+			claims := defaultClaims(js.srv.URL)
+			claims["act"] = map[string]any{claimSub: "agent-1"}
+			payload, err := json.Marshal(claims)
+			require.NoError(t, err)
+
+			token := signRaw(t, jwt.SigningMethodRS256, rsaKey.priv, header, payload)
+			p, err := v.Validate(context.Background(), token)
+			require.NoError(t, err)
+			assert.Equal(t, testSubject, p.Subject)
 		})
 	}
 }
@@ -1360,6 +2056,19 @@ func TestPrincipalNeverContainsRawToken(t *testing.T) {
 	token := rsaKey.mint(t, js.srv.URL)
 	p, err := v.Validate(context.Background(), token)
 	require.NoError(t, err)
+
+	segments := strings.Split(token, ".")
+	require.Len(t, segments, 3)
+	decodedPayload, err := base64.RawURLEncoding.DecodeString(segments[1])
+	require.NoError(t, err)
+	decodedHeader, err := base64.RawURLEncoding.DecodeString(segments[0])
+	require.NoError(t, err)
+	require.NotNil(t, p.payload)
+	assert.Equal(t, decodedPayload, *p.payload.data)
+	assert.NotContains(t, string(*p.payload.data), token)
+	assert.NotContains(t, string(*p.payload.data), segments[0])
+	assert.NotContains(t, string(*p.payload.data), string(decodedHeader))
+	assert.NotContains(t, string(*p.payload.data), segments[2])
 
 	// The struct fields never carry the token.
 	assert.NotContains(t, p.Issuer, token)
@@ -1505,7 +2214,7 @@ func TestKeyAlgFilter(t *testing.T) {
 }
 
 // TestKeyExportEdgeCases unit-tests the internal key helpers directly. The
-// alg gate in Validate admits only RS/PS/ES algs, so the off-allowlist default
+// alg gate in Validate admits only allow-listed algs, so the off-allowlist default
 // branches below are unreachable through Validate; this test keeps them honest
 // as defense-in-depth and covers cross-type export failures.
 func TestKeyExportEdgeCases(t *testing.T) {
@@ -1514,7 +2223,7 @@ func TestKeyExportEdgeCases(t *testing.T) {
 	ecKey := mintEC(t, "ec-1")
 	rsaKey := mintRSA(t, "rsa-1")
 
-	// Non-RS/PS/ES algs hit the default (defensive) branches.
+	// Off-allowlist algs hit the default (defensive) branches.
 	assert.Equal(t, rejectKeyType, keyTypeMatchesAlg(ecKey.jwk, "HS256"))
 	assert.False(t, curveMatchesAlg("P-256", "HS256"))
 	_, err := exportKey(rsaKey.jwk, "HS256")
@@ -2236,7 +2945,7 @@ func TestAcceptedTokenTypes(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(v.Close)
 
-		accepted := []any{typAccessToken, "AT+JWT", "application/" + typAccessToken, "application/AT+JWT"}
+		accepted := []any{typAccessToken, "AT+JWT", "application/" + typAccessToken, typApplicationUpperAccessToken}
 		for _, typ := range accepted {
 			_, err := v.Validate(context.Background(), key.mint(t, js.srv.URL, withHeader("typ", typ)))
 			require.NoError(t, err, "typ %v must match the accepted type (case- and prefix-insensitive)", typ)
@@ -2257,6 +2966,52 @@ func TestAcceptedTokenTypes(t *testing.T) {
 		_, err = v.Validate(context.Background(), key.mint(t, js.srv.URL, withHeader("typ", 42)))
 		requireAuthnError(t, err, CodeInvalidToken, ReasonTokenType)
 	})
+}
+
+func TestValidateTokenTypeOptions(t *testing.T) {
+	t.Parallel()
+
+	key := mintRSA(t, "k1")
+	js := newJWKSServer(t, key.jwk)
+	payload, err := json.Marshal(defaultClaims(js.srv.URL))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name         string
+		header       string
+		allow        []string
+		deny         []string
+		allowMissing bool
+		want         Reason
+	}{
+		{"missing typ allowed", testHeaderWithoutTyp, []string{typAccessToken}, nil, true, ""},
+		{"missing typ refused by default", testHeaderWithoutTyp, []string{typAccessToken}, nil, false, ReasonTokenType},
+		{"empty typ is not missing", `{"alg":"RS256","kid":"k1","typ":""}`, []string{typAccessToken}, nil, true, ReasonTokenType},
+		{"listed typ accepted", testHeaderAccessTokenTyp, []string{typAccessToken}, nil, true, ""},
+		{"extra denied typ", testHeaderExtraDeniedTyp, nil, []string{typExtraDenied}, false, ReasonTokenKind},
+		{"extra denied typ with allow list", testHeaderExtraDeniedTyp, []string{typAccessToken}, []string{typExtraDenied}, true, ReasonTokenKind},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := js.configFor()
+			cfg.AcceptedTokenTypes = tt.allow
+			cfg.DeniedTokenTypes = tt.deny
+			cfg.AllowMissingTokenType = tt.allowMissing
+			v, err := NewValidator(context.Background(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			token := signRaw(t, jwt.SigningMethodRS256, key.priv, []byte(tt.header), payload)
+			p, err := v.Validate(context.Background(), token)
+			if tt.want != "" {
+				requireAuthnError(t, err, CodeInvalidToken, tt.want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
 }
 
 // TestParseBearerChecksLengthBeforeScanning pins the check ORDER: an oversized

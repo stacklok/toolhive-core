@@ -3,7 +3,7 @@ module github.com/stacklok/toolhive-core/redisconn/gcp
 go 1.27
 
 require (
-	github.com/stacklok/toolhive-core/redisconn v0.0.62
+	github.com/stacklok/toolhive-core/redisconn v0.0.65
 	golang.org/x/oauth2 v0.38.0
 )
 
@@ -12,5 +12,5 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/redis/go-redis/v9 v9.24.1 // indirect
 	go.uber.org/atomic v1.12.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 )

@@ -34,43 +34,112 @@
 //   - The iss claim must equal Config.Issuer byte for byte.
 //   - Config needs Audiences. To skip the audience check, set
 //     AllowAnyAudience. An empty Audiences list alone is an error.
-//   - Only RS, PS and ES algorithms are accepted (256, 384 and 512). The
-//     algorithm none and the HMAC algorithms are refused. Config.Algs can
-//     narrow the list.
+//   - Only RS, PS and ES (256, 384 and 512) and EdDSA are accepted. EdDSA
+//     needs an Ed25519 key. The algorithm none and the HMAC algorithms are
+//     refused. Config.Algs can narrow the list.
 //   - RSA keys under 2048 bits are refused. A token with a crit header is
 //     refused.
 //   - The clock-skew tolerance is 60 seconds. The maximum is 2 minutes.
-//   - A token with a cnf claim is refused. Set AllowCNF to accept it.
-//   - A token whose typ is an ID-JAG, logout, security event, DPoP or token
-//     introspection type is refused with ReasonTokenKind.
-//   - The default HTTP client refuses private addresses and redirects. It
-//     stops after 15 seconds and reads at most 1 MiB. A client that you
-//     supply in Config.HTTPClient does not get the private-address check.
+//   - Expired tokens are rejected once the clock-skew tolerance ends.
+//     Config.ExpiredTokenAdmission is off by default.
+//   - A token with a cnf claim is refused. Set AllowCNF to accept it; the
+//     token is then treated as a bearer token and its key binding (DPoP or
+//     mTLS) is not checked.
+//   - A token whose typ is an ID-JAG, Workload Authorization Grant, logout,
+//     security event, DPoP or token introspection type is refused with
+//     ReasonTokenKind. DeniedTokenTypes adds types to that deny list.
+//     AllowMissingTokenType accepts a token without a typ when an allow list is
+//     set.
+//   - The default HTTP client refuses private addresses. It stops after 15
+//     seconds and reads at most 1 MiB. A client that you supply in
+//     Config.HTTPClient does not get the private-address check.
+//   - Discovery and JWKS fetches follow a redirect only when it keeps the
+//     host and port and stays on https when it started there, at most 10 of
+//     them. Set Config.Redirects to RedirectsNone to refuse every redirect.
+//   - If a JWKS refresh for an unknown kid fails, validation returns
+//     CodeUnavailable/ReasonKeysUnavailable (HTTP 503). Recovery attempts
+//     suppressed by the one-second refresh limit return the same failure.
 //   - Construction fails if discovery or the first JWKS fetch fails. With a
 //     KeyProvider, a failed fetch is not fatal. With ProviderOnly, nothing is
 //     fetched.
+//   - Background JWKS refresh runs every 15 minutes by default, ignoring the
+//     issuer's Cache-Control and Expires headers. Set Config.JWKSRefreshInterval
+//     to a value from 30 seconds to 24 hours, inclusive. Leave it unset with
+//     ProviderOnly.
+//   - An unknown kid returns ReasonUnknownKID by default if it remains unknown
+//     after up to one rate-limited JWKS refresh. Set Config.UnknownKIDFallback
+//     to try eligible keys when no key matches a nonempty kid (with JWKS only,
+//     or directly against provider keys with ProviderOnly). Fallback never runs
+//     if a key matches the kid, even if that key is unusable or the signature
+//     fails. Fallback tries up to 16 eligible keys; if none or more than 16 are
+//     eligible, it returns ReasonUnknownKID.
 //   - MaxTokenLifetime and MaxJWKSStaleness are off. Turn them on if you need
 //     them. MaxJWKSStaleness turns an issuer outage into CodeUnavailable.
+//
+// # Strict decoding
+//
+// The header and the payload are decoded strictly, with no option to change
+// that. A token is refused as ReasonMalformed if either segment has a member
+// name that repeats at any depth, invalid UTF-8, or a lone surrogate escape
+// such as \ud800.
+//
+// RFC 7515 Section 4 lets a parser reject repeated header names or keep the
+// last one. This package rejects them, as I-JSON (RFC 7493) does, and applies
+// the same rule to the payload. Every parser that reads the signed token then
+// sees the same values.
+//
+// PossiblyOpaque reports false for such a token. The token is a JWT, not an
+// opaque token. Introspecting it would let the issuer's own parser decide
+// which repeated value it meant.
 //
 // # What the caller must still do
 //
 // A valid token is not yet an allowed request. You must still do these things.
 //
+//   - If you enable Config.ExpiredTokenAdmission, check
+//     !p.AdmittedAfterExpiry.IsZero() before starting new operations, granting
+//     new access, or loading or exchanging upstream credentials. Do none of
+//     these for a principal admitted after expiry. Do not share a Validator
+//     or TrustSet configured with this policy with code that ignores
+//     AdmittedAfterExpiry. Otherwise valid tokens within Leeway pass normally:
+//     AdmittedAfterExpiry is zero and Admit is not called. Set
+//     DisableLeeway: true to apply the policy right at exp.
 //   - Check scopes. Call Principal.RequireScopes. It checks only the scope
 //     claim, or scp when scope is absent. It does not read roles. A token
 //     with no scopes fails every RequireScopes call that names a scope.
 //   - Choose your own identity claim. Principal.Subject is the sub claim. It
 //     is unique only within one issuer, and some issuers need another claim.
+//   - Check the client when the audience cannot identify it. Some issuers
+//     give every client the same aud. Add the ClientCheck that RequireClient
+//     returns to Config.Checks to allow only named clients. Read the client
+//     later with ClientCheck.ClientID, which reads the claims the check
+//     used. Checks are combined with AND, so a second RequireClient check
+//     narrows access. To allow several clients, use one allowed list. For
+//     different clients per issuer, set a check on each Trust. Wrap the
+//     check in a CheckFunc to exempt tokens such as delegated ones carrying
+//     act. That is safe only when the issuer alone mints act. If a client
+//     can influence act, for example through token-exchange parameters, it
+//     can skip the allow-list.
 //   - Qualify every claim by Principal.Trust. A claim such as email or groups
 //     means something only for the issuer that signed it. Never compare a
 //     claim from one trust with a claim from another.
+//   - Read how the token was verified from Principal.Verification, not from
+//     your own Config. KeySource says whether an in-process KeyProvider key
+//     or a JWKS key checked the signature, Audience is the configured
+//     audience that matched, and IssuerEnforced says Config.Issuer was set.
+//     The facts are relative to the trust that verified the token. A
+//     Principal you build yourself reads as no key source, so extra trust
+//     granted on KeySourceProvider fails closed.
 //   - Read Principal.Claims as JSON types. A number is a float64. An array is
-//     a []any. An object is a map[string]any.
+//     a []any. An object is a map[string]any. For the exact bytes of a claim,
+//     such as a large integer or a value you hash, call Principal.RawClaim.
 //   - Map errors to responses. Use (*Error).HTTPStatus, not Code.HTTPStatus:
 //     only the method on *Error answers missing credentials with 401. When
-//     (*Error).MissingCredentials reports true, send a bare
-//     "WWW-Authenticate: Bearer" challenge with no error, error_description
-//     or scope parameter (RFC 6750 §3.1). CodeUnavailable is not an OAuth2
+//     (*Error).MissingCredentials reports true, send a "WWW-Authenticate:
+//     Bearer" challenge with no error or error_description parameter (RFC
+//     6750 §3.1). It may carry the configured scope, which the MCP
+//     authorization specification asks for. Challenge.WriteError does all of
+//     this. CodeUnavailable is not an OAuth2
 //     error value: return a plain 503. Use PossiblyOpaque to find a token
 //     that may be opaque and need introspection.
 //   - Add rules with Config.Checks when the built-in rules are not enough.
@@ -90,8 +159,12 @@
 // A TrustSet cannot change. To change the trusts, build a new set, swap it in
 // with an atomic.Pointer, and call Close on the old set. NewTrustSet returns
 // the set and a []TrustError. The set holds every trust that built. A trust
-// that failed to build is not in the set, and its tokens fail with
-// ReasonUnknownIssuer.
+// that failed to build for a reason that may pass, such as an issuer that is
+// down, is kept as a placeholder. Its TrustError wraps ErrTrustUnavailable, and
+// its tokens fail with CodeUnavailable and ReasonKeysUnavailable. The set does
+// not retry it; build a new set later. Any other trust that failed to build is
+// not in the set, and its tokens fail with ReasonUnknownIssuer. Pass a token to
+// another verifier only on ReasonUnknownIssuer, never on CodeUnavailable.
 //
 // Set Trust.NotAfter to the time when the data of a trust goes stale. After
 // that time, its tokens fail with CodeUnavailable and ReasonTrustStale.

@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -36,16 +38,20 @@ type KeyProvider interface {
 	// PublicKeys returns the currently valid verification keys. It is called
 	// per validation, so an implementation that computes or reads keys should
 	// cache them itself; this package deliberately does not, so that key
-	// rotation inside the provider takes effect immediately.
+	// rotation inside the provider takes effect immediately. An error is
+	// reported as CodeUnavailable with ReasonKeysUnavailable. To report
+	// ReasonKeysStale instead, return (or wrap) an *Error with CodeUnavailable
+	// and that reason; other reasons are normalized to ReasonKeysUnavailable.
 	PublicKeys(ctx context.Context) ([]PublicKey, error)
 }
 
 // PublicKey is one verification key offered by a KeyProvider.
 type PublicKey struct {
-	// KeyID is the JWK kid this key answers to. It may be empty, in which case
-	// the key is considered a candidate for any token — including one that
-	// carries a kid, since an embedded issuer with a single key commonly omits
-	// it on one side or the other.
+	// KeyID is the JWK kid this key answers to. By default an empty KeyID
+	// matches any token, since an embedded issuer with a single key commonly
+	// omits it. With [Config.UnknownKIDFallback] (requires ProviderOnly), an
+	// empty KeyID is not an exact match: it is eligible for kid-less tokens
+	// and provider fallback.
 	KeyID string
 
 	// Alg optionally restricts the key to a single JWA algorithm (e.g.
@@ -54,9 +60,9 @@ type PublicKey struct {
 	// JWKS keys.
 	Alg string
 
-	// Key is the public key itself: *rsa.PublicKey or *ecdsa.PublicKey. Any
-	// other type is rejected, since the algorithm allow-list admits only RSA
-	// and ECDSA families.
+	// Key is the public key itself: *rsa.PublicKey, *ecdsa.PublicKey or
+	// ed25519.PublicKey (for EdDSA). Any other type is
+	// rejected.
 	Key crypto.PublicKey
 }
 
@@ -69,15 +75,18 @@ type PublicKey struct {
 // alg family, is skipped rather than handed to the verifier. Without the type
 // backstop an ECDSA key could be offered to an RS256 verification path.
 func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, keyRejection) {
+	return selectProviderCandidates(keys, kid, alg, maxKeyCandidates, false)
+}
+
+// selectProviderCandidates filters by kid and algorithm, stopping at limit
+// eligible keys. With no kid it considers all keys, as on the JWKS path.
+func selectProviderCandidates(keys []PublicKey, kid, alg string, limit int, exactKID bool) ([]crypto.PublicKey, keyRejection) {
 	var out []crypto.PublicKey
 	// why mirrors candidateKeys: the cause for a key that matched the kid filter
 	// but was then found ineligible, so an empty set stays diagnosable.
 	why := rejectNone
 	for _, pk := range keys {
-		// A key that declares a kid must match the token's kid when the token
-		// carries one. A key with no kid is always a candidate: an embedded
-		// issuer with one key often omits it.
-		if pk.KeyID != "" && kid != "" && pk.KeyID != kid {
+		if !providerKeyMatchesKID(pk.KeyID, kid, exactKID) {
 			continue
 		}
 		if pk.Alg != "" && pk.Alg != alg {
@@ -93,7 +102,7 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 			continue
 		}
 		out = append(out, pk.Key)
-		if len(out) == maxKeyCandidates {
+		if len(out) == limit {
 			break
 		}
 	}
@@ -103,11 +112,32 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 	return out, why
 }
 
-// providerKeyTypeMatchesAlg enforces that a provider key's Go type is consistent
-// with the token's alg family. It is the KeyProvider analogue of
-// keyTypeMatchesAlg, which does the same job for a jwk.Key.
+// providerKeyMatchesKID reports whether a provider key carrying keyID matches
+// a token carrying tokenKID. An empty tokenKID matches every key; with
+// exactKID unset, an empty keyID also matches any tokenKID.
+func providerKeyMatchesKID(keyID, tokenKID string, exactKID bool) bool {
+	if tokenKID == "" {
+		return true
+	}
+	if keyID == tokenKID {
+		return true
+	}
+	return !exactKID && keyID == ""
+}
+
+// providerKeyTypeMatchesAlg checks the Go key's type, curve and strength. The
+// JWKS path applies the same checks after export.
 func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 	switch {
+	case alg == algEdDSA:
+		pub, ok := key.(ed25519.PublicKey)
+		if !ok {
+			return rejectKeyType
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			return rejectExport
+		}
+		return rejectNone
 	case strings.HasPrefix(alg, "RS"), strings.HasPrefix(alg, "PS"):
 		pub, ok := key.(*rsa.PublicKey)
 		// Guard the dereferences: a nil pointer or nil modulus panics in
@@ -145,20 +175,30 @@ func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 		}
 		return rejectNone
 	default:
-		// Unreachable via Validate: the alg gate admits only RS/PS/ES.
+		// Unreachable via Validate: the alg gate admits only the allow-listed algs.
 		return rejectKeyType
 	}
 }
 
-// keysFromProvider asks the provider for candidates. A provider error is
-// reported as CodeUnavailable, not as an invalid token: the verifier could not
-// make a determination, exactly as with an unreachable JWKS.
-func (v *Validator) keysFromProvider(ctx context.Context, kid, alg string) ([]crypto.PublicKey, keyRejection, error) {
+// keysFromProvider asks the provider for keys. A provider error is reported
+// as CodeUnavailable: the verifier could not make a determination.
+func (v *Validator) keysFromProvider(ctx context.Context) ([]PublicKey, error) {
 	keys, err := v.cfg.KeyProvider.PublicKeys(ctx)
 	if err != nil {
-		return nil, rejectNone, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		// Keep a provider's keys_stale reason and retry hint, but always return
+		// a fresh *Error that wraps the whole provider error, so errors.Is and
+		// errors.As still reach every cause. Any other reason is normalized to
+		// keys_unavailable, so a provider cannot turn an outage into a
+		// credential failure or a routing signal.
+		out := &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: fmt.Errorf("key provider failed: %w", err)}
+		var unavailable *Error
+		if errors.As(err, &unavailable) && unavailable != nil && unavailable.Code == CodeUnavailable &&
+			(unavailable.Reason == ReasonKeysStale || unavailable.Reason == ReasonKeysUnavailable) {
+			out.Reason = unavailable.Reason
+			out.retryAfter = unavailable.retryAfter
+		}
+		return nil, out
 	}
-	candidates, why := providerCandidates(keys, kid, alg)
-	return candidates, why, nil
+	return keys, nil
 }

@@ -8,15 +8,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/stacklok/toolhive-core/authn/internal/jwtpeek"
+	"github.com/stacklok/toolhive-core/networking"
 )
 
 const (
@@ -24,9 +27,6 @@ const (
 	maxParallelBuilds = 16
 	// maxTrustIDLength bounds Trust.ID, which reaches logs and errors.
 	maxTrustIDLength = 256
-	// maxQuoted bounds how many bytes of an attacker-supplied value reach an
-	// error message.
-	maxQuoted = 64
 )
 
 // Trust is one issuer a TrustSet accepts tokens from.
@@ -46,7 +46,18 @@ type Trust struct {
 	Tag any
 }
 
-// TrustError reports a trust NewTrustSet did not install, and why.
+// ErrTrustUnavailable marks a TrustError for a trust that failed to build for
+// a reason that may pass, such as its issuer or key set being unreachable.
+// Unlike any other TrustError, such a trust is in the set, as a placeholder:
+// Verify answers its tokens with CodeUnavailable and ReasonKeysUnavailable,
+// not ReasonUnknownIssuer. The set never retries a placeholder; build a new
+// set to try again. For a TrustError te returned by NewTrustSet, use
+// errors.Is(&te, ErrTrustUnavailable).
+var ErrTrustUnavailable = errors.New("authn: trust unavailable")
+
+// TrustError reports a trust that failed to build, and why. A TrustError that
+// wraps ErrTrustUnavailable is installed in the set as a placeholder; any other
+// is not installed.
 type TrustError struct {
 	ID  string
 	Err error
@@ -77,6 +88,10 @@ type trustEntry struct {
 	ref      TrustRef
 	v        *Validator
 	notAfter time.Time
+	// unavailable marks a placeholder: the trust failed to build for a
+	// transient reason and has no validator. Verify answers its tokens with
+	// CodeUnavailable and ReasonKeysUnavailable and makes no request.
+	unavailable bool
 }
 
 // SetOption configures a TrustSet.
@@ -118,12 +133,29 @@ func WithProviderOnly() SetOption {
 }
 
 // NewTrustSet validates the trusts, builds a validator for each valid one and
-// returns a set holding every trust that built. Each trust that did not is
-// reported in the returned errors, in input order; a caller that needs all of
-// them treats any error as fatal. A trust that failed to build is absent from
-// the set, so its tokens get ReasonUnknownIssuer from Verify, not
-// CodeUnavailable. A caller that must not fall through to another verifier
-// when a trust is missing treats the returned errors as fatal.
+// returns a set holding every trust that built. Each trust that failed is
+// reported in the returned errors, in input order, so a caller that needs every
+// trust treats any error as fatal.
+//
+// A trust whose build fails for a reason that may pass is kept in the set as a
+// placeholder. The same rule applies to both OIDC discovery and the first JWKS
+// fetch: a network error, a DNS error, a timeout, a cancelled or expired ctx, a
+// TLS alert sent by the server, or an HTTP status of 5xx, 408 or 429 is
+// transient. Verify answers the tokens of a placeholder with CodeUnavailable
+// and ReasonKeysUnavailable, which carries the default retry hint, so it is a
+// 503 with Retry-After. Its TrustError wraps ErrTrustUnavailable and the cause.
+// A caller that wants to start while an issuer is down checks
+// errors.Is(&te, ErrTrustUnavailable) on each TrustError and builds a new set
+// later. Callers should alert on placeholders that persist across rebuilds
+// (for example, a typo in a hostname that keeps failing DNS). The set never
+// retries a placeholder, and a placeholder makes no request when Verify runs.
+//
+// Every other failure leaves the trust out of the set, so its tokens get
+// ReasonUnknownIssuer from Verify. These are the refusals below, a bad
+// discovery document, a JWKS body that does not parse, an HTTP 4xx other than
+// 408 and 429, a TLS certificate error, a refusal by the egress policy (a
+// private address or a refused redirect), and any other error not known to be
+// transient. A ProviderOnly trust does no I/O, so it is never a placeholder.
 //
 // A trust is refused when its ID is empty, too long or has control
 // characters; when its Config is invalid or has no Issuer; when
@@ -140,10 +172,15 @@ func WithProviderOnly() SetOption {
 // colliding issuer lets that party deny service to another trust. Such a feed
 // must reject collisions when trusts are registered.
 //
-// ctx bounds construction, including discovery and the first JWKS fetch,
-// which run in parallel. The validators' background JWKS refresh lives until
-// Close. A set whose trusts are all ProviderOnly holds no goroutines and needs
-// no Close.
+// ctx bounds construction, including discovery and the first JWKS fetch.
+// Trusts build in parallel with bounded concurrency; for each trust, discovery
+// (which retries transient failures with exponential backoff) and the first
+// JWKS fetch run in sequence, each bounded by an internal per-stage timeout so
+// a hanging endpoint cannot block indefinitely. A caller that must start fast
+// passes a ctx with a short deadline; once ctx has expired, every trust
+// without a KeyProvider normally becomes a placeholder. The validators'
+// background JWKS refresh lives until Close. A set whose trusts are all
+// ProviderOnly holds no goroutines and needs no Close.
 func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*TrustSet, []TrustError) {
 	sc := setConfig{clock: time.Now}
 	for _, o := range opts {
@@ -167,6 +204,7 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 	refuseShared(trusts, errs, "issuer", func(t Trust) string { return strings.TrimRight(t.Config.Issuer, "/") })
 
 	built := make([]*Validator, len(trusts))
+	buildFailed := make([]bool, len(trusts))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, maxParallelBuilds)
 	for i := range trusts {
@@ -178,20 +216,37 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i])
+			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i], false)
+			buildFailed[i] = errs[i] != nil
 		}()
 	}
 	wg.Wait()
 
 	var report []TrustError
 	for i, t := range trusts {
+		ref := TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag}
 		if errs[i] != nil {
-			report = append(report, TrustError{ID: t.ID, Err: errs[i]})
+			// Only a build error can make a placeholder: every earlier
+			// refusal is permanent.
+			placeholder := buildFailed[i] && isTransientBuild(errs[i])
+			err := errs[i]
+			if placeholder {
+				err = fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+			}
+			report = append(report, TrustError{ID: t.ID, Err: err})
+			if placeholder {
+				s.routes[t.Config.Issuer] = &trustEntry{
+					ref:         ref,
+					unavailable: true,
+					notAfter:    t.NotAfter,
+				}
+			}
 			continue
 		}
 		built[i].policy.trustID = t.ID
+		built[i].trustRef = ref
 		s.routes[t.Config.Issuer] = &trustEntry{
-			ref:      TrustRef{ID: t.ID, Issuer: t.Config.Issuer, Tag: t.Tag},
+			ref:      ref,
 			v:        built[i],
 			notAfter: t.NotAfter,
 		}
@@ -258,10 +313,24 @@ func (s *TrustSet) Close() {
 //
 // A token that is not a JWT is CodeInvalidToken with ReasonMalformed, so
 // PossiblyOpaque works. A JWT whose `iss` no trust routes is ReasonUnknownIssuer
-// and no key is tried, so a caller can safely pass it to another verifier. A
-// trust past its NotAfter is CodeUnavailable with ReasonTrustStale. Otherwise
-// the result is what the trust's Validator would return. One clock reading
-// serves every temporal check.
+// and no key is tried, so a caller can safely pass it to another verifier. The
+// issuer peek decodes the payload before the chosen trust's alg gate runs, so
+// a token with a disallowed alg and a payload that fails the strict checks is
+// ReasonMalformed from Verify, while Validator.Validate reports
+// ReasonUnsupportedAlg for it. No key material is used before either check. A
+// trust past its NotAfter is CodeUnavailable with ReasonTrustStale, also when
+// it is a placeholder. A token for a placeholder trust is CodeUnavailable with
+// ReasonKeysUnavailable. Otherwise the result is what the trust's Validator
+// would return. One clock reading serves every temporal check.
+//
+// Verify uses only the selected trust's [Config.ExpiredTokenAdmission]. If
+// it calls [ExpiredTokenAdmission.Admit], the callback receives a principal
+// with [Principal.Trust] already set. If Admit allows the token, Verify
+// returns a principal with [Principal.AdmittedAfterExpiry] set.
+//
+// Only ReasonUnknownIssuer is safe to pass on to another verifier. Do not pass
+// a token that failed with CodeUnavailable to another verifier: its issuer is
+// known, and its trust is stale or its keys are not available.
 func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 	if s.closed.Load() {
 		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
@@ -281,42 +350,40 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonTrustStale,
 			err: fmt.Errorf("trust %q is past its NotAfter %s", e.ref.ID, e.notAfter.UTC().Format(time.RFC3339))}
 	}
-	p, err := e.v.validateAt(ctx, raw, now)
-	if err != nil {
-		return Principal{}, err
+	if e.unavailable {
+		return Principal{}, unavailableError(e.ref.ID)
 	}
-	p.Trust = e.ref
-	return p, nil
+	return e.v.validateAt(ctx, raw, now)
 }
 
-// unverifiedIssuer applies the structural checks every token gets and reads the
-// `iss` claim from the unverified payload, as a string only. The value is not
-// trusted: it only picks the trust whose validator then verifies the token,
-// including that the verified `iss` equals the trust's issuer. A missing or
-// non-string `iss` returns "", which no trust routes.
+// unverifiedIssuer reads the `iss` claim from the unverified token, as a string
+// only. The header and payload pass the same strict checks Validate applies
+// (unverifiedAlg and unverifiedPayload), so a repeated `iss`, or any other
+// repeated name, is refused before routing and no trust is chosen. The value
+// is not trusted: it only picks the trust whose validator then verifies the
+// token, including that the verified `iss` equals the trust's issuer. A
+// missing or non-string `iss` returns "", which no trust routes.
 func unverifiedIssuer(token string) (string, error) {
 	malformed := func(err error) error {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
 	}
-	if token == "" {
-		return "", malformed(errors.New("empty token"))
-	}
-	if len(token) > maxTokenLength {
-		return "", malformed(fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength))
-	}
-	if _, err := unverifiedAlg(token); err != nil {
+	hdrB64, payB64, err := jwtpeek.SplitCompact(token, maxTokenLength)
+	if err != nil {
 		return "", malformed(err)
 	}
-	// unverifiedAlg has checked that there are three segments.
-	raw, err := jwt.NewParser(jwt.WithStrictDecoding()).DecodeSegment(strings.Split(token, ".")[1])
-	if err != nil {
-		return "", malformed(fmt.Errorf("failed to decode payload segment: %w", err))
+	if _, hdrErr := unverifiedAlg(hdrB64); hdrErr != nil {
+		return "", hdrErr
+	}
+	raw, payErr := unverifiedPayload(payB64)
+	if payErr != nil {
+		return "", payErr
 	}
 	// A map keeps the match on "iss" exact: decoding into a struct would also
-	// match "ISS" and let it override "iss".
+	// match "ISS" and let it override "iss". Preserve null as a missing issuer
+	// for bearer routing, rather than rejecting it as a malformed segment.
 	var claims map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", malformed(fmt.Errorf("failed to parse payload JSON: %w", err))
+		return "", malformed(errors.New("token payload is not a JSON object"))
 	}
 	var iss string
 	if json.Unmarshal(claims["iss"], &iss) != nil {
@@ -325,16 +392,59 @@ func unverifiedIssuer(token string) (string, error) {
 	return iss, nil
 }
 
-// quoteUntrusted renders an attacker-supplied value for an error message:
-// truncated to maxQuoted bytes and quoted, so control characters and line
-// breaks cannot forge log lines.
-func quoteUntrusted(s string) string {
-	if len(s) <= maxQuoted {
-		return strconv.Quote(s)
-	}
-	cut := maxQuoted
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return strconv.Quote(s[:cut]) + "...(truncated)"
+// retryableStatus reports whether an HTTP status means "try again later".
+func retryableStatus(code int) bool {
+	return code >= 500 || code == http.StatusRequestTimeout || code == http.StatusTooManyRequests
 }
+
+// isTransientBuild reports whether a validator construction error may pass on
+// a later attempt. The same rule applies to OIDC discovery and the first JWKS
+// fetch: a refusal by the egress policy, a bad discovery document, an
+// unparseable JWKS body, a TLS certificate error, a non-retryable HTTP status
+// and any error not recognised as transient are permanent.
+//
+// Go reports a TLS alert sent by the server, such as a demand for a client
+// certificate or no common TLS version, as a *net.OpError, so it is treated as
+// transient here.
+func isTransientBuild(err error) bool {
+	var status *httpStatusError
+	var redirect *errRedirectRefused
+	switch {
+	// Keep the egress-policy sentinels ahead of the *net.OpError check below:
+	// the private-IP dialer wraps networking.ErrPrivateIPAddress inside a
+	// *net.OpError, so reordering would misclassify it as transient.
+	case err == nil,
+		errors.Is(err, errDiscoveryNotTransient),
+		errors.Is(err, networking.ErrPrivateIPAddress),
+		errors.Is(err, networking.ErrRedirectRefused),
+		errors.As(err, &redirect):
+		return false
+	case errors.As(err, &status):
+		return retryableStatus(status.code)
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled):
+		return true
+	}
+	// net/http wraps a connection closed before the response in *url.Error.
+	// EOF from parsing a response body is not wrapped and stays permanent.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && (errors.Is(urlErr.Err, io.EOF) || errors.Is(urlErr.Err, io.ErrUnexpectedEOF)) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	var dnsErr *net.DNSError
+	return errors.As(err, &opErr) || errors.As(err, &dnsErr)
+}
+
+// unavailableError is Verify's answer for a placeholder trust. It names the
+// trust only, never the build error.
+func unavailableError(id string) *Error {
+	return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		err: fmt.Errorf("trust %q is unavailable: it failed to build", id)}
+}
+
+func quoteUntrusted(s string) string { return jwtpeek.QuoteUntrusted(s) }

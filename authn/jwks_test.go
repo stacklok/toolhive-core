@@ -135,7 +135,7 @@ func TestNewValidatorJWKSRegistration(t *testing.T) {
 }
 
 // TestJWKSRefreshIntervalPinned proves the refresh cadence is pinned to
-// jwksRefreshInterval and not derived from the issuer's Cache-Control header:
+// defaultJWKSRefreshInterval and not derived from the issuer's Cache-Control header:
 // serving max-age=1 must NOT trigger a re-fetch once that second has passed
 // (the 15m pin is far outside the observation window).
 func TestJWKSRefreshIntervalPinned(t *testing.T) {
@@ -166,7 +166,84 @@ func TestJWKSRefreshIntervalPinned(t *testing.T) {
 	// re-fetched by now.
 	time.Sleep(3 * time.Second)
 	assert.Equal(t, baseline, fetches.Load(),
-		"Cache-Control: max-age=1 must not drive re-fetches; the interval is pinned at %s", jwksRefreshInterval)
+		"Cache-Control: max-age=1 must not drive re-fetches; the interval is pinned at %s", defaultJWKSRefreshInterval)
+}
+
+func TestJWKSRefreshIntervalWiring(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		interval time.Duration
+		constant time.Duration
+		minimum  time.Duration
+	}{
+		{"default", 0, 15 * time.Minute, 15 * time.Minute},
+		{"short", 5 * time.Minute, 5 * time.Minute, 5 * time.Minute},
+		{"long", 2 * time.Hour, 2 * time.Hour, 15 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			js := newJWKSServer(t)
+			cfg := js.configFor()
+			cfg.JWKSRefreshInterval = tt.interval
+			v, err := NewValidator(t.Context(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			resource, err := v.jwksCache.LookupResource(t.Context(), v.jwksURL)
+			require.NoError(t, err)
+			assert.Equal(t, tt.constant, resource.ConstantInterval())
+			assert.Equal(t, tt.minimum, resource.MinInterval())
+		})
+	}
+}
+
+func TestJWKSRefreshIntervalIgnoresCacheControl(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		cache     string
+		override  time.Duration
+		wantFetch bool
+	}{
+		{"custom interval ignores short max-age", "max-age=1", 0, false},
+		{"background ticks despite long max-age", "max-age=3600", time.Second, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			js := newJWKSServer(t)
+			js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+				js.hits.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", tt.cache)
+				_, _ = w.Write([]byte(emptyJWKS))
+			})
+			cfg := js.configFor()
+			cfg.JWKSRefreshInterval = 5 * time.Minute
+			v, err := newValidatorWithRefresh(t.Context(), t.Context(), cfg, tt.override)
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+
+			js.settle(t)
+			baseline := js.hits.Load()
+			require.Positive(t, baseline)
+			if tt.wantFetch {
+				// Two new fetches cannot be explained by a straggling startup fetch alone.
+				require.Eventually(t, func() bool { return js.hits.Load() >= baseline+2 },
+					5*time.Second, 20*time.Millisecond)
+				return
+			}
+			require.Never(t, func() bool { return js.hits.Load() > baseline },
+				2*time.Second, 20*time.Millisecond)
+			assert.Equal(t, baseline, js.hits.Load())
+		})
+	}
 }
 
 // TestJWKSWhitelistRestrictsFetches proves the httprc client is whitelisted to

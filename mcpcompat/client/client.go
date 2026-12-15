@@ -250,7 +250,6 @@ func (*Client) Start(_ context.Context) error { return nil }
 // by ID, skip Initialize and use the resume path instead (see resume.go). The
 // resume path is exercised by resume_test.go.
 func (c *Client) Initialize(ctx context.Context, request mcp.InitializeRequest) (*mcp.InitializeResult, error) {
-	ctx = withErrCapture(ctx)
 	for {
 		c.mu.Lock()
 		closing := c.closing
@@ -302,9 +301,9 @@ func (c *Client) Initialize(ctx context.Context, request mcp.InitializeRequest) 
 		return nil, err
 	}
 
-	session, err := gc.Connect(ctx, tr, nil)
+	session, err := connectWithErrorCapture(ctx, gc, tr, c.streamable != nil)
 	if err != nil {
-		return nil, mapConnectError(ctx, err)
+		return nil, err
 	}
 
 	c.client = gc

@@ -5,7 +5,11 @@ package authn
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -60,7 +64,7 @@ func TestBuildPrincipalCopiesClaims(t *testing.T) {
 	t.Parallel()
 
 	claims := jwt.MapClaims{"sub": "a", claimScope: "x", "nested": map[string]any{"k": "v"}, "list": []any{"i"}}
-	p := buildPrincipal(claims)
+	p := buildPrincipal(claims, nil, TrustRef{}, Verification{}, time.Time{})
 	p.Claims["nested"].(map[string]any)["k"] = testChanged
 	p.Claims["list"].([]any)[0] = testChanged
 	assert.Equal(t, "v", claims["nested"].(map[string]any)["k"])
@@ -81,4 +85,80 @@ func TestAlgs(t *testing.T) {
 
 	_, err = v.Validate(context.Background(), key.mint(t, js.srv.URL))
 	requireAuthnError(t, err, CodeInvalidToken, ReasonUnsupportedAlg)
+}
+
+func TestTrustRefJSONOmitsEmptyTrustDomain(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		ref  TrustRef
+		want bool
+	}{
+		{name: "empty trust domain is omitted", ref: TrustRef{ID: "a"}},
+		{name: "trust domain is kept", ref: TrustRef{ID: "a", TrustDomain: "example.org"}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data, err := json.Marshal(tt.ref)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, strings.Contains(string(data), "TrustDomain"))
+		})
+	}
+}
+
+func TestPrincipalExpiry(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name    string
+		claims  map[string]any
+		method  AuthMethod
+		want    bool
+		seconds int64
+		nanos   int
+	}{
+		{name: "whole seconds", claims: map[string]any{claimExp: float64(123)}, want: true, seconds: 123},
+		{name: "fraction kept", claims: map[string]any{claimExp: 123.125}, want: true, seconds: 123, nanos: 125_000_000},
+		{name: "out of range", claims: map[string]any{claimExp: 1e20}},
+		{name: "missing"},
+		{name: "null", claims: map[string]any{claimExp: nil}},
+		{name: "string", claims: map[string]any{claimExp: "123.125"}},
+		{name: "non-float Go number", claims: map[string]any{claimExp: int64(123)}},
+		{name: "verified method without raw claim ignores Claims", claims: map[string]any{claimExp: 123.125}, method: MethodSPIFFEJWT},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			p := Principal{Claims: tt.claims, method: tt.method}
+			got, ok := p.Expiry()
+			require.Equal(t, tt.want, ok)
+			if !tt.want {
+				require.Equal(t, time.Time{}, got)
+				return
+			}
+			require.Equal(t, tt.seconds, got.Unix())
+			require.Equal(t, tt.nanos, got.Nanosecond())
+			require.Same(t, time.UTC, got.Location())
+		})
+	}
+}
+
+func TestPrincipalExpiryVerifiedBearer(t *testing.T) {
+	t.Parallel()
+
+	key, js, v := newRawClaimValidator(t)
+	exp := time.Now().Add(time.Hour).Unix()
+	claims := defaultClaims(js.srv.URL)
+	claims[claimExp] = json.RawMessage(fmt.Sprintf("%d.5", exp))
+	payload, err := json.Marshal(claims)
+	require.NoError(t, err)
+	token := signRaw(t, jwt.SigningMethodRS256, key.priv, []byte(`{"alg":"RS256","kid":"k1"}`), payload)
+	p, err := v.Validate(context.Background(), token)
+	require.NoError(t, err)
+	require.Equal(t, MethodBearerJWT, p.Method())
+
+	// The mutable Claims map is not authoritative for a verified principal.
+	p.Claims[claimExp] = float64(42)
+	got, ok := p.Expiry()
+	require.True(t, ok)
+	require.Equal(t, time.Unix(exp, 500_000_000).UTC(), got)
 }

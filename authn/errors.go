@@ -83,6 +83,11 @@ const (
 	// 7662 introspection — use PossiblyOpaque to ask that, rather than
 	// comparing Code and Reason by hand; the Reason taxonomy may grow.
 	//
+	// The opaque-token meaning does not hold for a token that is a JWT but
+	// fails strict JSON decoding (repeated member names, invalid UTF-8, lone
+	// surrogates). That token is still ReasonMalformed, and PossiblyOpaque
+	// reports false for it.
+	//
 	// That opaque-token meaning applies ONLY to Validate. ParseBearer also
 	// returns ReasonMalformed, but with Code == CodeInvalidRequest (400): a
 	// malformed Authorization header is a broken request, not a
@@ -98,22 +103,27 @@ const (
 	// match any currently known key.
 	ReasonUnknownKID Reason = "unknown_kid"
 	// ReasonSignature indicates the signature did not verify against the
-	// selected key.
+	// selected key. For an X.509-SVID it covers any chain or leaf-profile
+	// failure: no chain to a bundle authority, a weak RSA key, a CA or
+	// signing leaf, or a missing required extension or key usage.
 	ReasonSignature Reason = "signature"
-	// ReasonExpired indicates the "exp" claim has passed.
+	// ReasonExpired indicates the "exp" claim has passed, or that a
+	// certificate in an X.509-SVID chain is past its NotAfter.
 	ReasonExpired Reason = "expired"
 	// ReasonExpirationMissing indicates the "exp" claim is absent. It is
 	// distinct from ReasonExpired (whose contract is "exp has passed"): the
 	// parser is configured with WithExpirationRequired, so a missing exp is
 	// a missing-claim failure, not a lifetime-expired one.
 	ReasonExpirationMissing Reason = "expiration_missing"
-	// ReasonNotYetValid indicates the "nbf" claim is in the future.
+	// ReasonNotYetValid indicates the "nbf" claim is in the future, or that
+	// a certificate in an X.509-SVID chain is before its NotBefore.
 	ReasonNotYetValid Reason = "not_yet_valid"
 	// ReasonIssuedInFuture indicates the "iat" claim is in the future
 	// beyond the configured clock skew.
 	ReasonIssuedInFuture Reason = "issued_in_future"
-	// ReasonLifetime indicates the token's total lifetime (exp - iat)
-	// exceeds the configured maximum.
+	// ReasonLifetime indicates the token's lifetime exceeds a configured
+	// bound: the total lifetime (exp - iat), the remaining lifetime (exp - now),
+	// or an exp too large to represent.
 	ReasonLifetime Reason = "lifetime"
 	// ReasonIssuer indicates the "iss" claim is missing or not in the
 	// trusted set.
@@ -144,9 +154,11 @@ const (
 	// operator hunting the wrong fault. The specific cause is in the log-only
 	// detail, never on the wire.
 	ReasonKeyUnsupported Reason = "key_unsupported"
-	// ReasonKeysStale indicates cached key material is older than the
-	// configured Config.MaxJWKSStaleness and a fresh fetch did not succeed, so
-	// it is no longer trusted; paired with CodeUnavailable.
+	// ReasonKeysStale indicates previously available key material is no longer
+	// trusted under the applicable freshness policy; paired with
+	// CodeUnavailable. For fetched JWKS, the cached keys are older than
+	// Config.MaxJWKSStaleness and a fresh fetch did not succeed. A KeyProvider
+	// may also report it under its own freshness policy.
 	//
 	// It is distinct from ReasonKeysUnavailable on purpose: keys_unavailable
 	// means the verifier never had usable key material, while keys_stale means
@@ -155,9 +167,10 @@ const (
 	// but different urgency — a revocation may already have been published.
 	ReasonKeysStale Reason = "keys_stale"
 	// ReasonTokenType indicates the "typ" header does not match any entry in
-	// Config.AcceptedTokenTypes (e.g. an ID token presented as an access
-	// token), or is present but not a string. The non-string case applies even
-	// when AcceptedTokenTypes is empty.
+	// Config.AcceptedTokenTypes (e.g. an ID token presented as an access token),
+	// or is present but not a string. A missing "typ" is refused only when
+	// AcceptedTokenTypes is non-empty and Config.AllowMissingTokenType is false;
+	// a present but empty "typ" is not missing.
 	ReasonTokenType Reason = "token_type"
 	// ReasonInvalidClaims indicates the token parsed as a structurally valid
 	// JWT but its claim set was rejected by golang-jwt for a reason this
@@ -168,8 +181,8 @@ const (
 	// introspecting, no matter which claim check subsequently failed it.
 	ReasonInvalidClaims Reason = "invalid_claims"
 	// ReasonTokenKind indicates the token is not an access token for this
-	// endpoint: its `typ` is on the default deny list, or it carries a `cnf`
-	// claim and Config.AllowCNF is not set.
+	// endpoint: its `typ` is on the default deny list or Config.DeniedTokenTypes,
+	// or it carries a `cnf` claim and Config.AllowCNF is not set.
 	ReasonTokenKind Reason = "token_kind"
 	// ReasonCheck indicates a Check rejected the token, returned an error or
 	// panicked.
@@ -177,7 +190,11 @@ const (
 	// ReasonUnknownIssuer indicates a TrustSet has no trust for the token's
 	// `iss` claim, or the token carries no string `iss`. No key was tried.
 	ReasonUnknownIssuer Reason = "unknown_issuer"
-	// ReasonTrustStale indicates the TrustSet trust for the token's issuer is
+	// ReasonUnknownTrustDomain indicates that a SPIFFE verifier did not claim
+	// the credential's trust domain. No key was tried; another verifier may try it.
+	ReasonUnknownTrustDomain Reason = "unknown_trust_domain"
+	// ReasonTrustStale indicates the trust that would verify the token (a
+	// TrustSet trust for its issuer, or a SPIFFE trust for its trust domain) is
 	// past its NotAfter; paired with CodeUnavailable.
 	ReasonTrustStale Reason = "trust_stale"
 	// ReasonScope indicates the token is valid but lacks a required scope;
@@ -201,12 +218,13 @@ const (
 // As a special case, a Validate failure with Code == CodeInvalidToken &&
 // Reason == ReasonMalformed means the token could not be parsed as a JWT at
 // all, and so may be an opaque token worth validating via RFC 7662
-// introspection — ToolHive layers that introspection above Validate. Use
-// PossiblyOpaque to ask this rather than comparing Code and Reason by hand:
-// it is the stable API, and the Reason taxonomy may grow. The contract is
-// specific to Validate: ParseBearer reports a malformed header as
-// CodeInvalidRequest + ReasonMalformed (400, broken request), which
-// PossiblyOpaque correctly reports as false.
+// introspection — ToolHive layers that introspection above Validate. That
+// pair is necessary but not sufficient: a JWT that fails strict JSON decoding
+// is also CodeInvalidToken + ReasonMalformed, and is not possibly opaque.
+// PossiblyOpaque is the only reliable test, and it is the stable API: the
+// Reason taxonomy may grow. The contract is specific to Validate: ParseBearer
+// reports a malformed header as CodeInvalidRequest + ReasonMalformed (400,
+// broken request), which PossiblyOpaque correctly reports as false.
 type Error struct {
 	// Code is the coarse, client-safe OAuth2 error code.
 	Code Code
@@ -218,6 +236,10 @@ type Error struct {
 	retryAfter time.Duration
 	// scopes are the scopes a CodeInsufficientScope error requires.
 	scopes []string
+	// notOpaque is set when the token is a JWT (three segments, strict
+	// base64url, JSON that encoding/json accepts) that fails strict JSON
+	// decoding; PossiblyOpaque reports false for it.
+	notOpaque bool
 }
 
 // RetryAfter returns how long a client should wait before retrying. It is
@@ -288,14 +310,20 @@ func (e *Error) Unwrap() error {
 	return e.err
 }
 
-// PossiblyOpaque reports whether err indicates the token could not be parsed as a
-// JWT at all, and so may be an opaque token worth validating via RFC 7662
+// PossiblyOpaque reports whether err indicates the token could not be parsed
+// as a JWT at all, and so may be an opaque token worth validating via RFC 7662
 // introspection.
 //
 // It is true only for a Validate failure (Code == CodeInvalidToken) with
 // Reason == ReasonMalformed; ParseBearer's CodeInvalidRequest failures are a
 // broken request, not a possibly-opaque token, and report false. A nil err
 // also reports false.
+//
+// A token whose segments are a JWT, but whose header or payload repeats a
+// member name, contains invalid UTF-8 or has a lone surrogate escape, is
+// ReasonMalformed yet reports false. A JWT is not an opaque token:
+// introspecting it would let the issuer's own parser settle which repeated
+// value it meant.
 //
 // Verified parity note: a token that is three base64url segments whose header
 // decodes to JSON without an "alg" member yields ReasonUnsupportedAlg, not
@@ -306,6 +334,9 @@ func (e *Error) Unwrap() error {
 func PossiblyOpaque(err error) bool {
 	var authnErr *Error
 	if !errors.As(err, &authnErr) {
+		return false
+	}
+	if authnErr.notOpaque {
 		return false
 	}
 	return authnErr.Code == CodeInvalidToken && authnErr.Reason == ReasonMalformed

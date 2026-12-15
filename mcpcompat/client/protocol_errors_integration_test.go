@@ -7,10 +7,13 @@ package client_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -146,6 +149,128 @@ func TestProtocolStatus_Bare404WithJSONRPCBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProtocolStatus_ContinuousListeningHandshake exercises the SDK's
+// connection-context GET between legacy initialize and notifications/initialized.
+func TestProtocolStatus_ContinuousListeningHandshake(t *testing.T) {
+	t.Parallel()
+	const (
+		modernVersion  = "2026-07-28"
+		listenerDetail = "standalone listener failed: "
+	)
+	for _, tc := range []struct {
+		name, version, contentType   string
+		wantFailure, cancelBeforeGET bool
+	}{
+		{name: "fatal listener", version: fallbackTestLegacyVersion, contentType: "text/event-stream", wantFailure: true},
+		{name: "fatal listener after cancellation", version: fallbackTestLegacyVersion, contentType: "text/event-stream",
+			wantFailure: true, cancelBeforeGET: true},
+		{name: "ignored listener", version: fallbackTestLegacyVersion, contentType: "text/plain"},
+		{name: "modern discovery", version: modernVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var discovers, initializes, notifies, gets atomic.Int32
+			ctx, cancel := context.WithTimeout(context.Background(), statusTestTimeout)
+			defer cancel()
+			ss := newStatusServer(t, func(w http.ResponseWriter, r *http.Request, call rpcCall) bool {
+				switch {
+				case call.Method == discoverMethod:
+					discovers.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"jsonrpc": "2.0", "id": call.ID,
+						"result": map[string]any{"supportedVersions": []string{tc.version}, "capabilities": map[string]any{}},
+					})
+				case call.Method == initializeMethod:
+					initializes.Add(1)
+					return false
+				case call.Method == "notifications/initialized":
+					notifies.Add(1)
+					return false
+				case r.Method == http.MethodGet:
+					gets.Add(1)
+					if tc.cancelBeforeGET {
+						cancel() // The GET uses the detached connection context.
+					}
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(http.StatusNotImplemented)
+					_, _ = io.WriteString(w, listenerDetail+strings.Repeat("x", 2*maxCapturedBody)+"TAIL-MARKER")
+				default:
+					return false
+				}
+				return true
+			})
+			hc := ss.Client()
+			counter := &listenerReadCounter{RoundTripper: hc.Transport}
+			hc.Transport = counter
+			c, err := client.NewStreamableHttpClient(ss.URL, transport.WithHTTPBasicClient(hc), transport.WithContinuousListening())
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+			res, err := c.Initialize(ctx, initRequest())
+
+			assert.EqualValues(t, 1, discovers.Load())
+			if tc.version == modernVersion {
+				require.NoError(t, err)
+				assert.Equal(t, modernVersion, res.ProtocolVersion)
+				assert.Zero(t, initializes.Load())
+				assert.Zero(t, notifies.Load())
+				assert.Zero(t, gets.Load())
+				return
+			}
+			assert.EqualValues(t, 1, initializes.Load())
+			assert.EqualValues(t, 1, gets.Load())
+			assert.EqualValues(t, 1, counter.closes.Load(), "SDK closes the original GET body")
+			if tc.wantFailure {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "standalone SSE stream")
+				if tc.cancelBeforeGET {
+					assert.NotContains(t, err.Error(), listenerDetail)
+				} else {
+					assert.Contains(t, err.Error(), "request failed with status 501: "+listenerDetail)
+				}
+				assert.NotContains(t, err.Error(), "TAIL-MARKER")
+				assert.EqualValues(t, maxCapturedBody, counter.bytesRead.Load(), "reads of the original listener body")
+				assert.Zero(t, notifies.Load())
+				assert.False(t, c.IsInitialized())
+			} else {
+				require.NoError(t, err)
+				assert.EqualValues(t, 1, notifies.Load())
+				assert.Zero(t, counter.reads.Load(), "ignored listener body must not be read")
+			}
+		})
+	}
+}
+
+type listenerReadCounter struct {
+	http.RoundTripper
+	reads, bytesRead, closes atomic.Int64
+}
+
+func (c *listenerReadCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := c.RoundTripper.RoundTrip(req)
+	if err == nil && req.Method == http.MethodGet {
+		resp.Body = &countedListenerBody{ReadCloser: resp.Body, counter: c}
+	}
+	return resp, err
+}
+
+type countedListenerBody struct {
+	io.ReadCloser
+	counter *listenerReadCounter
+}
+
+func (b *countedListenerBody) Read(p []byte) (int, error) {
+	b.counter.reads.Add(1)
+	n, err := b.ReadCloser.Read(p)
+	b.counter.bytesRead.Add(int64(n))
+	return n, err
+}
+
+func (b *countedListenerBody) Close() error {
+	b.counter.closes.Add(1)
+	return b.ReadCloser.Close()
 }
 
 // TestProtocolStatus_ErrorBodyIsBounded verifies an oversized error body neither

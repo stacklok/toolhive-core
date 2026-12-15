@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -38,10 +39,11 @@ const (
 	// body itself (up to ~1GB); 1 MiB is generous for any legitimate JWKS or
 	// discovery document.
 	maxResponseBody = 1 << 20
-	// jwksRefreshInterval is the pinned background refresh cadence for cached
-	// JWKS key material. Pinning it prevents the issuer's Cache-Control/Expires
-	// headers from controlling how long key material is trusted locally.
-	jwksRefreshInterval = 15 * time.Minute
+	// The background JWKS refresh cadence is pinned rather than derived from
+	// the issuer's Cache-Control/Expires headers.
+	defaultJWKSRefreshInterval = 15 * time.Minute
+	minJWKSRefreshInterval     = 30 * time.Second
+	maxJWKSRefreshInterval     = 24 * time.Hour
 	// maxTokenLength bounds the bearer-token length accepted by Validate and
 	// ParseBearer.
 	maxTokenLength = 16 << 10
@@ -133,6 +135,12 @@ type Config struct {
 	// deployment needs it would be a speculative knob.
 	DisableLeeway bool
 
+	// ExpiredTokenAdmission lets otherwise valid tokens be admitted after
+	// expiry if the policy's Admit callback allows it. Nil is the default and
+	// disables the policy. ExpiredTokenAdmission.MaxAge must exceed the
+	// effective Leeway. Admitted tokens have [Principal.AdmittedAfterExpiry] set.
+	ExpiredTokenAdmission *ExpiredTokenAdmission
+
 	// MaxJWKSStaleness bounds how long cached JWKS key material stays trusted
 	// without a confirmed successful fetch. Negative is an error.
 	//
@@ -147,12 +155,29 @@ type Config struct {
 	// that reflects how long you are willing to honour a revoked key; hours
 	// rather than minutes is usually the right order of magnitude.
 	//
-	// Freshness is self-correcting rather than schedule-based: when the bound is
-	// exceeded the validator attempts a refresh before rejecting anything, so a
-	// healthy endpoint never trips it regardless of when the background refresh
-	// last ran. It applies only to JWKS material — keys from a KeyProvider are
-	// resolved in-process and are never considered stale.
+	// When the bound is exceeded, validation attempts a synchronous refresh,
+	// subject to a one-second minimum between attempts. A shorter bound can
+	// therefore reject tokens even when the endpoint is healthy. Keys from a
+	// KeyProvider are never considered stale.
 	MaxJWKSStaleness time.Duration
+
+	// JWKSRefreshInterval sets the background cadence for fetching JWKS keys.
+	// Zero defaults to 15 minutes. [ValidateConfig] rejects negative values
+	// and nonzero values outside [30s, 24h] without performing I/O. It must
+	// be unset when ProviderOnly is true.
+	//
+	// The cadence is pinned: issuer Cache-Control and Expires headers do not
+	// control re-fetches. Longer intervals can leave revoked keys trusted
+	// longer: a non-200 response or parse error defers the next background
+	// attempt by the full interval. Short intervals increase polling across
+	// trusts and replicas, without jitter or (with the default HTTP client)
+	// connection reuse.
+	//
+	// Background refreshes do not reset MaxJWKSStaleness. When that bound
+	// expires, validation attempts a synchronous refresh subject to the
+	// one-second refresh limit. A successful synchronous refresh resets the
+	// background timer.
+	JWKSRefreshInterval time.Duration
 
 	// AcceptedTokenTypes, when non-empty, requires the token's `typ` header to
 	// match one of these media types. Comparison is case-insensitive and an
@@ -161,12 +186,17 @@ type Config struct {
 	// trimmed from either side: a padded entry is a configuration error, and a
 	// padded `typ` never matches.
 	//
-	// Empty (the default) accepts any `typ`, including none, except ID-JAG,
-	// logout, security event, DPoP and token introspection JWTs, which are
-	// refused with ReasonTokenKind unless listed here. It cannot default
-	// to requiring RFC 9068's "at+jwt": that is a SHOULD, and many IdPs emit
-	// "JWT" or omit the header entirely, so a default would reject conformant
-	// tokens.
+	// When AcceptedTokenTypes is empty, a missing `typ` is accepted, as is any
+	// string `typ` that is on neither the default deny list nor DeniedTokenTypes,
+	// including an empty string. A present non-string `typ` is refused. A
+	// default-denied type can be re-allowed by listing it in AcceptedTokenTypes.
+	// DeniedTokenTypes adds further types to this deny list. With a non-empty
+	// allow list, a missing `typ` is refused unless AllowMissingTokenType is set.
+	// RFC 9068 says `typ`
+	// MUST identify the access-token media type "application/at+jwt" and SHOULD
+	// use its short form "at+jwt". This is not required by default because many
+	// IdPs emit "JWT" or omit the header entirely, rather than issuing RFC 9068
+	// tokens. Allowing an absent `typ` limits its ability to distinguish JWT kinds.
 	//
 	// This guards against ID-token substitution — an ID token sharing the
 	// issuer, audience, subject and expiry of an access token. Note the AUDIENCE
@@ -177,14 +207,67 @@ type Config struct {
 	// the two kinds of token apart.
 	AcceptedTokenTypes []string
 
+	// AllowMissingTokenType permits a token with no `typ` header when
+	// AcceptedTokenTypes is non-empty. A present but empty `typ` is not missing.
+	// With no allow list, missing `typ` is already accepted, so this has no effect.
+	AllowMissingTokenType bool
+
+	// DeniedTokenTypes adds types to the default deny list; matching tokens are
+	// refused with ReasonTokenKind. Entries use the same comparison and validation
+	// as AcceptedTokenTypes and must not overlap with that list. A default-denied
+	// type may still be re-allowed through AcceptedTokenTypes alone.
+	DeniedTokenTypes []string
+
 	// AllowCNF accepts tokens that carry a `cnf` claim. By default they are
 	// refused with ReasonTokenKind: they are bound to a key this package does
 	// not verify.
 	AllowCNF bool
 
-	// Algs restricts the accepted signature algorithms to a subset of the
-	// default allowlist (RS/PS/ES 256/384/512). Empty means all of them.
+	// Algs restricts the accepted signature algorithms to a subset of
+	// DefaultAlgs: RS/PS/ES 256/384/512 and "EdDSA", without repeats. Empty
+	// means all of them.
+	//
+	// EdDSA is verified with Ed25519 keys only. A JWKS key on Ed448 or any other
+	// OKP curve is refused with ReasonKeyUnsupported, and so is a KeyProvider
+	// key that is not an ed25519.PublicKey.
 	Algs []string
+
+	// UnknownKIDFallback allows a token whose nonempty kid matches no key to
+	// try all eligible keys after a rate-limited JWKS refresh, or directly
+	// against provider keys when ProviderOnly is set. The default is false:
+	// an unmatched kid returns ReasonUnknownKID after successful recovery
+	// still finds no match. A failed JWKS refresh returns CodeUnavailable
+	// with ReasonKeysUnavailable and prevents fallback for one second,
+	// even for a kid already in the negative cache.
+	// Tokens without a kid already try eligible keys regardless of this flag.
+	//
+	// Fallback respects use, key_ops, alg, key type and curve, and the RSA
+	// strength floor. More than 16 eligible keys refuses fallback with
+	// ReasonUnknownKID. If a kid matches a key, a bad signature or unusable key
+	// is final. Cannot be set together with KeyProvider unless ProviderOnly is
+	// also set.
+	//
+	// Each unknown-kid token can trigger up to 16 signature verifications; the
+	// negative cache suppresses repeated JWKS refreshes, not fallback
+	// verification. Place rate limiting in front of the validator when
+	// enabling this option.
+	//
+	// Follow RFC 8725 §3.12: use AcceptedTokenTypes and Audiences to distinguish
+	// token kinds rather than relying on kid or signing-key separation.
+	UnknownKIDFallback bool
+
+	// Redirects sets how redirects on discovery and JWKS fetches are treated.
+	// The zero value, RedirectsSameHost, follows redirects to the same host
+	// and port, at most networking.MaxRedirects of them, and refuses a
+	// redirect to another host or from https to http. Because a redirect to
+	// another host is refused, AuthTokenFile is only ever sent to the original
+	// host. RedirectsNone refuses every redirect.
+	//
+	// It applies to the default client and to a caller-supplied HTTPClient
+	// whose CheckRedirect is nil. A supplied HTTPClient with its own
+	// CheckRedirect keeps it, and Redirects has no effect on it. A
+	// ProviderOnly validator fetches nothing, so Redirects has no effect there.
+	Redirects RedirectPolicy
 
 	// MaxRemainingLifetime rejects a token whose exp is more than this far
 	// after the time of validation, with ReasonLifetime. Unlike MaxTokenLifetime
@@ -207,20 +290,28 @@ type Config struct {
 	// HTTPClient is used for discovery and JWKS fetches. Leave it nil unless you
 	// need something the default cannot express: the default is built by
 	// toolhive-core's networking package and is secure by default (private-IP
-	// dial guard, 15s timeout, redirects refused, 1 MiB body cap).
+	// dial guard, 15s timeout, the Redirects policy, 1 MiB body cap). It
+	// ignores HTTPS_PROXY, HTTP_PROXY and NO_PROXY unless TrustedProxy or
+	// AllowPrivateIP is set; see TrustedProxy.
 	//
 	// IMPORTANT — a supplied client OPTS OUT of the address-level SSRF guard.
 	// That guard lives in the transport's DialContext, which this package cannot
-	// retrofit onto a client it did not build; AllowPrivateIP and CACertPath are
-	// likewise ignored. Build your client with
-	// networking.NewHttpClientBuilder() (or install
-	// networking.NewPrivateIPBlockingDialContext yourself) or you will have a
-	// weaker configuration than the default.
+	// retrofit onto a client it did not build; AllowPrivateIP, TrustedProxy,
+	// ProxyResolvesTargets, CACertPath and CACertMode are likewise ignored when
+	// building the client. Build your client with networking.NewHttpClientBuilder()
+	// or you will have a weaker configuration than the default. Installing
+	// networking.NewPrivateIPBlockingDialContext yourself is equivalent only
+	// for a transport that does not use a proxy: with Proxy set, that dialer
+	// checks the proxy's address, never the discovery or JWKS endpoint. A
+	// proxied client must check each target before handing it to the proxy,
+	// as the builder does with WithTrustedProxy, and the proxy itself must
+	// enforce destination-IP policy.
 	//
 	// What IS still enforced for a supplied client: the 1 MiB response-body cap
-	// (its Transport is wrapped), plus redirect refusal and the 15s timeout when
-	// the caller left CheckRedirect / Timeout unset — so a bare &http.Client{}
-	// cannot silently drop them. Explicit caller values are preserved.
+	// (its Transport is wrapped), plus the Redirects policy and the 15s timeout
+	// when the caller left CheckRedirect / Timeout unset — so a bare
+	// &http.Client{} cannot silently drop them. Explicit caller values are
+	// preserved.
 	//
 	// To attach a bearer token to the OUTBOUND JWKS/discovery request (an IdP
 	// whose JWKS endpoint is itself gated), supply a client whose Transport
@@ -229,7 +320,7 @@ type Config struct {
 	// transport, so set it as your client's Transport and let the wrapping
 	// happen around it.
 	//
-	// If your IdP legitimately redirects its discovery or JWKS endpoint, set
+	// If your IdP redirects its discovery or JWKS endpoint to another host, set
 	// JWKSURL to the final target rather than relaxing the redirect policy.
 	HTTPClient *http.Client
 
@@ -244,20 +335,71 @@ type Config struct {
 	// (169.254.169.254) or an in-cluster address.
 	//
 	// The check runs on the resolved address at dial time, so it also defends
-	// against DNS rebinding and re-applies per redirect hop. Set it only for an
-	// issuer that legitimately lives on a private network — an in-cluster OIDC
-	// provider, or a test server on localhost.
+	// against DNS rebinding and re-applies per redirect hop. A request sent
+	// through HTTPS_PROXY or HTTP_PROXY is instead checked before it is
+	// handed to the proxy, and DNS rebinding is not covered there; see
+	// networking.HttpClientBuilder.Build. Set it only for an issuer that
+	// legitimately lives on a private network — an in-cluster OIDC provider,
+	// or a test server on localhost.
 	//
 	// It applies ONLY to the default client. A caller-supplied HTTPClient brings
 	// its own dial policy; see that field.
 	AllowPrivateIP bool
 
+	// ProxyResolvesTargets lets a proxied discovery or JWKS request go to the
+	// egress proxy without first resolving its hostname on this host, for a
+	// host with no DNS for external names. The proxy then resolves the name,
+	// so set it only when the proxy enforces its own egress policy. IP-literal
+	// targets are still checked. It has no effect on requests that are not
+	// proxied, or when AllowPrivateIP is set; see
+	// networking.HttpClientBuilder.WithProxyResolvesTargets.
+	//
+	// It applies ONLY to the default client, for the same reason as
+	// AllowPrivateIP. It requires TrustedProxy.
+	ProxyResolvesTargets bool
+
+	// TrustedProxy lets the default client send discovery and JWKS fetches
+	// through the proxy named by HTTPS_PROXY or HTTP_PROXY (NO_PROXY is
+	// honoured). Without it, the default client ignores those variables and
+	// dials every endpoint directly, behind the private-IP dial guard, unless
+	// AllowPrivateIP is set, in which case the proxy variables are always
+	// honoured.
+	//
+	// Set it only when the proxy enforces destination-IP policy itself. The
+	// client checks a proxied endpoint before handing it to the proxy: an IP
+	// literal must be public, and a hostname must resolve from this host to
+	// public addresses only (see ProxyResolvesTargets). But the proxy resolves
+	// the name again and can get a different answer, through split-horizon DNS
+	// or DNS rebinding, so only the proxy can keep the fetch off a private
+	// address. See networking.HttpClientBuilder.WithTrustedProxy.
+	//
+	// It applies ONLY to the default client, for the same reason as
+	// AllowPrivateIP.
+	TrustedProxy bool
+
 	// CACertPath optionally points at a PEM CA bundle used to verify the
-	// discovery and JWKS endpoints, for an issuer fronted by a private CA.
+	// discovery and JWKS endpoints, for an issuer fronted by a private CA. By
+	// default it replaces the system roots, so a jwks_uri on a publicly signed
+	// host fails TLS verification with an unknown-authority error unless the
+	// bundle also trusts that host's CA. With TrustedProxy (or AllowPrivateIP)
+	// and an https:// proxy, the same roots also verify the proxy, so in replace
+	// mode the bundle must hold the proxy's CA as well as the issuer's. Set
+	// CACertMode to CACertsAppend to add the bundle to the system roots instead.
 	//
 	// It applies ONLY to the default client, for the same reason as
 	// AllowPrivateIP.
 	CACertPath string
+
+	// CACertMode controls how CACertPath is used. CACertsReplace (the zero
+	// value) replaces the system roots when a bundle is supplied. CACertsAppend
+	// requires CACertPath and adds the bundle to the system roots, so a publicly
+	// trusted https:// proxy can verify alongside an origin using the private CA
+	// bundle. If the system certificate pool cannot be loaded in append mode,
+	// construction fails without falling back to the bundle alone.
+	//
+	// The mode and path requirement are validated even with a supplied HTTPClient;
+	// neither setting changes that client's TLS configuration.
+	CACertMode CACertMode
 
 	// AuthTokenFile optionally points at a file containing a bearer token to
 	// attach to the OUTBOUND discovery and JWKS requests, for an IdP whose own
@@ -311,7 +453,8 @@ type Config struct {
 	// ProviderOnly makes KeyProvider the only key source: there is no OIDC
 	// discovery and no JWKS, so the validator makes no network requests and
 	// starts no background refresh. A kid the provider does not offer is
-	// ReasonUnknownKID. Issuer is still required and still verified.
+	// ReasonUnknownKID by default; see UnknownKIDFallback for the opt-in.
+	// Issuer is still required and still verified.
 	//
 	// KeyProvider.PublicKeys is called on every validation, so "no network
 	// requests" holds only if the provider itself serves from memory.
@@ -319,10 +462,32 @@ type Config struct {
 	// Use it when another component already fetches and caches the issuer's
 	// keys, for example keys taken from a directory service, so that the
 	// issuer URL is never contacted. It requires KeyProvider, and the settings
-	// that only configure fetching (JWKSURL, HTTPClient, CACertPath,
-	// AuthTokenFile, AllowPrivateIP and MaxJWKSStaleness) must be unset.
+	// that only configure fetching (JWKSURL, HTTPClient, CACertPath, CACertMode,
+	// AuthTokenFile, AllowPrivateIP, TrustedProxy, ProxyResolvesTargets,
+	// MaxJWKSStaleness and JWKSRefreshInterval) must be unset.
 	ProviderOnly bool
 }
+
+// RedirectPolicy is how redirects on discovery and JWKS fetches are treated.
+type RedirectPolicy int
+
+const (
+	// RedirectsSameHost follows redirects that keep the original host and port
+	// and do not downgrade https to http. It is the default.
+	RedirectsSameHost RedirectPolicy = iota
+	// RedirectsNone refuses every redirect.
+	RedirectsNone
+)
+
+// CACertMode controls how a custom CA bundle is used for discovery and JWKS fetches.
+type CACertMode int
+
+const (
+	// CACertsReplace replaces the system roots when CACertPath is set. It is the default.
+	CACertsReplace CACertMode = iota
+	// CACertsAppend appends the bundle at CACertPath to the system roots.
+	CACertsAppend
+)
 
 // Validator verifies inbound JWT bearer tokens against the configured issuer
 // and audience policy and the issuer's JWKS key material.
@@ -334,6 +499,8 @@ type Validator struct {
 	cfg Config
 	// policy is the post-verification acceptance policy derived from cfg.
 	policy acceptPolicy
+	// trustRef identifies the owning trust, if the validator belongs to a TrustSet.
+	trustRef TrustRef
 	// algs is the accepted signature algorithms: cfg.Algs, or the default
 	// allowlist when that is empty.
 	algs []string
@@ -362,8 +529,9 @@ type Validator struct {
 	// refreshMu serializes the unknown-kid recovery refresh so concurrent
 	// unknown-kid validations trigger at most one fetch (H1); lastRefresh is
 	// the floor timestamp the second caller sees after blocking on the mutex.
-	refreshMu   sync.Mutex
-	lastRefresh time.Time
+	refreshMu      sync.Mutex
+	lastRefresh    time.Time
+	lastRefreshErr error // guarded by refreshMu
 	// lastSuccess is when a JWKS fetch last SUCCEEDED, as opposed to
 	// lastRefresh, which records when one was last attempted. Only a success
 	// proves the cached key set reflects the issuer, so the staleness bound
@@ -391,28 +559,46 @@ type Validator struct {
 //
 // It performs NO I/O. No HTTP client is built, no file is read, no discovery or
 // JWKS fetch is made, no cache or goroutine is started, and no context is
-// required. cfg is not mutated, and every caller-owned slice is cloned, so the
-// returned Config shares no backing array with the argument.
+// required. cfg is not mutated, every caller-owned slice is cloned, and a
+// non-nil [Config.ExpiredTokenAdmission] is copied, so the returned Config
+// shares no mutable policy storage with the argument.
 //
 // A successful return does NOT promise that NewValidator will succeed: everything
 // dynamic remains unchecked. Whether CACertPath and AuthTokenFile exist and parse,
-// whether the issuer resolves, whether its discovery document is conformant, and
-// whether the JWKS is reachable are all still open questions — deliberately, since
-// they are precisely the part a deferring caller wants to keep asynchronous.
+// whether the system certificate pool can be loaded in append mode, whether the
+// issuer resolves, whether its discovery document is conformant, and whether the
+// JWKS is reachable are all still open questions — deliberately, since they are
+// precisely the part a deferring caller wants to keep asynchronous.
 //
 // On failure the zero Config is returned, so a half-defaulted value cannot be used
 // by mistake.
 func ValidateConfig(cfg Config) (Config, error) {
+	return validateConfig(cfg, false)
+}
+
+func validateConfig(cfg Config, skipIssuer bool) (Config, error) {
+	if skipIssuer && (!cfg.ProviderOnly || cfg.Issuer != "") {
+		return Config{}, errors.New("authn: issuerless validation requires provider_only and an empty issuer")
+	}
+	if skipIssuer && cfg.ExpiredTokenAdmission != nil {
+		return Config{}, errors.New("authn: issuerless validation does not allow expired_token_admission")
+	}
 	// Clone BEFORE validating so the returned Config owns its policy outright.
-	// Assigning the caller's slices through would let a caller that mutates one
-	// afterwards silently rewrite trusted policy — and race Validate while doing
-	// it, once the Config reaches a Validator. validate() only reads these, so
-	// cloning first is equivalent to cloning after, and safer to keep that way.
+	// Assigning caller-owned slices or pointers through would let a caller that
+	// mutates one afterwards silently rewrite trusted policy — and race Validate
+	// while doing it, once the Config reaches a Validator. validate() only reads
+	// these, so cloning first is equivalent to cloning after, and safer to keep
+	// that way.
 	cfg.Audiences = slices.Clone(cfg.Audiences)
 	cfg.AcceptedTokenTypes = slices.Clone(cfg.AcceptedTokenTypes)
+	cfg.DeniedTokenTypes = slices.Clone(cfg.DeniedTokenTypes)
 	cfg.Checks = slices.Clone(cfg.Checks)
 	cfg.Algs = slices.Clone(cfg.Algs)
-	if err := cfg.validate(); err != nil {
+	if cfg.ExpiredTokenAdmission != nil {
+		admission := *cfg.ExpiredTokenAdmission
+		cfg.ExpiredTokenAdmission = &admission
+	}
+	if err := cfg.validate(skipIssuer); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
@@ -432,26 +618,48 @@ func ValidateConfig(cfg Config) (Config, error) {
 // Errors returned here are ordinary construction errors, not the *Error type:
 // *Error is reserved for Validate/ParseBearer runtime failures.
 func NewValidator(ctx context.Context, cfg Config) (*Validator, error) {
-	return newValidator(ctx, nil, cfg)
+	return newValidator(ctx, nil, cfg, false)
 }
 
-// newValidator is NewValidator with an optional buildCtx that also bounds the
-// construction network I/O. The validator's lifetime is still ctx.
-func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error) {
-	// Validation, defaulting and the defensive slice cloning all live in
-	// ValidateConfig, which is exported for callers that need to reject a
-	// misconfiguration before committing to construction. Routing through it here
-	// keeps ONE validation path, so the exported check and the constructor cannot
-	// drift into disagreeing about what a valid Config is.
-	cfg, err := ValidateConfig(cfg)
+// newValidator is NewValidator with optional construction I/O bounds and an
+// internal issuerless mode. The validator's lifetime is still ctx.
+func newValidator(ctx, buildCtx context.Context, cfg Config, skipIssuer bool) (*Validator, error) {
+	return newValidatorInternal(ctx, buildCtx, cfg, skipIssuer, 0)
+}
+
+// newValidatorWithRefresh lets tests exercise background refresh with a
+// nonzero refreshOverride that skips the 30s minimum after ValidateConfig runs,
+// without changing config validation or sharing mutable state.
+func newValidatorWithRefresh(ctx, buildCtx context.Context, cfg Config, refreshOverride time.Duration) (*Validator, error) {
+	return newValidatorInternal(ctx, buildCtx, cfg, false, refreshOverride)
+}
+
+func newValidatorInternal(
+	ctx, buildCtx context.Context, cfg Config, skipIssuer bool, refreshOverride time.Duration,
+) (*Validator, error) {
+	// Validation, defaulting and defensive copying all live in
+	// validateConfig (exported via ValidateConfig), so the exported check and
+	// the constructor cannot drift into disagreeing about what a valid Config is.
+	cfg, err := validateConfig(cfg, skipIssuer)
 	if err != nil {
 		return nil, err
+	}
+	if refreshOverride != 0 {
+		cfg.JWKSRefreshInterval = refreshOverride
 	}
 
 	// A ProviderOnly validator never fetches, so it gets no client.
 	var httpClient *http.Client
 	if !cfg.ProviderOnly {
-		httpClient, err = newHTTPClient(cfg.HTTPClient, cfg.AllowPrivateIP, cfg.CACertPath, cfg.AuthTokenFile)
+		httpClient, err = newHTTPClient(cfg.HTTPClient, httpClientOptions{
+			allowPrivateIP:       cfg.AllowPrivateIP,
+			trustedProxy:         cfg.TrustedProxy,
+			proxyResolvesTargets: cfg.ProxyResolvesTargets,
+			caCertPath:           cfg.CACertPath,
+			caCertMode:           cfg.CACertMode,
+			authTokenFile:        cfg.AuthTokenFile,
+			redirects:            cfg.Redirects,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -468,7 +676,7 @@ func newValidator(ctx, buildCtx context.Context, cfg Config) (*Validator, error)
 	// jwkfetch.NewCache starts them, so on failure the fresh cancel runs before
 	// the error return below.
 	if len(v.algs) == 0 {
-		v.algs = slices.Clone(allowedAlgs)
+		v.algs = DefaultAlgs()
 	}
 	v.ctx, v.cancel = context.WithCancel(ctx)
 
@@ -523,27 +731,18 @@ func (v *Validator) closed() bool {
 }
 
 // validate checks cfg and fills in defaults, performing no I/O.
-func (c *Config) validate() error {
+func (c *Config) validate(skipIssuer bool) error {
 	// ProviderOnly has its own key-source rules, so check it first: the generic
 	// check below would otherwise suggest setting jwks_url, which ProviderOnly
 	// forbids.
-	if err := c.validateProviderOnly(); err != nil {
+	if err := c.validateProviderOnly(skipIssuer); err != nil {
 		return err
 	}
-	// At least one of Issuer/JWKSURL is required: the issuer is what discovery
-	// resolves the JWKS URL from, so with neither there is no key material to
-	// reach. An Issuer-less config is permitted (and skips iss verification) so
-	// a static-JWKS deployment can be expressed; see the Config.Issuer docs.
-	if c.Issuer == "" && c.JWKSURL == "" {
-		return fmt.Errorf("authn: at least one of issuer or jwks_url is required")
+	if err := c.validateHTTPClientOptions(); err != nil {
+		return err
 	}
-	if c.Issuer != "" {
-		if err := validateHTTPSURI("issuer", c.Issuer, c.InsecureAllowHTTP); err != nil {
-			return err
-		}
-		if err := validateIssuerForm(c.Issuer); err != nil {
-			return err
-		}
+	if err := c.validateIssuer(skipIssuer); err != nil {
+		return err
 	}
 
 	if err := c.validateAudiences(); err != nil {
@@ -559,6 +758,9 @@ func (c *Config) validate() error {
 	if err := c.validateLeeway(); err != nil {
 		return err
 	}
+	if err := validateExpiredTokenAdmission(c.ExpiredTokenAdmission, c.Leeway, c.DisableLeeway); err != nil {
+		return err
+	}
 
 	// Zero means "no lifetime bound"; it is NOT defaulted. A default cap would
 	// reject long-lived tokens that a resource server accepts today, so opting
@@ -571,20 +773,76 @@ func (c *Config) validate() error {
 	if c.MaxJWKSStaleness < 0 {
 		return fmt.Errorf("authn: max JWKS staleness must not be negative: %s", c.MaxJWKSStaleness)
 	}
+	if err := c.validateJWKSRefreshInterval(); err != nil {
+		return err
+	}
+	if c.UnknownKIDFallback && c.KeyProvider != nil && !c.ProviderOnly {
+		return errors.New("authn: unknown_kid_fallback cannot be used with both key_provider and JWKS " +
+			"(set provider_only or omit key_provider)")
+	}
 	return c.validateAcceptance()
 }
 
-// validateProviderOnly checks that a ProviderOnly config has a provider and an
-// issuer, and sets nothing that only configures fetching, which would
-// otherwise be silently ignored.
-func (c *Config) validateProviderOnly() error {
+func (c *Config) validateJWKSRefreshInterval() error {
+	if c.ProviderOnly {
+		return nil // validateProviderOnly already requires it to be unset.
+	}
+	switch d := c.JWKSRefreshInterval; {
+	case d < 0:
+		return fmt.Errorf("authn: JWKS refresh interval must not be negative: %s", d)
+	case d == 0:
+		c.JWKSRefreshInterval = defaultJWKSRefreshInterval
+	case d < minJWKSRefreshInterval:
+		return fmt.Errorf("authn: JWKS refresh interval %s is below minimum %s", d, minJWKSRefreshInterval)
+	case d > maxJWKSRefreshInterval:
+		return fmt.Errorf("authn: JWKS refresh interval %s exceeds maximum %s", d, maxJWKSRefreshInterval)
+	}
+	return nil
+}
+
+func (c *Config) validateHTTPClientOptions() error {
+	// Without TrustedProxy the default client never proxies, so the setting
+	// would be silently ignored.
+	if c.ProxyResolvesTargets && !c.TrustedProxy {
+		return errors.New("authn: proxy_resolves_targets requires trusted_proxy")
+	}
+	if c.CACertMode != CACertsReplace && c.CACertMode != CACertsAppend {
+		return fmt.Errorf("authn: ca_cert_mode is not a known mode: %d", int(c.CACertMode))
+	}
+	if c.CACertMode == CACertsAppend && c.CACertPath == "" {
+		return errors.New("authn: ca_cert_mode CACertsAppend requires ca_cert_path")
+	}
+	return nil
+}
+
+// validateIssuer checks the issuer, which is optional with an explicit JWKS URL
+// or in the internal issuerless ProviderOnly configuration.
+func (c *Config) validateIssuer(skipIssuer bool) error {
+	if skipIssuer {
+		return nil // validateConfig already required ProviderOnly and an empty issuer.
+	}
+	if c.Issuer == "" {
+		if c.JWKSURL == "" {
+			return fmt.Errorf("authn: at least one of issuer or jwks_url is required")
+		}
+		return nil
+	}
+	if err := validateHTTPSURI("issuer", c.Issuer, c.InsecureAllowHTTP); err != nil {
+		return err
+	}
+	return validateIssuerForm(c.Issuer)
+}
+
+// validateProviderOnly checks that a ProviderOnly config has a provider, an
+// issuer unless explicitly issuerless, and no fetch-only settings.
+func (c *Config) validateProviderOnly(skipIssuer bool) error {
 	if !c.ProviderOnly {
 		return nil
 	}
 	if c.KeyProvider == nil {
 		return errors.New("authn: provider_only requires a key provider")
 	}
-	if c.Issuer == "" {
+	if !skipIssuer && c.Issuer == "" {
 		return errors.New("authn: provider_only requires an issuer")
 	}
 	var set []string
@@ -595,9 +853,13 @@ func (c *Config) validateProviderOnly() error {
 		{"jwks_url", c.JWKSURL != ""},
 		{"http_client", c.HTTPClient != nil},
 		{"ca_cert_path", c.CACertPath != ""},
+		{"ca_cert_mode", c.CACertMode != CACertsReplace},
 		{"auth_token_file", c.AuthTokenFile != ""},
 		{"allow_private_ip", c.AllowPrivateIP},
+		{"trusted_proxy", c.TrustedProxy},
+		{"proxy_resolves_targets", c.ProxyResolvesTargets},
 		{"max_jwks_staleness", c.MaxJWKSStaleness != 0},
+		{"jwks_refresh_interval", c.JWKSRefreshInterval != 0},
 	} {
 		if f.set {
 			set = append(set, f.name)
@@ -614,6 +876,9 @@ func (c *Config) validateAcceptance() error {
 	if c.MaxRemainingLifetime < 0 {
 		return fmt.Errorf("authn: max remaining lifetime must not be negative: %s", c.MaxRemainingLifetime)
 	}
+	if c.Redirects != RedirectsNone && c.Redirects != RedirectsSameHost {
+		return fmt.Errorf("authn: redirects is not a known policy: %d", int(c.Redirects))
+	}
 	for i, alg := range c.Algs {
 		if !slices.Contains(allowedAlgs, alg) || slices.Contains(c.Algs[:i], alg) {
 			return fmt.Errorf("authn: algs[%d] is not a supported algorithm or repeats an earlier entry: %q", i, alg)
@@ -622,7 +887,18 @@ func (c *Config) validateAcceptance() error {
 	if slices.Contains(c.Checks, nil) {
 		return errors.New("authn: checks must not contain a nil entry")
 	}
-	return validateTypeEntries("accepted_token_types", c.AcceptedTokenTypes)
+	if err := validateTypeEntries("accepted_token_types", c.AcceptedTokenTypes); err != nil {
+		return err
+	}
+	if err := validateTypeEntries("denied_token_types", c.DeniedTokenTypes); err != nil {
+		return err
+	}
+	for i, denied := range c.DeniedTokenTypes {
+		if matchesType(denied, c.AcceptedTokenTypes) {
+			return fmt.Errorf("authn: denied_token_types[%d] overlaps with accepted_token_types", i)
+		}
+	}
+	return nil
 }
 
 // validateLeeway checks the clock-skew tolerance policy and fills in the
@@ -805,7 +1081,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// to ctx; canceling v.ctx via Close stops them. Until a URL is registered
 	// the cache is running but idle.
 	//
-	// WithHTTPClient injects our body-capped, redirect-refusing client at
+	// WithHTTPClient injects our body-capped, redirect-policed client at
 	// the cache level: jwkfetch.Cache.Register builds its own per-resource
 	// httprc.Resource and falls back to jwkfetch.DefaultHTTPClient() for any
 	// option not supplied here, so this must be passed to NewCache (it is no
@@ -823,13 +1099,9 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	// (use, key_ops, declared alg, kty/curve, RSA strength), and one bad key
 	// never disqualifies its siblings.
 	//
-	// It is safe because the placeholder jwx retains for the rejected entry
-	// cannot verify anything: it reports kty "RSA", so keyTypeMatchesAlg
-	// reaches jwk.Export, which fails on it, and the key is filtered as
-	// rejectExport and reported as ReasonKeyUnsupported. Nor is strictness a
-	// security control here — an attacker able to inject a key into the JWKS
-	// would inject a VALID one — so it only ever bought data hygiene, at the
-	// cost of availability.
+	// The placeholder jwx retains for a weak RSA key passes the key-type
+	// check, but exportKey fails. keyEligible marks it rejectExport, so
+	// it is skipped and a match with no usable key reports ReasonKeyUnsupported.
 	cache, err := jwkfetch.NewCache(ctx, httprcClient,
 		jwkfetch.WithHTTPClient(v.httpClient),
 		jwkfetch.WithParseOptions(jwk.WithStrictKeySetParsing(false)),
@@ -844,17 +1116,25 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	fetchCtx, cancel := context.WithTimeout(ioCtx, constructionTimeout)
 	defer cancel()
 
-	// WithConstantInterval pins the refresh cadence: the issuer's
-	// Cache-Control/Expires headers do not control how long key material is
-	// trusted locally. The HTTP client and strict-parsing policy are set once,
-	// uniformly, on the cache itself via NewCache above (jwkfetch.Register only
-	// accepts per-URL knobs). WithWaitReady(false) is deliberate: httprc's
+	// Clear any non-200 status left behind by a discovery retry before starting
+	// the JWKS fetch so lastNonOKStatus reflects the JWKS response only.
+	if st := v.lastNonOKStatus(); st != nil {
+		st.Store(0)
+	}
+
+	// WithConstantInterval pins the refresh cadence regardless of the issuer's
+	// Cache-Control/Expires headers. httprc uses WithMinInterval instead on
+	// transport errors, so cap that retry delay at the default cadence.
+	// The HTTP client and strict-parsing policy are set once, uniformly, on
+	// the cache itself via NewCache above (jwkfetch.Register only accepts
+	// per-URL knobs). WithWaitReady(false) is deliberate: httprc's
 	// async Add path retries the first fetch until the context deadline, which
 	// would turn every unreachable-JWKS construction error into a
 	// constructionTimeout wait; the synchronous Refresh below surfaces the
 	// real error immediately instead.
 	if err := v.jwksCache.Register(fetchCtx, v.jwksURL,
-		jwkfetch.WithConstantInterval(jwksRefreshInterval),
+		jwkfetch.WithConstantInterval(v.cfg.JWKSRefreshInterval),
+		jwkfetch.WithMinInterval(min(v.cfg.JWKSRefreshInterval, defaultJWKSRefreshInterval)),
 		jwkfetch.WithWaitReady(false),
 	); err != nil {
 		return fmt.Errorf("authn: failed to register JWKS URL %s: %w", v.jwksURL, err)
@@ -862,15 +1142,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 
 	// Attempt the first fetch regardless of whether a KeyProvider is set; only
 	// whether a FAILURE is fatal differs.
-	refreshErr := func() error {
-		if err := v.refreshJWKS(fetchCtx); err != nil {
-			return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", v.jwksURL, err)
-		}
-		if _, err := v.lookupJWKS(fetchCtx); err != nil {
-			return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", v.jwksURL, err)
-		}
-		return nil
-	}()
+	refreshErr := v.fetchInitialJWKS(fetchCtx)
 
 	// A successful construction fetch is the first freshness proof, regardless
 	// of whether a KeyProvider is set: staleness() has to reflect it, or
@@ -907,14 +1179,54 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	return refreshErr
 }
 
-// errRedirectRefused is returned by the redirect-refusal CheckRedirect policy
-// installed below. http.ErrUseLastResponse is NOT an error condition — it
+// fetchInitialJWKS performs the synchronous construction-time JWKS fetch and
+// verifies the key set is readable from the cache.
+func (v *Validator) fetchInitialJWKS(ctx context.Context) error {
+	if err := v.refreshJWKS(ctx); err != nil {
+		// httprc reports non-200 responses with ErrUnexpectedStatusCode and
+		// puts the code in the message text only; attach the observed status
+		// so isTransientBuild applies the same rule as discovery.
+		if errors.Is(err, httprc.ErrUnexpectedStatusCode()) {
+			if st := v.lastNonOKStatus(); st != nil {
+				if code := int(st.Load()); code != 0 {
+					err = &httpStatusError{code: code, err: err}
+				}
+			}
+		}
+		return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", v.jwksURL, err)
+	}
+	if _, err := v.lookupJWKS(ctx); err != nil {
+		return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", v.jwksURL, err)
+	}
+	return nil
+}
+
+// httpStatusError records an unexpected HTTP status code from a construction
+// fetch (OIDC discovery or the first JWKS fetch) without changing the
+// underlying error text.
+type httpStatusError struct {
+	code int
+	err  error
+}
+
+func (e *httpStatusError) Error() string { return e.err.Error() }
+func (e *httpStatusError) Unwrap() error { return e.err }
+
+// lastNonOKStatus returns the atomic status slot on v's limitedTransport, if any.
+func (v *Validator) lastNonOKStatus() *atomic.Int32 {
+	if lt, ok := v.httpClient.Transport.(limitedTransport); ok {
+		return lt.lastStatus
+	}
+	return nil
+}
+
+// errRedirectRefused is returned by the refuse-all CheckRedirect policy that
+// RedirectsNone installs. http.ErrUseLastResponse is NOT an error condition — it
 // tells the http.Client to hand the 3xx response back to the caller — so using
 // it here made a refused redirect surface as a confusing downstream failure
 // (discovery reporting "returned status 302", JWKS a parse error) with no
 // mention of a redirect anywhere. Returning a real error fails the request
-// instead, which is the point: this package requires jwks_uri/Issuer to be
-// the endpoint itself, not something it redirects to.
+// instead.
 type errRedirectRefused struct {
 	target string
 }
@@ -923,10 +1235,31 @@ func (e *errRedirectRefused) Error() string {
 	return fmt.Sprintf("authn: refused to follow redirect to %s (configure the final target directly)", e.target)
 }
 
-// refuseRedirects is the http.Client.CheckRedirect policy installed by
-// newHTTPClient for both the default and a supplied client.
+// refuseRedirects is the http.Client.CheckRedirect policy for RedirectsNone.
 func refuseRedirects(req *http.Request, _ []*http.Request) error {
 	return &errRedirectRefused{target: req.URL.String()}
+}
+
+// redirectPolicy returns the CheckRedirect for a RedirectPolicy. A redirect to
+// another host is always refused: a jwks_uri that 302s elsewhere should be
+// configured as its final target instead.
+func redirectPolicy(p RedirectPolicy) func(*http.Request, []*http.Request) error {
+	if p == RedirectsSameHost {
+		return networking.SameHostRedirectPolicy()
+	}
+	return refuseRedirects
+}
+
+// httpClientOptions are the Config settings that build the default client.
+// Except for redirects, they are ignored for a supplied client.
+type httpClientOptions struct {
+	allowPrivateIP       bool
+	trustedProxy         bool
+	proxyResolvesTargets bool
+	caCertPath           string
+	caCertMode           CACertMode
+	authTokenFile        string
+	redirects            RedirectPolicy
 }
 
 // newHTTPClient returns base when non-nil, else a secure-by-default client
@@ -940,36 +1273,37 @@ func refuseRedirects(req *http.Request, _ []*http.Request) error {
 // is why the default path must not be the weak one — the https scheme check and
 // redirect refusal alone do not classify the address a name resolves to.
 //
-// authTokenFile, when non-empty, attaches a bearer token (re-read from the
+// opts.authTokenFile, when non-empty, attaches a bearer token (re-read from the
 // file on each request by networking) to outbound discovery/JWKS requests,
 // for an IdP whose own endpoints are gated. networking.Build() installs
 // SameHostRedirectPolicy whenever a token file is set, so the token is not
-// replayed to a different host — but the CheckRedirect override just below
-// replaces it with authn's stricter refuse-all anyway, so the two compose
-// correctly rather than conflicting: whichever runs, redirects are refused.
+// replayed to a different host — and the CheckRedirect override just below
+// replaces it with authn's redirect policy, so the token is never replayed to
+// a different host under either policy.
 //
-// For a SUPPLIED client, a nil CheckRedirect is replaced with the
-// redirect-refusing policy and a zero Timeout with defaultHTTPTimeout, so a
-// bare &http.Client{} cannot silently drop the redirect refusal or the fetch
-// bound. Explicit caller values for either field are preserved. The dial guard
-// and AuthTokenFile CANNOT be retrofitted onto a supplied client's transport,
-// though: see the Config.HTTPClient docs.
-func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authTokenFile string) (*http.Client, error) {
+// For a SUPPLIED client, a nil CheckRedirect is replaced with the policy that
+// opts.redirects selects (same host by default) and a zero Timeout with
+// defaultHTTPTimeout, so a bare &http.Client{} cannot silently drop the
+// redirect policy or the fetch bound. Explicit caller values for either field
+// are preserved. The dial guard and AuthTokenFile CANNOT be retrofitted onto a
+// supplied client's transport, though: see the Config.HTTPClient docs.
+func newHTTPClient(base *http.Client, opts httpClientOptions) (*http.Client, error) {
+	redirects := opts.redirects
 	if base == nil {
 		built, err := networking.NewHttpClientBuilder().
-			WithPrivateIPs(allowPrivateIP).
-			WithCABundle(caCertPath).
-			WithTokenFromFile(authTokenFile).
+			WithPrivateIPs(opts.allowPrivateIP).
+			WithTrustedProxy(opts.trustedProxy).
+			WithProxyResolvesTargets(opts.proxyResolvesTargets).
+			WithCABundle(opts.caCertPath).
+			WithAppendSystemRoots(opts.caCertMode == CACertsAppend).
+			WithTokenFromFile(opts.authTokenFile).
 			WithInsecureAllowHTTP(true). // scheme policy is enforced by validateHTTPSURI
 			WithTimeout(defaultHTTPTimeout).
 			Build()
 		if err != nil {
 			return nil, fmt.Errorf("authn: failed to build HTTP client: %w", err)
 		}
-		// authn is stricter than networking's own redirect tolerance: refuse
-		// redirects outright, since a jwks_uri that 302s elsewhere should be
-		// configured as its final target instead.
-		built.CheckRedirect = refuseRedirects
+		built.CheckRedirect = redirectPolicy(redirects)
 		base = built
 	}
 	// A zero-value client has a nil Transport and would use
@@ -979,11 +1313,11 @@ func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authToken
 		rt = http.DefaultTransport
 	}
 	capped := *base
-	capped.Transport = limitedTransport{base: rt}
-	// Enforce the redirect-refusal and timeout for a supplied client that
+	capped.Transport = limitedTransport{base: rt, lastStatus: new(atomic.Int32)}
+	// Enforce the redirect policy and timeout for a supplied client that
 	// left them unset, preserving an explicit caller policy.
 	if capped.CheckRedirect == nil {
-		capped.CheckRedirect = refuseRedirects
+		capped.CheckRedirect = redirectPolicy(redirects)
 	}
 	if capped.Timeout == 0 {
 		capped.Timeout = defaultHTTPTimeout
@@ -991,11 +1325,14 @@ func newHTTPClient(base *http.Client, allowPrivateIP bool, caCertPath, authToken
 	return &capped, nil
 }
 
-// limitedTransport caps response bodies at maxResponseBody. The cap lives at
-// the transport (rather than in each caller) because jwx reads the response
-// body itself and would otherwise accept up to ~1GB.
+// limitedTransport caps response bodies at maxResponseBody and records the
+// latest non-200 HTTP status code so construction can classify JWKS status
+// errors the same way as discovery. The cap lives at the transport (rather than
+// in each caller) because jwx reads the response body itself and would
+// otherwise accept up to ~1GB.
 type limitedTransport struct {
-	base http.RoundTripper
+	base       http.RoundTripper
+	lastStatus *atomic.Int32 // zero means no non-200 status recorded
 }
 
 // RoundTrip implements http.RoundTripper.
@@ -1004,8 +1341,15 @@ func (t limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp != nil && resp.Body != nil {
-		resp.Body = &limitedBody{body: resp.Body}
+	if resp != nil {
+		// net/http parses three-digit status codes. A supplied transport can
+		// return an arbitrary int, so check the range before narrowing it.
+		if code := resp.StatusCode; t.lastStatus != nil && code >= 100 && code <= 999 && code != http.StatusOK {
+			t.lastStatus.Store(int32(code))
+		}
+		if resp.Body != nil {
+			resp.Body = &limitedBody{body: resp.Body}
+		}
 	}
 	return resp, nil
 }

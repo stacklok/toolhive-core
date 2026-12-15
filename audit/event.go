@@ -63,6 +63,16 @@ type AuditEvent struct {
 	// remains the flat backward-compatible identity map. Omitted when zero
 	// (no hops, no truncation, no malformation).
 	DelegationChain *DelegationChain `json:"delegation,omitempty"`
+
+	// refusal is set on an event built with [EventBuilder.NewRefusal]. It
+	// marks the event as a refusal and holds the key a [RefusalLimiter]
+	// limits it by. It is never serialized or logged.
+	refusal *refusalKey
+	// openEndpoint is set on every event built with [WithOpenEndpoint]. A
+	// [RefusalLimiter] reads it, never metadata.extra, so only the builder
+	// can exempt an anonymous success event from the limiter's bounds. It is
+	// never serialized or logged.
+	openEndpoint bool
 }
 
 // EventMetadata contains metadata about the audit event.
@@ -176,7 +186,14 @@ const LevelAudit = slog.Level(2)
 
 // LogTo logs the audit event to the provided slog.Logger using the custom audit level.
 func (e *AuditEvent) LogTo(ctx context.Context, logger *slog.Logger, level slog.Level) {
-	// Create slog attributes for the audit event
+	logger.LogAttrs(ctx, level, auditEventMessage, e.logAttrs()...)
+}
+
+// auditEventMessage is the log message of every audit record.
+const auditEventMessage = "audit_event"
+
+// logAttrs returns the slog attributes [AuditEvent.LogTo] logs for e.
+func (e *AuditEvent) logAttrs() []slog.Attr {
 	attrs := []slog.Attr{
 		slog.String("audit_id", e.Metadata.AuditID),
 		slog.String("type", e.Type),
@@ -217,8 +234,7 @@ func (e *AuditEvent) LogTo(ctx context.Context, logger *slog.Logger, level slog.
 		attrs = append(attrs, slog.Any("delegation", e.DelegationChain))
 	}
 
-	// Log with the specified level
-	logger.LogAttrs(ctx, level, "audit_event", attrs...)
+	return attrs
 }
 
 // Common event outcomes

@@ -343,11 +343,12 @@ func NewCompositeProvider(
 		}
 	}
 
-	// Create resource with base attributes and support for OTEL_RESOURCE_ATTRIBUTES env var
+	// Apply service defaults first so configured and environment attributes can override them.
 	res, err := resource.New(ctx,
+		resource.WithService(),
 		resource.WithAttributes(baseAttrs...),
-		resource.WithFromEnv(), // This reads OTEL_RESOURCE_ATTRIBUTES automatically
-		resource.WithHost(),    // Add host information
+		resource.WithFromEnv(), // Reads OTEL_RESOURCE_ATTRIBUTES and OTEL_SERVICE_NAME.
+		resource.WithHost(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create resource with service name '%s' and version '%s': %w",

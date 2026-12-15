@@ -8,6 +8,11 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
+	"sync"
+
+	gosdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // go-sdk v1.8 decodes JSON-RPC error bodies from non-2xx responses, but for
@@ -28,6 +33,175 @@ type errBody struct {
 
 type errBodyKey struct{}
 
+type connectErrorCaptureKey struct{}
+type sendErrorCaptureKey struct{}
+
+// Connect sends the handshake messages serially. Only its sending middleware
+// updates discovery and terminal. The standalone listener uses the connection
+// context and has a separate capture, sealed when Connect returns.
+type connectErrorCapture struct {
+	discovery *errBody
+	terminal  *errBody
+	listener  sendErrorCapture
+}
+
+func connectWithErrorCapture(
+	ctx context.Context, client *gosdk.Client, tr gosdk.Transport, streamable bool,
+) (*gosdk.ClientSession, error) {
+	if !streamable {
+		ctx = withErrCapture(ctx)
+		session, err := client.Connect(ctx, tr, nil)
+		if err != nil {
+			return nil, mapConnectError(ctx, err)
+		}
+		return session, nil
+	}
+
+	handshake := &connectErrorCapture{listener: sendErrorCapture{ctx: ctx}}
+	client.AddSendingMiddleware(captureHandshakeSend)
+	ctx = context.WithValue(ctx, connectErrorCaptureKey{}, handshake)
+	session, err := client.Connect(ctx, tr, nil)
+	listener := handshake.listener.finish()
+	if err == nil {
+		return session, nil
+	}
+	body := handshake.terminal
+	// The SDK may ignore a GET rejection (e.g. 405 or a non-SSE content
+	// type). Only use its capture when the SDK reports the listener failure.
+	if body == nil && listener != nil && strings.Contains(err.Error(), "standalone SSE stream:") {
+		body = listener
+	}
+	if body == nil {
+		return nil, err // No HTTP rejection to classify.
+	}
+	return nil, mapConnectError(context.WithValue(ctx, errBodyKey{}, body), err)
+}
+
+func captureHandshakeSend(next gosdk.MethodHandler) gosdk.MethodHandler {
+	return func(ctx context.Context, method string, req gosdk.Request) (gosdk.Result, error) {
+		handshake, _ := ctx.Value(connectErrorCaptureKey{}).(*connectErrorCapture)
+		if handshake == nil || (method != "server/discover" && method != "initialize" && method != "notifications/initialized") {
+			return next(ctx, method, req)
+		}
+		capture := &sendErrorCapture{ctx: ctx}
+		result, err := next(context.WithValue(ctx, sendErrorCaptureKey{}, capture), method, req)
+		body := capture.finish()
+		if err == nil {
+			body = nil
+		}
+		switch method {
+		case "server/discover":
+			handshake.discovery = body
+		case "initialize":
+			// A protected modern-only endpoint may reject the probe with 401
+			// and then reject the legacy initialize without checking auth:
+			// 400 from header validation (the draft spec's answer to a legacy
+			// request), or 404/405 when it has no legacy route. The 401
+			// challenge still applies to the same URL, so keep it.
+			if body != nil && keepsDiscoveryChallenge(body.status) &&
+				handshake.discovery != nil && handshake.discovery.status == http.StatusUnauthorized {
+				body = handshake.discovery
+			}
+			handshake.terminal = body
+		case "notifications/initialized":
+			handshake.terminal = body
+		}
+		return result, err
+	}
+}
+
+// keepsDiscoveryChallenge reports whether a legacy initialize rejection with
+// status says only that the endpoint does not speak the legacy protocol, so a
+// 401 from server/discover stays the authoritative failure. Other statuses
+// (403, 5xx, a 200 with a JSON-RPC error) describe the initialize request itself.
+func keepsDiscoveryChallenge(status int) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
+		return true
+	default:
+		return false
+	}
+}
+
+// The SDK's asynchronous cancellation notification inherits the send's context
+// values, but not its cancellation. Check the original context and seal the
+// capture on return from the middleware so late responses cannot change it.
+type sendErrorCapture struct {
+	ctx context.Context
+	mu  sync.Mutex
+	// A non-nil body is immutable once published.
+	body   *errBody
+	closed bool
+}
+
+func (c *sendErrorCapture) record(resp *http.Response) {
+	c.mu.Lock()
+	active := !c.closed && c.body == nil && c.ctx.Err() == nil
+	c.mu.Unlock()
+	if !active {
+		return
+	}
+	c.publish(readErrorBody(resp))
+}
+
+func (c *sendErrorCapture) publish(body errBody) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.body == nil && c.ctx.Err() == nil {
+		c.body = &body
+	}
+}
+
+func (c *sendErrorCapture) limitListenerBody(resp *http.Response) {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || resp.Body == nil {
+		return
+	}
+
+	// The SDK may consume a detached GET after Initialize is canceled, or
+	// close it without reading. Limit actual reads independently of whether
+	// we can still publish a diagnostic.
+	var excerpt bytes.Buffer
+	body := errorResponseMetadata(resp)
+	resp.Body = &listenerErrorBody{
+		Closer: resp.Body,
+		reader: io.TeeReader(io.LimitReader(resp.Body, maxCapturedErrBody), &excerpt),
+		onEOF: func() {
+			candidate := body
+			candidate.body = excerpt.String()
+			c.publish(candidate)
+		},
+	}
+}
+
+type listenerErrorBody struct {
+	io.Closer
+	reader io.Reader
+	onEOF  func()
+}
+
+func (b *listenerErrorBody) Read(p []byte) (int, error) {
+	n, err := b.reader.Read(p)
+	if err == io.EOF {
+		b.onEOF()
+	}
+	return n, err
+}
+
+func (c *sendErrorCapture) finish() *errBody {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = true
+	body := c.body
+	c.body = nil
+	if c.ctx.Err() != nil {
+		return nil
+	}
+	return body
+}
+
 // withErrCapture returns a context carrying a holder for a captured non-2xx
 // response body. Pass the returned context to the underlying request so the
 // RoundTripper can populate it, then hand the same context to mapCallError /
@@ -43,45 +217,48 @@ func capturedErr(ctx context.Context) *errBody {
 	return nil
 }
 
-// captureErrorBody records a non-2xx response body into the context holder (if
-// present) and restores resp.Body so downstream readers are unaffected. Safe on
-// nil/2xx responses (no-op).
-//
-// The HTTP status code is recorded regardless of whether the body is non-empty
-// (issue #156, finding 4): a 4xx with an empty body — common for 401 and 404 —
-// still carries an authoritative status code, and the status-driven
-// classification in mapTransportError/mapConnectError relies on h.status being
-// set. Previously h.status was only set when the body was non-empty, so an
-// empty-body 4xx left h.status == 0 and classification fell to the
-// best-effort string fallback, which does not map bare "400 Bad Request"/"404
-// Not Found" on initialize to ErrLegacySSEServer.
-//
-// Only the FIRST non-2xx response on the context is captured, so status, body,
-// and WWW-Authenticate all describe the same response (issue #179). Several
-// requests can share one call context: when a server rejects the initialize
-// POST with 401, the go-sdk sends a session-cleanup DELETE before Connect
-// returns, and a non-401 answer to that DELETE (GitLab 404s it) must not
-// overwrite the 401. Otherwise mapConnectError classifies the connect failure
-// by the cleanup response and an auth challenge surfaces as ErrLegacySSEServer
-// instead of ErrUnauthorized. Later non-2xx responses pass through untouched.
+// captureErrorBody records the first HTTP rejection in the appropriate context
+// holder and restores the bounded body for the SDK. Redirect responses are not
+// captured; their final response still carries the send's context.
 func captureErrorBody(req *http.Request, resp *http.Response) {
-	if resp == nil || resp.StatusCode < 400 || resp.Body == nil {
+	if resp == nil || resp.StatusCode < 400 {
 		return
 	}
+	if capture, ok := req.Context().Value(sendErrorCaptureKey{}).(*sendErrorCapture); ok {
+		capture.record(resp)
+		return
+	}
+	if handshake, ok := req.Context().Value(connectErrorCaptureKey{}).(*connectErrorCapture); ok {
+		// Use the original method so a cleanup DELETE redirected to GET
+		// cannot enter the listener capture. Scoped POST redirects above
+		// still belong to their original send.
+		for req.Response != nil && req.Response.Request != nil {
+			req = req.Response.Request
+		}
+		if req.Method == http.MethodGet {
+			handshake.listener.limitListenerBody(resp)
+		}
+		return
+	}
+	// Keep the first rejection for ordinary calls and the legacy SSE handshake.
 	h := capturedErr(req.Context())
-	if h == nil || h.status != 0 {
+	if h == nil || h.status != 0 || resp.Body == nil {
 		return
 	}
-	// Record the status code unconditionally: it is available from the response
-	// regardless of body length, and the status-driven classification depends on
-	// it. Do this before reading the body so a read error cannot prevent it.
-	h.status = resp.StatusCode
-	// Capture WWW-Authenticate header values (RFC 9728 §5.1) so the error
-	// mappers can populate AuthorizationRequiredError.ResourceMetadataURL. The
-	// go-sdk does not surface this header on its errors; the shim's own
-	// RoundTripper is the only place it is available.
-	if vals := resp.Header.Values("WWW-Authenticate"); len(vals) > 0 {
-		h.wwwAuthHdrs = vals
+	*h = readErrorBody(resp)
+}
+
+func errorResponseMetadata(resp *http.Response) errBody {
+	return errBody{
+		status:      resp.StatusCode,
+		wwwAuthHdrs: slices.Clone(resp.Header.Values("WWW-Authenticate")),
+	}
+}
+
+func readErrorBody(resp *http.Response) errBody {
+	h := errorResponseMetadata(resp)
+	if resp.Body == nil {
+		return h
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxCapturedErrBody))
 	_ = resp.Body.Close()
@@ -89,4 +266,5 @@ func captureErrorBody(req *http.Request, resp *http.Response) {
 	if err == nil {
 		h.body = string(data)
 	}
+	return h
 }

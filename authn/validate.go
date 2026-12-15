@@ -5,7 +5,9 @@ package authn
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
@@ -16,7 +18,10 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/lestrrat-go/httprc/v3"
+	"github.com/lestrrat-go/jwx/v4/jwa"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+
+	"github.com/stacklok/toolhive-core/authn/internal/jwtpeek"
 )
 
 const (
@@ -25,6 +30,10 @@ const (
 	// DoS amplifier: every request tries every key). Excess candidates are
 	// truncated, never an error.
 	maxKeyCandidates = 8
+
+	// maxFallbackKeyCandidates bounds how many eligible keys unknown-kid
+	// fallback may try; excess candidates refuse fallback instead of truncating.
+	maxFallbackKeyCandidates = 16
 
 	// refreshFloor is the minimum interval between unknown-kid recovery
 	// refreshes. A second concurrent caller blocks on refreshMu, then sees a
@@ -96,19 +105,39 @@ func (r keyRejection) String() string {
 	}
 }
 
+// algEdDSA is the JWS alg for EdDSA (RFC 8037).
+const algEdDSA = "EdDSA"
+
 // allowedAlgs is the hardcoded signature-algorithm allowlist. `none` and all
 // HMAC algs are excluded (RFC 8725 §3.1/§3.2 — HMAC with a public JWKS is the
-// algorithm-confusion attack). Excluding EdDSA (Ed25519/Ed448) is a policy
-// choice, not a spec requirement: none of the current consumers have an
-// EdDSA-issuing IdP, and widening later is purely additive.
+// algorithm-confusion attack). EdDSA is verified with Ed25519 keys only, so an
+// EdDSA token cannot verify unless the issuer publishes an Ed25519 key.
 var allowedAlgs = []string{
 	"RS256", "RS384", "RS512",
 	"PS256", "PS384", "PS512",
 	"ES256", "ES384", "ES512",
+	algEdDSA,
 }
 
-// Principal is the verified identity carried by a token. It never carries
+// DefaultAlgs returns the signature algorithms accepted when Config.Algs is
+// empty: RS256, RS384, RS512, PS256, PS384, PS512, ES256, ES384, ES512 and
+// EdDSA, in that order. Each call returns a new slice that the caller may
+// change, for example to build a narrower Config.Algs:
+//
+//	cfg.Algs = slices.DeleteFunc(authn.DefaultAlgs(), func(a string) bool {
+//		return strings.HasPrefix(a, "PS")
+//	})
+func DefaultAlgs() []string {
+	return slices.Clone(allowedAlgs)
+}
+
+// Principal is the verified identity carried by a token. It keeps the verified
+// payload (without the JOSE header and signature) for RawClaim, but never carries
 // the serialized token or any other credential.
+//
+// A Principal from Validator.Validate or TrustSet.Verify holds unexported state,
+// so it never deep-equals a Principal built as a struct literal, and go-cmp needs
+// cmpopts.IgnoreUnexported to compare it. Compare the exported fields instead.
 type Principal struct {
 	// Issuer is the verified `iss` claim.
 	Issuer string
@@ -118,14 +147,36 @@ type Principal struct {
 	Name string
 	// Claims is a deep copy of the verified claim set, holding only
 	// encoding/json types. It shares no memory with the validator or any Check.
+	// Numbers are float64 and lose precision above 2^53; use RawClaim for the
+	// exact value.
 	Claims map[string]any
 	// Scopes are the token's scopes, read from `scope` (else `scp`); nil when
 	// absent or malformed.
 	// It never includes `roles`: a Microsoft Entra app-only token has `roles` and
 	// no `scp`, so its Scopes is nil. Read `roles` from Claims.
 	Scopes []string
+	// AdmittedAfterExpiry holds the token's effective exp in UTC (whole-second
+	// precision, matching normal expiration validation) if it was admitted
+	// through [Config.ExpiredTokenAdmission]. It is zero otherwise, including
+	// when the token passed within Leeway, and omitted from JSON when zero. A
+	// nonzero value means callers must not start new operations, grant new
+	// access, or load or exchange upstream credentials for this principal.
+	AdmittedAfterExpiry time.Time `json:",omitzero"`
 	// Trust identifies the trust that verified the token; zero for a Validator.
 	Trust TrustRef
+	// Verification reports how the token was verified: the key source, the
+	// matched audience and whether the issuer was enforced. It is zero on a
+	// Principal not returned by a Validator or TrustSet.
+	Verification Verification
+	// payload is the verified payload as sent, not a re-encoding.
+	payload *verifiedPayload
+	method  AuthMethod
+}
+
+// Both pointers matter: fmt's error output for verbs such as %s may expand
+// the outer pointer, but does not expand the nested pointer to the bytes.
+type verifiedPayload struct {
+	data *[]byte
 }
 
 // ParseBearer extracts the token from an Authorization header value. The
@@ -202,12 +253,15 @@ func ParseBearer(headerValue string) (string, error) {
 	return token, nil
 }
 
-// Validate verifies a bare JWT (no "Bearer " prefix — callers use
-// ParseBearer for that) against the validator's issuer/audience policy and
-// JWKS key material, returning the verified Principal.
+// Validate verifies a bare JWT and returns the verified [Principal]. Use
+// [ParseBearer] to extract the token from an Authorization header.
 //
-// Every failure is a *Error. It reads the clock once and runs verify
-// (signature and temporal checks), then accept (audience, `typ`, `cnf`).
+// Validate reads the clock once, verifies the signature, checks the claims,
+// and applies the configured acceptance policy. Every failure is an *Error.
+//
+// If [Config.ExpiredTokenAdmission] admits an otherwise valid token that
+// failed the expiration check, the returned principal has
+// [Principal.AdmittedAfterExpiry] set.
 func (v *Validator) Validate(ctx context.Context, token string) (Principal, error) {
 	return v.validateAt(ctx, token, time.Now())
 }
@@ -215,52 +269,83 @@ func (v *Validator) Validate(ctx context.Context, token string) (Principal, erro
 // validateAt is Validate with the clock reading supplied, so a TrustSet can
 // use one reading for its own checks and the validator's.
 func (v *Validator) validateAt(ctx context.Context, token string, now time.Time) (Principal, error) {
-	claims, header, err := v.verify(ctx, token, now)
+	claims, header, payload, source, err := v.verifySignature(ctx, token)
 	if err != nil {
+		return Principal{}, err
+	}
+	claimErr := jwt.NewValidator(v.claimValidatorOptions(now, true)...).Validate(claims)
+	if claimErr != nil {
+		// Preserve the sentinels that ParseWithClaims returns for claim failures.
+		wrapped := fmt.Errorf("%w: %w", jwt.ErrTokenInvalidClaims, claimErr)
+		origErr := mapParseError(wrapped, false)
+		if v.cfg.ExpiredTokenAdmission != nil && errors.Is(claimErr, jwt.ErrTokenExpired) {
+			return v.admitExpired(ctx, claims, header, payload, source, now, origErr)
+		}
+		return Principal{}, origErr
+	}
+	if err := v.checkVerifiedClaims(claims); err != nil {
 		return Principal{}, err
 	}
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims), nil
+	return buildPrincipal(claims, payload, v.trustRef, v.verification(claims, source), time.Time{}), nil
 }
 
-// verify checks that token is a well-formed JWT signed by a trusted key and
-// within its validity window at now, and returns the verified claims and JOSE
-// header. Audience and `typ` are policy, checked by accept afterwards.
+// verification reports how claims that passed accept were verified, given the
+// source of the key that checked their signature.
+func (v *Validator) verification(claims jwt.MapClaims, source KeySource) Verification {
+	ver := Verification{KeySource: source, IssuerEnforced: v.cfg.Issuer != ""}
+	if !v.policy.allowAnyAudience {
+		ver.Audience, _ = checkAudience(claims["aud"], v.policy.audiences)
+	}
+	return ver
+}
+
+// verifySignature authenticates the claims, JOSE header, and original payload
+// bytes, and reports the source of the key that verified the signature. It
+// does not validate the claims.
 //
 // Nothing touching key material runs before the algorithm gate (RFC 8725 §3.1).
-func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jwt.MapClaims, map[string]any, error) {
+func (v *Validator) verifySignature(
+	ctx context.Context, token string,
+) (jwt.MapClaims, map[string]any, []byte, KeySource, error) {
 	// A closed validator cannot reach key material, so say so plainly rather
 	// than letting the caller discover it as a context error from deeper down.
 	if v.closed() {
-		return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: errors.New("validator is closed")}
 	}
-	if token == "" {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
-			err: errors.New("empty token")}
-	}
-	if len(token) > maxTokenLength {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
-			err: fmt.Errorf("token length %d exceeds %d byte limit", len(token), maxTokenLength)}
+	hdrB64, payB64, err := jwtpeek.SplitCompact(token, maxTokenLength)
+	if err != nil {
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
 	}
 
 	// Alg gate: read the UNVERIFIED header's alg and reject anything off the
 	// allowlist BEFORE any key material is touched (RFC 8725 §3.1). This is a
 	// structural check so mapParseError never has to guess at a message; the
 	// result is only used for the gate, never trusted — golang-jwt re-parses
-	// and enforces the same allowlist on the verified path below.
-	alg, malformedErr := unverifiedAlg(token)
-	if malformedErr != nil {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: malformedErr}
+	// and enforces the same allowlist on the verified path below. The same step
+	// refuses a header that is not strict JSON, so the gate and the parser see
+	// one reading of the header.
+	alg, hdrErr := unverifiedAlg(hdrB64)
+	if hdrErr != nil {
+		return nil, nil, nil, KeySourceNone, hdrErr
 	}
 	if !slices.Contains(v.algs, alg) {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
-			err: fmt.Errorf("alg %q is not in the allow-list", alg)}
+		return nil, nil, nil, KeySourceNone, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
+			err: errors.New("token alg is not in the allow-list")}
 	}
 
-	parser := jwt.NewParser(v.parserOptions(now)...)
+	// The payload gets the same strict check as the header, after the gate so
+	// a disallowed alg keeps its own reason. The decoded bytes are retained only
+	// after verification succeeds.
+	payload, payErr := unverifiedPayload(payB64)
+	if payErr != nil {
+		return nil, nil, nil, KeySourceNone, payErr
+	}
+
+	parser := jwt.NewParser(jwt.WithValidMethods(v.algs), jwt.WithStrictDecoding(), jwt.WithoutClaimsValidation())
 
 	claims := jwt.MapClaims{}
 	// kidSeen records whether the unverified header carried a kid, so the
@@ -268,7 +353,10 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 	// present, not found) from ReasonSignature (kid absent, nothing matched).
 	var kidSeen bool
 	var header map[string]any
-	_, err := parser.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
+	// source records which key source supplied the keys the signature was
+	// checked against. It is read only when verification succeeds.
+	var source KeySource
+	tok, err := parser.ParseWithClaims(token, claims, func(tok *jwt.Token) (any, error) {
 		header = tok.Header
 		// RFC 7515 §4.1.11: we understand NO crit extensions, so any token
 		// whose header carries a `crit` member must be rejected. golang-jwt
@@ -291,23 +379,31 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 			kid = k
 		}
 		kidSeen = kid != ""
-		return v.verificationKeys(ctx, kid, tok.Method.Alg())
+		keys, src, keyErr := v.verificationKeys(ctx, kid, tok.Method.Alg())
+		source = src
+		return keys, keyErr
 	})
 	if err != nil {
-		return nil, nil, mapParseError(err, kidSeen)
+		return nil, nil, nil, KeySourceNone, mapParseError(err, kidSeen)
 	}
+	if tok == nil || !tok.Valid {
+		return nil, nil, nil, KeySourceNone,
+			&Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: jwt.ErrTokenSignatureInvalid}
+	}
+	return claims, header, payload, source, nil
+}
 
-	// Post-verification hand checks. These read the VERIFIED claims map only.
+// checkVerifiedClaims applies additional checks to the original verified claims.
+func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) error {
 	if err := v.checkLifetime(claims); err != nil {
-		return nil, nil, err
+		return err
 	}
 	sub, err := claims.GetSubject()
 	if err != nil || sub == "" {
-		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+		return &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 			err: errors.New("missing or empty sub claim")}
 	}
-
-	return claims, header, nil
+	return nil
 }
 
 // buildPrincipal builds the Principal from verified, accepted claims.
@@ -315,35 +411,36 @@ func (v *Validator) verify(ctx context.Context, token string, now time.Time) (jw
 // Issuer comes from the VERIFIED claim rather than from Config: when
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
-func buildPrincipal(claims jwt.MapClaims) Principal {
-	return Principal{
-		Issuer:  stringClaim(claims, "iss"),
-		Subject: stringClaim(claims, "sub"),
-		Name:    stringClaim(claims, "name"),
-		Claims:  deepCopy(map[string]any(claims)).(map[string]any),
-		Scopes:  parseScopes(claims),
+func buildPrincipal(
+	claims jwt.MapClaims, payload []byte, trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
+) Principal {
+	p := Principal{
+		Issuer:              stringClaim(claims, "iss"),
+		Subject:             stringClaim(claims, "sub"),
+		Name:                stringClaim(claims, "name"),
+		Claims:              deepCopy(map[string]any(claims)).(map[string]any),
+		Scopes:              parseScopes(claims),
+		AdmittedAfterExpiry: admittedAfterExpiry,
+		Trust:               trust,
+		Verification:        ver,
+		method:              MethodBearerJWT,
 	}
+	if payload != nil {
+		p.payload = &verifiedPayload{data: &payload}
+	}
+	return p
 }
 
-// parserOptions builds the golang-jwt parser options for the validator's
-// configured policy. The parser's clock is now, so every temporal check in one
-// verification uses the same instant. Audience is not a parser option: accept
-// checks it.
-func (v *Validator) parserOptions(now time.Time) []jwt.ParserOption {
-	// The same allowlist is enforced again by the parser (WithValidMethods) so
-	// the verified path cannot be bypassed by a header that disagrees with
-	// itself, and so the gate cannot be forgotten by a second key path.
+// claimValidatorOptions sets the issuer and temporal policy at a fixed instant.
+// Audience is checked separately by accept.
+func (v *Validator) claimValidatorOptions(now time.Time, requireExp bool) []jwt.ParserOption {
 	opts := []jwt.ParserOption{
-		jwt.WithValidMethods(v.algs),
-		// Strict base64url, no padding (RFC 7515 §2); padding-allowed decode
-		// is the WithPaddingAllowed escape hatch and is NOT enabled.
-		jwt.WithStrictDecoding(),
-		// exp is required and validated against now+leeway; golang-jwt does
-		// not require exp by default, hence the explicit option.
-		jwt.WithExpirationRequired(),
 		// iat, when present, must not be in the future beyond leeway.
 		jwt.WithIssuedAt(),
 		jwt.WithTimeFunc(func() time.Time { return now }),
+	}
+	if requireExp {
+		opts = append(opts, jwt.WithExpirationRequired())
 	}
 	// DisableLeeway expresses zero clock-skew tolerance explicitly: Leeway==0
 	// otherwise defaults to 60s (see Config.Leeway), which cannot itself mean
@@ -353,8 +450,8 @@ func (v *Validator) parserOptions(now time.Time) []jwt.ParserOption {
 	} else {
 		opts = append(opts, jwt.WithLeeway(v.cfg.Leeway))
 	}
-	// The iss option is added only when configured; Config.validate has
-	// ensured an empty Issuer came with an explicit JWKSURL or KeyProvider.
+	// The iss option is added only when configured. An empty Issuer is allowed
+	// with an explicit JWKSURL or in the internal issuerless ProviderOnly mode.
 	if v.cfg.Issuer != "" {
 		// iss is compared byte-exact (OIDC Core §3.1.3.2); NO TrimSpace.
 		opts = append(opts, jwt.WithIssuer(v.cfg.Issuer))
@@ -362,33 +459,35 @@ func (v *Validator) parserOptions(now time.Time) []jwt.ParserOption {
 	return opts
 }
 
-// unverifiedAlg extracts the alg from a token's UNVERIFIED header, used only
-// for the pre-keyfunc alg gate. The result is never trusted for verification.
-//
-// The header segment is decoded directly rather than via ParseUnverified
-// because ParseUnverified itself rejects a token whose header carries no alg
-// ("signing method (alg) is unspecified"), which would mislabel a missing alg
-// as ReasonMalformed. Returning "" for a missing alg lets the allowlist check
-// in Validate map it to ReasonUnsupportedAlg, matching the errors.go contract
-// (missing/none/off-list alg is unsupported_alg). A non-nil error here means
-// the token is not a structurally valid 3-segment JWT — wrong segment count,
-// bad base64url, or non-JSON header — which Validate maps to ReasonMalformed.
-func unverifiedAlg(token string) (string, error) {
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
-		return "", fmt.Errorf("token contains an invalid number of segments: %d", len(parts))
-	}
-	hdr, err := jwt.NewParser().DecodeSegment(parts[0])
+// unverifiedAlg checks an encoded header for strict JSON and extracts its alg
+// by exact name. A missing alg (including a null header) reaches the allowlist
+// gate as an empty string, preserving ReasonUnsupportedAlg for bearer JWTs.
+func unverifiedAlg(segment string) (string, *Error) {
+	hdr, err := decodeJWTJSON(segment, "header")
 	if err != nil {
-		return "", fmt.Errorf("failed to decode header segment: %w", err)
+		return "", err
 	}
-	var header struct {
-		Alg string `json:"alg"`
-	}
+	var header map[string]json.RawMessage
 	if err := json.Unmarshal(hdr, &header); err != nil {
-		return "", fmt.Errorf("failed to parse header JSON: %w", err)
+		return "", &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: errors.New("token header is not a JSON object")}
 	}
-	return header.Alg, nil
+	rawAlg, ok := header["alg"]
+	if !ok {
+		return "", nil
+	}
+	var alg string
+	if err := json.Unmarshal(rawAlg, &alg); err != nil {
+		return "", &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: errors.New("token header alg is not a string")}
+	}
+	return alg, nil
+}
+
+// unverifiedPayload checks an encoded payload for strict JSON and returns the
+// original bytes. The caller handles claim set shape and semantics.
+func unverifiedPayload(segment string) ([]byte, *Error) {
+	return decodeJWTJSON(segment, "payload")
 }
 
 // mapParseError converts a golang-jwt error into the package's *Error. A
@@ -403,7 +502,10 @@ func mapParseError(err error, kidSeen bool) error {
 	}
 	switch {
 	case errors.Is(err, jwt.ErrTokenMalformed):
-		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
+		// Parser errors may include attacker-controlled token text. Quote it
+		// before returning because authn errors can reach logs.
+		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed,
+			err: fmt.Errorf("token payload is not a valid claim set: %s", quoteUntrusted(err.Error()))}
 	case errors.Is(err, jwt.ErrTokenSignatureInvalid):
 		return &Error{Code: CodeInvalidToken, Reason: ReasonSignature, err: err}
 	case errors.Is(err, jwt.ErrTokenUnverifiable):
@@ -450,7 +552,10 @@ func mapParseError(err error, kidSeen bool) error {
 		// a numeric iss. That must not be ReasonMalformed: doing so would
 		// silently route every unenumerated golang-jwt error into ToolHive's
 		// introspection fallback.
-		return &Error{Code: CodeInvalidToken, Reason: ReasonInvalidClaims, err: err}
+		// Any other parser error may include attacker-controlled token text.
+		// Quote it before returning because authn errors can reach logs.
+		return &Error{Code: CodeInvalidToken, Reason: ReasonInvalidClaims,
+			err: fmt.Errorf("token claims are invalid: %s", quoteUntrusted(err.Error()))}
 	}
 }
 
@@ -532,7 +637,12 @@ func stringClaim(claims jwt.MapClaims, name string) string {
 // JWKS endpoint that is not yet listening (or not routable) never blocks
 // validation. On a provider miss the JWKS path below still runs, so a validator
 // with both sources configured can verify tokens from either.
-func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any, error) {
+//
+// It also reports which source supplied the keys. A provider hit returns only
+// provider keys, so a signature that fails against them is an error and never
+// falls back to the JWKS: the source of a verified token is always the source
+// whose key verified it.
+func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any, KeySource, error) {
 	// Bind every cache operation to the validator's lifetime as well as the
 	// request. The jwx cache's controller goroutines stop when v.ctx is
 	// canceled, so a Lookup issued with only the request context after Close
@@ -544,10 +654,17 @@ func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any,
 	if v.cfg.KeyProvider != nil {
 		set, handled, err := v.providerKeySet(ctx, kid, alg)
 		if handled || err != nil {
-			return set, err
+			return set, KeySourceProvider, err
 		}
 	}
 
+	set, err := v.jwksKeySet(ctx, kid, alg)
+	return set, KeySourceJWKS, err
+}
+
+// jwksKeySet resolves candidates from the cached JWKS, refreshing once for an
+// unknown kid. ctx must already be bound to the validator's lifetime.
+func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error) {
 	// The staleness bound applies only to JWKS material: KeyProvider keys are
 	// resolved in-process above and are never stale.
 	if !v.jwksFresh() {
@@ -556,47 +673,52 @@ func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any,
 				v.jwksURL, v.staleness().Round(time.Second), v.cfg.MaxJWKSStaleness)}
 	}
 
-	keys, err := v.lookupCandidates(ctx, kid, alg, "")
+	set, keys, err := v.lookupCandidates(ctx, kid, alg, "")
 	if err != nil {
 		return nil, err
 	}
-	if len(keys) == 0 && kid != "" {
-		// H1 unknown-kid recovery: one serialized refresh, then re-resolve.
-		// The negative cache suppresses a refresh for a kid we have already
-		// failed within the TTL.
-		if v.knownBadKID(kid) {
-			return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-				err: fmt.Errorf("kid %q not in JWKS (negative cache)", kid)}
-		}
-		// refreshOnce reports whether a fetch was actually attempted. When
-		// it skipped the fetch (inside refreshFloor), refreshed is false and
-		// the kid must NOT be negative-cached below: no fetch happened, so
-		// the kid may have been rotated in since the last refresh and simply
-		// not yet visible. Negative-caching here would blackhole a
-		// legitimately rotated kid for negativeCacheTTL.
+	if len(keys) > 0 || kid == "" {
+		return verificationKeySet(keys), nil
+	}
+	return v.resolveUnknownKID(ctx, set, kid, alg)
+}
+
+// resolveUnknownKID handles an exact-kid JWKS miss: rate-limited refresh,
+// negative-cache bookkeeping, and optional bounded fallback on the same set.
+func (v *Validator) resolveUnknownKID(ctx context.Context, set jwk.Set, kid, alg string) (any, error) {
+	if !v.knownBadKID(kid) {
 		refreshed, refreshErr := v.refreshOnce()
 		if refreshErr != nil {
 			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-				err: fmt.Errorf("JWKS refresh for unknown kid %q failed: %w", kid, refreshErr)}
+				err: fmt.Errorf("JWKS refresh for unknown kid %s failed: %w", quoteUntrusted(kid), refreshErr)}
 		}
-		keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
+		var keys []crypto.PublicKey
+		var err error
+		set, keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
 		if err != nil {
 			return nil, err
 		}
-		if len(keys) == 0 {
-			// Only record the kid as bad when a fetch actually happened. If
-			// refreshOnce skipped the fetch (inside refreshFloor), proceed to
-			// the unknown-kid error WITHOUT recording, so a later Validate
-			// past the floor can still recover a rotated key.
-			if refreshed {
-				v.recordBadKID(kid)
-			}
-			return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-				err: fmt.Errorf("kid %q not in JWKS", kid)}
+		if len(keys) > 0 {
+			return verificationKeySet(keys), nil
 		}
+		// Only cache an exact miss after an actual fetch, not after the
+		// refresh floor suppressed it. The cache does not track signatures.
+		if refreshed {
+			v.recordBadKID(kid)
+		}
+	} else if !v.cfg.UnknownKIDFallback {
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("kid %s not in JWKS (negative cache)", quoteUntrusted(kid))}
 	}
 
-	return exportCandidates(keys, alg)
+	if !v.cfg.UnknownKIDFallback {
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("kid %s not in JWKS", quoteUntrusted(kid))}
+	}
+	// Use the same snapshot that missed the exact kid. A background refresh
+	// must not introduce an exact match between lookup and fallback.
+	keys, why := candidateKeys(set, "", alg, maxFallbackKeyCandidates+1)
+	return fallbackKeySet(kid, keys, why)
 }
 
 // providerKeySet resolves candidates from the configured KeyProvider.
@@ -605,16 +727,19 @@ func (v *Validator) verificationKeys(ctx context.Context, kid, alg string) (any,
 // also true on a miss when there is no JWKS to fall back to. A false handled
 // with a nil error means "provider missed, try the JWKS".
 func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, bool, error) {
-	local, why, err := v.keysFromProvider(ctx, kid, alg)
+	provided, err := v.keysFromProvider(ctx)
 	if err != nil {
 		return nil, true, err
 	}
+	var local []crypto.PublicKey
+	var why keyRejection
+	if v.cfg.UnknownKIDFallback && kid != "" {
+		local, why = selectProviderCandidates(provided, kid, alg, maxKeyCandidates, true)
+	} else {
+		local, why = providerCandidates(provided, kid, alg)
+	}
 	if len(local) > 0 {
-		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(local))}
-		for _, k := range local {
-			set.Keys = append(set.Keys, k)
-		}
-		return set, true, nil
+		return verificationKeySet(local), true, nil
 	}
 	// The provider offered a key for this kid but it is unusable — a weak
 	// modulus, a declared alg that disagrees, a malformed key. That is permanent
@@ -624,14 +749,45 @@ func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, b
 		return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
 			err: fmt.Errorf("key provider offered no usable key for alg %q: %s", alg, why)}
 	}
-	// Provider miss. When there is no JWKS to fall back to (an embedded issuer
-	// with no reachable endpoint), report the kid as unknown rather than falling
-	// through to a cache that was never populated.
-	if v.jwksCache == nil {
-		return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
-			err: fmt.Errorf("kid %q not offered by the key provider and no JWKS is configured", kid)}
+	// Provider miss. When there is no JWKS to fall back to (ProviderOnly, or an
+	// embedded issuer with no reachable endpoint), settle the miss here.
+	if v.jwksCache != nil {
+		return nil, false, nil
 	}
-	return nil, false, nil
+	if kid != "" && v.cfg.UnknownKIDFallback {
+		local, why = selectProviderCandidates(provided, "", alg, maxFallbackKeyCandidates+1, false)
+		set, err := fallbackKeySet(kid, local, why)
+		return set, true, err
+	}
+	return nil, true, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+		err: fmt.Errorf("kid %s not offered by the key provider and no JWKS is configured", quoteUntrusted(kid))}
+}
+
+// fallbackKeySet refuses an overflow before any keys reach the verifier. Both
+// selectors stop at the first eligible key beyond the cap.
+func fallbackKeySet(kid string, keys []crypto.PublicKey, why keyRejection) (any, error) {
+	switch {
+	case len(keys) > maxFallbackKeyCandidates:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("fallback for unknown kid %s exceeds the limit of %d eligible keys",
+				quoteUntrusted(kid), maxFallbackKeyCandidates)}
+	case len(keys) > 0:
+		return verificationKeySet(keys), nil
+	case why != rejectNone:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("no eligible fallback key for unknown kid %s: %s", quoteUntrusted(kid), why)}
+	default:
+		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonUnknownKID,
+			err: fmt.Errorf("no eligible fallback key for unknown kid %s", quoteUntrusted(kid))}
+	}
+}
+
+func verificationKeySet(keys []crypto.PublicKey) jwt.VerificationKeySet {
+	set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
+	for _, key := range keys {
+		set.Keys = append(set.Keys, key)
+	}
+	return set
 }
 
 // lookupCandidates reads the cached JWKS and resolves eligible candidates,
@@ -646,25 +802,25 @@ func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, b
 //
 // stage is appended to the detail message ("" or " after refresh") so the two
 // call sites stay distinguishable in a log.
-func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string) ([]jwk.Key, error) {
+func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string) (jwk.Set, []crypto.PublicKey, error) {
 	set, err := v.lookupJWKS(ctx)
 	if err != nil {
 		// "Registered but first fetch pending" is reported distinctly; any
 		// other lookup failure also means key material is unreachable.
 		if errors.Is(err, httprc.ErrNotReady()) {
-			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+			return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 				err: fmt.Errorf("JWKS fetch pending for %s: %w", v.jwksURL, err)}
 		}
-		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+		return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: fmt.Errorf("JWKS unavailable for %s%s: %w", v.jwksURL, stage, err)}
 	}
 
-	keys, why := candidateKeys(set, kid, alg)
+	keys, why := candidateKeys(set, kid, alg, maxKeyCandidates)
 	if len(keys) == 0 && why != rejectNone {
-		return nil, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
+		return nil, nil, &Error{Code: CodeInvalidToken, Reason: ReasonKeyUnsupported,
 			err: fmt.Errorf("no usable key for alg %q%s: %s", alg, stage, why)}
 	}
-	return keys, nil
+	return set, keys, nil
 }
 
 // lookupJWKS reads the cached JWKS. The jwkfetch cache type-asserts the
@@ -696,10 +852,12 @@ func (v *Validator) recoverClosed(err *error) {
 	}
 }
 
-// candidateKeys filters the JWKS set down to the keys eligible to verify a
-// token with the given kid/alg, bounded to maxKeyCandidates.
-func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
-	var out []jwk.Key
+// candidateKeys selects up to limit eligible keys matching kid (or all
+// eligible keys when kid is empty). A fallback scan passes
+// maxFallbackKeyCandidates+1 as limit to detect overflow without exporting
+// further keys.
+func candidateKeys(set jwk.Set, kid, alg string, limit int) ([]crypto.PublicKey, keyRejection) {
+	var out []crypto.PublicKey
 	// why records the cause for a key that MATCHED the kid filter but was then
 	// found ineligible. It is what lets verificationKeys distinguish "no key
 	// carries that kid" from "the key is here and unusable"; the first cause wins,
@@ -717,16 +875,17 @@ func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
 				continue
 			}
 		}
-		if r := keyEligible(key, alg); r != rejectNone {
+		raw, r := keyEligible(key, alg)
+		if r != rejectNone {
 			if why == rejectNone {
 				why = r
 			}
 			continue
 		}
-		out = append(out, key)
-	}
-	if len(out) > maxKeyCandidates {
-		out = out[:maxKeyCandidates]
+		out = append(out, raw)
+		if len(out) == limit {
+			break
+		}
 	}
 	if len(out) > 0 {
 		// Something is usable, so any rejection along the way is not a failure.
@@ -735,93 +894,81 @@ func candidateKeys(set jwk.Set, kid, alg string) ([]jwk.Key, keyRejection) {
 	return out, why
 }
 
-// keyEligible applies the candidate filters: use/key_ops/alg eligibility plus
-// the kty-vs-alg backstop.
-func keyEligible(key jwk.Key, alg string) keyRejection {
+// keyEligible applies JWK metadata filters before exporting the public key
+// once, then checks the exported key's type, curve and strength.
+func keyEligible(key jwk.Key, alg string) (crypto.PublicKey, keyRejection) {
 	// use, when present, must be exactly "sig" (RFC 7517 §4.2 makes use
 	// optional, but a present value that isn't sig — "enc" or anything else —
 	// means the key was not published for verification). An absent use passes.
 	if use, hasUse := key.KeyUsage(); hasUse && use != string(jwk.ForSignature) {
-		return rejectKeyUse
+		return nil, rejectKeyUse
 	}
 	// key_ops, when present, must contain "verify" (RFC 7517 §4.3).
-	if ops, hasOps := key.KeyOps(); hasOps {
-		verify := false
-		for _, op := range ops {
-			if op == jwk.KeyOpVerify {
-				verify = true
-				break
-			}
-		}
-		if !verify {
-			return rejectKeyOps
-		}
+	if ops, hasOps := key.KeyOps(); hasOps && !slices.Contains(ops, jwk.KeyOpVerify) {
+		return nil, rejectKeyOps
 	}
 	// A JWK that declares alg must match the token's alg (RFC 8725 §3.9).
 	if keyAlg, hasAlg := key.Algorithm(); hasAlg && keyAlg.String() != alg {
-		return rejectDeclaredAlg
+		return nil, rejectDeclaredAlg
 	}
-	// Key-type backstop for JWKs that omit alg: the kty (and for EC the
-	// curve) must be consistent with the token's alg. Without this an EC key
-	// can be handed to an RS256 verify path.
-	return keyTypeMatchesAlg(key, alg)
+	if why := keyTypeMatchesAlg(key, alg); why != rejectNone {
+		return nil, why
+	}
+	raw, err := exportKey(key, alg)
+	if err != nil {
+		return nil, rejectExport
+	}
+	if why := providerKeyTypeMatchesAlg(raw, alg); why != rejectNone {
+		return nil, why
+	}
+	return raw, rejectNone
 }
 
-// keyTypeMatchesAlg enforces kty/curve consistency with the token alg, reporting
-// the rejection cause so an empty candidate set stays diagnosable.
+// keyTypeMatchesAlg checks JWK type and curve metadata before export.
 func keyTypeMatchesAlg(key jwk.Key, alg string) keyRejection {
 	switch {
+	case alg == algEdDSA:
+		return ed25519KeyEligible(key)
 	case strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"):
 		if key.KeyType().String() != "RSA" {
 			return rejectKeyType
-		}
-		// Export to reach the modulus: the strength floor cannot be checked from
-		// the JWK's metadata alone.
-		raw, err := jwk.Export[*rsa.PublicKey](key)
-		if err != nil {
-			return rejectExport
-		}
-		// A successful Export should always populate N; this guard is
-		// defence-in-depth against a nil-pointer panic on BitLen, not a known
-		// reachable path.
-		if raw.N == nil {
-			return rejectExport
-		}
-		if raw.N.BitLen() < minRSAKeyBits {
-			return rejectWeakRSA
 		}
 		return rejectNone
 	case strings.HasPrefix(alg, "ES"):
 		if key.KeyType().String() != "EC" {
 			return rejectKeyType
 		}
-		raw, err := jwk.Export[*ecdsa.PublicKey](key)
-		if err != nil {
+		ec, ok := key.(jwk.ECDSAPublicKey)
+		if !ok {
 			return rejectExport
 		}
-		// The Curve nil-check must precede Params(): the promoted raw.Params()
-		// IS raw.Curve.Params(), so it panics on a nil Curve just the same.
-		if raw.Curve == nil {
-			return rejectExport
-		}
-		params := raw.Params()
-		if params == nil {
-			return rejectExport
-		}
-		if !curveMatchesAlg(params.Name, alg) {
+		if crv, has := ec.Crv(); !has || !curveMatchesAlg(crv.String(), alg) {
 			return rejectCurve
 		}
 		return rejectNone
 	default:
-		// Unreachable via Validate: the alg gate rejects any alg off the
-		// allowlist (RS/PS/ES only) before a keyfunc runs.
+		// Unreachable via Validate: the alg gate runs before key selection.
 		return rejectKeyType
 	}
 }
 
-// curveMatchesAlg maps the ES* alg to its required NIST curve. It is only
-// called with ES* algs (keyTypeMatchesAlg dispatches on the alg prefix), so
-// the default branch is defensive, not reachable from Validate.
+// ed25519KeyEligible checks only OKP metadata; export and size checks follow
+// in keyEligible.
+func ed25519KeyEligible(key jwk.Key) keyRejection {
+	if key.KeyType().String() != "OKP" {
+		return rejectKeyType
+	}
+	okp, ok := key.(jwk.OKPPublicKey)
+	if !ok {
+		return rejectExport
+	}
+	if crv, has := okp.Crv(); !has || crv != jwa.Ed25519() {
+		return rejectCurve
+	}
+	return rejectNone
+}
+
+// curveMatchesAlg maps the ES* alg to its required NIST curve.
 func curveMatchesAlg(curveName, alg string) bool {
 	switch alg {
 	case "ES256":
@@ -835,25 +982,16 @@ func curveMatchesAlg(curveName, alg string) bool {
 	}
 }
 
-// exportCandidates converts eligible JWKs to raw crypto keys for golang-jwt,
-// returning a VerificationKeySet so golang-jwt iterates the candidates.
-func exportCandidates(keys []jwk.Key, alg string) (any, error) {
-	set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, 0, len(keys))}
-	for _, key := range keys {
-		raw, err := exportKey(key, alg)
-		if err != nil {
-			return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-				err: fmt.Errorf("failed to export JWK to crypto key: %w", err)}
-		}
-		set.Keys = append(set.Keys, raw)
-	}
-	return set, nil
-}
-
-// exportKey converts a single JWK to the *rsa.PublicKey or *ecdsa.PublicKey
-// appropriate for the token alg.
+// exportKey converts a single JWK to the *rsa.PublicKey, *ecdsa.PublicKey or
+// ed25519.PublicKey appropriate for the token alg.
 func exportKey(key jwk.Key, alg string) (any, error) {
 	switch {
+	case alg == algEdDSA:
+		raw, err := jwk.Export[ed25519.PublicKey](key)
+		if err != nil {
+			return nil, err
+		}
+		return raw, nil
 	case strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"):
 		raw, err := jwk.Export[*rsa.PublicKey](key)
 		if err != nil {
@@ -867,7 +1005,7 @@ func exportKey(key jwk.Key, alg string) (any, error) {
 		}
 		return raw, nil
 	default:
-		// Unreachable via Validate: the alg gate admits only RS/PS/ES algs.
+		// Unreachable via Validate: the alg gate admits only the allow-listed algs.
 		return nil, fmt.Errorf("unsupported alg %q", alg)
 	}
 }
@@ -882,7 +1020,8 @@ func exportKey(key jwk.Key, alg string) (any, error) {
 // refreshFloor the fetch is skipped and refreshed is false, so a caller can
 // avoid negative-caching a kid when no fetch actually happened (the kid may
 // have been rotated in but not yet visible because the floor suppressed the
-// fetch).
+// fetch). A skipped fetch still reports the last fetch's error so coalesced
+// callers see the same outage instead of falling through on stale keys.
 //
 // The refresh runs on a context derived from the validator's lifetime context
 // (v.ctx) with a bounded timeout, NOT the per-request context: the refresh
@@ -892,7 +1031,7 @@ func (v *Validator) refreshOnce() (bool, error) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 	if time.Since(v.lastRefresh) < refreshFloor {
-		return false, nil
+		return false, v.lastRefreshErr
 	}
 	// The refresh outlives the request that triggered it: derive from the
 	// validator's lifetime context, not the per-request ctx.
@@ -901,6 +1040,7 @@ func (v *Validator) refreshOnce() (bool, error) {
 	err := v.refreshJWKS(refreshCtx)
 	now := time.Now()
 	v.lastRefresh = now
+	v.lastRefreshErr = err
 	if err == nil {
 		v.lastSuccess = now
 	}
@@ -914,11 +1054,9 @@ func (v *Validator) refreshOnce() (bool, error) {
 // bound safe to enable: this package cannot observe the jwx cache's BACKGROUND
 // refreshes (httprc exposes no last-success accessor), so a purely
 // timestamp-based check would reject perfectly fresh keys whenever the
-// background refresh happened to be the one keeping them current. Fetching
-// ourselves answers the only question that matters — can the issuer be reached
-// right now — and a healthy endpoint therefore never trips the bound. The
-// refreshFloor rate limit still applies, so this costs at most one fetch per
-// floor interval.
+// background refresh happened to be the one keeping them current. The
+// refreshFloor still applies: if it suppresses the fetch and the last observed
+// success is too old, validation refuses the keys.
 func (v *Validator) jwksFresh() bool {
 	if v.cfg.MaxJWKSStaleness <= 0 {
 		return true // bound disabled

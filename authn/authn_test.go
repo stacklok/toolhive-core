@@ -43,6 +43,60 @@ func validConfig() Config {
 	}
 }
 
+func TestValidateConfigJWKSRefreshInterval(t *testing.T) {
+	t.Parallel()
+
+	const belowMinimum = "below minimum"
+	tests := []struct {
+		name         string
+		interval     time.Duration
+		staleness    time.Duration
+		provider     bool
+		providerOnly bool
+		want         time.Duration
+		wantErr      string
+	}{
+		{name: "negative interval", interval: -time.Second, wantErr: "must not be negative"},
+		{name: "one nanosecond", interval: time.Nanosecond, wantErr: belowMinimum},
+		{name: "29 seconds", interval: 29 * time.Second, wantErr: belowMinimum},
+		{name: "above maximum", interval: 24*time.Hour + time.Second, wantErr: "exceeds maximum"},
+		{name: "default", want: 15 * time.Minute},
+		{name: "minimum", interval: 30 * time.Second, want: 30 * time.Second},
+		{name: "custom", interval: 5 * time.Minute, want: 5 * time.Minute},
+		{name: "maximum", interval: 24 * time.Hour, want: 24 * time.Hour},
+		{name: "hybrid", interval: 5 * time.Minute, provider: true, want: 5 * time.Minute},
+		{name: "provider only", provider: true, providerOnly: true},
+		{name: "default exceeds staleness", staleness: time.Second, want: 15 * time.Minute},
+		{name: "custom exceeds staleness", interval: 5 * time.Minute, staleness: time.Second, want: 5 * time.Minute},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := validConfig()
+			cfg.JWKSRefreshInterval = tt.interval
+			cfg.MaxJWKSStaleness = tt.staleness
+			cfg.ProviderOnly = tt.providerOnly
+			if tt.provider {
+				cfg.KeyProvider = &fakeKeyProvider{}
+			}
+
+			got, err := ValidateConfig(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, "JWKS refresh interval")
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got.JWKSRefreshInterval)
+			assert.Equal(t, tt.staleness, got.MaxJWKSStaleness)
+			again, err := ValidateConfig(got)
+			require.NoError(t, err)
+			assert.Equal(t, got, again, "normalization must be idempotent")
+		})
+	}
+}
+
 func TestNewValidatorConfigValidation(t *testing.T) {
 	t.Parallel()
 
@@ -73,6 +127,11 @@ func TestNewValidatorConfigValidation(t *testing.T) {
 				c.InsecureAllowHTTP = true
 				c.AllowPrivateIP = true
 			},
+		},
+		{
+			name:    "proxy resolves targets without trusted proxy",
+			mutate:  func(c *Config) { c.ProxyResolvesTargets = true },
+			wantErr: "proxy_resolves_targets requires trusted_proxy",
 		},
 		{
 			name:    "issuer with fragment",
@@ -304,6 +363,71 @@ func TestValidateConfigAgreesWithNewValidator(t *testing.T) {
 	}
 }
 
+func TestValidateConfigTokenTypeOptions(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		accepted     []string
+		denied       []string
+		allowMissing bool
+		wantErr      string
+	}{
+		{name: "valid denied types", denied: []string{typExtraDenied, "application/bar+jwt"}},
+		{name: "empty denied type", denied: []string{""}, wantErr: "authn: denied_token_types[0] must not be empty"},
+		{name: "padded denied type", denied: []string{typExtraDenied, " bar+jwt "}, wantErr: "authn: denied_token_types[1] must not have leading or trailing whitespace"},
+		{name: "prefix only denied type", denied: []string{"APPLICATION/"}, wantErr: "authn: denied_token_types[0] must not be empty"},
+		{name: "overlapping different spellings", accepted: []string{typAccessToken}, denied: []string{typExtraDenied, typApplicationUpperAccessToken}, wantErr: "authn: denied_token_types[1] overlaps with accepted_token_types"},
+		{name: "overlapping reverse spellings", accepted: []string{"APPLICATION/AT+JWT"}, denied: []string{typAccessToken}, wantErr: "authn: denied_token_types[0] overlaps with accepted_token_types"},
+		{name: "distinct allow and deny", accepted: []string{typAccessToken}, denied: []string{typExtraDenied}},
+		{name: "allow default denied type", accepted: []string{"oauth-wag+jwt"}},
+		{name: "allow missing without allow list", allowMissing: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validConfig()
+			cfg.AcceptedTokenTypes = tt.accepted
+			cfg.DeniedTokenTypes = tt.denied
+			cfg.AllowMissingTokenType = tt.allowMissing
+
+			_, err := ValidateConfig(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateConfigDeniedTokenTypesCloned(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	cfg := js.configFor()
+	cfg.DeniedTokenTypes = []string{typExtraDenied}
+	got, err := ValidateConfig(cfg)
+	require.NoError(t, err)
+	v, err := NewValidator(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	cfg.DeniedTokenTypes[0] = "bar+jwt"
+	assert.Equal(t, []string{typExtraDenied}, got.DeniedTokenTypes)
+	got.DeniedTokenTypes[0] = "baz+jwt"
+	assert.Equal(t, []string{"bar+jwt"}, cfg.DeniedTokenTypes)
+
+	token := rsaKey.mint(t, js.srv.URL, withHeader("typ", typExtraDenied))
+	_, err = v.Validate(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonTokenKind)
+
+	token = rsaKey.mint(t, js.srv.URL, withHeader("typ", "bar+jwt"))
+	_, err = v.Validate(context.Background(), token)
+	require.NoError(t, err)
+}
+
 // TestValidateConfigNormalizesWithoutTouchingTheCaller covers the two promises a
 // caller relies on when holding a validated Config: the defaults are actually
 // applied, and neither the caller's struct nor its slice backing arrays are
@@ -427,23 +551,44 @@ func TestValidatorCloseIdempotentAndConcurrent(t *testing.T) {
 func TestDefaultHTTPClientRefusesRedirects(t *testing.T) {
 	t.Parallel()
 
-	srv := newDiscoveryOnlyServer(t)
-	cfg := validConfig()
-	cfg.Issuer = srv.URL
-	cfg.InsecureAllowHTTP = true
-	cfg.AllowPrivateIP = true
-	v, err := NewValidator(context.Background(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(v.Close)
+	newV := func(t *testing.T, policy RedirectPolicy) *Validator {
+		t.Helper()
+		srv := newDiscoveryOnlyServer(t)
+		cfg := validConfig()
+		cfg.Issuer = srv.URL
+		cfg.InsecureAllowHTTP = true
+		cfg.AllowPrivateIP = true
+		cfg.Redirects = policy
+		v, err := NewValidator(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+		return v
+	}
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks.json", nil)
-	require.NoError(t, err)
-	err = v.httpClient.CheckRedirect(req, nil)
-	require.Error(t, err)
-	var refused *errRedirectRefused
-	assert.ErrorAs(t, err, &refused, "a refused redirect must be a real error, not http.ErrUseLastResponse")
-	assert.Contains(t, err.Error(), req.URL.String(), "the refused target must be named in the error")
-	assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	t.Run("RedirectsNone refuses with a real error", func(t *testing.T) {
+		t.Parallel()
+		v := newV(t, RedirectsNone)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks.json", nil)
+		require.NoError(t, err)
+		err = v.httpClient.CheckRedirect(req, nil)
+		require.Error(t, err)
+		var refused *errRedirectRefused
+		assert.ErrorAs(t, err, &refused, "a refused redirect must be a real error, not http.ErrUseLastResponse")
+		assert.Contains(t, err.Error(), req.URL.String(), "the refused target must be named in the error")
+		assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	})
+
+	t.Run("default refuses another host", func(t *testing.T) {
+		t.Parallel()
+		v := newV(t, RedirectsSameHost)
+		orig, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://issuer.example.com/jwks", nil)
+		require.NoError(t, err)
+		next, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://evil.example.com/jwks", nil)
+		require.NoError(t, err)
+		err = v.httpClient.CheckRedirect(next, []*http.Request{orig})
+		require.ErrorIs(t, err, networking.ErrRedirectRefused)
+		assert.Equal(t, defaultHTTPTimeout, v.httpClient.Timeout)
+	})
 }
 
 // TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout covers FIX 2: a
@@ -463,6 +608,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		cfg.InsecureAllowHTTP = true
 		cfg.AllowPrivateIP = true
 		cfg.HTTPClient = &http.Client{} // nil CheckRedirect, zero Timeout
+		cfg.Redirects = RedirectsNone
 		v, err := NewValidator(context.Background(), cfg)
 		require.NoError(t, err)
 		t.Cleanup(v.Close)
@@ -504,7 +650,7 @@ func TestSuppliedHTTPClientEnforcesRedirectRefusalAndTimeout(t *testing.T) {
 		t.Cleanup(redirector.Close)
 
 		// The bare supplied client must get the redirect-refusal policy applied.
-		client, err := newHTTPClient(&http.Client{}, false, "", "") // nil CheckRedirect, zero Timeout
+		client, err := newHTTPClient(&http.Client{}, httpClientOptions{redirects: RedirectsNone}) // nil CheckRedirect, zero Timeout
 		require.NoError(t, err)
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, redirector.URL+"/jwks.json", nil)
 		require.NoError(t, err)
@@ -1026,7 +1172,7 @@ func TestDisableLeewayValidation(t *testing.T) {
 func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	t.Parallel()
 
-	client, err := newHTTPClient(nil, false, "", "")
+	client, err := newHTTPClient(nil, httpClientOptions{redirects: RedirectsNone})
 	require.NoError(t, err)
 	// The default chain is limitedTransport (authn's body cap) ->
 	// networking.ValidatingTransport -> *http.Transport. Unwrap to the bottom.
@@ -1039,6 +1185,136 @@ func TestDefaultClientDisablesKeepAlives(t *testing.T) {
 	assert.True(t, transport.DisableKeepAlives,
 		"keep-alives must be disabled whenever the dial guard is installed")
 	assert.NotNil(t, transport.DialContext, "the dial guard must be installed by default")
+}
+
+// TestDefaultClientHonoursProxyEnv pins that authn's default discovery/JWKS
+// client follows HTTPS_PROXY only when TrustedProxy is set, so a resource
+// server behind an egress proxy can fetch keys without supplying its own
+// client, and an ambient proxy variable alone changes nothing. It cannot run
+// in parallel because it sets process environment variables.
+func TestDefaultClientHonoursProxyEnv(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://egress-proxy.example:3128")
+	// Clear both spellings: an empty NO_PROXY falls through to no_proxy.
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tests := []struct {
+		name                 string
+		trustedProxy         bool
+		proxyResolvesTargets bool
+		target               string
+	}{
+		{
+			name:   "proxy not trusted: environment ignored",
+			target: "https://93.184.215.14/jwks.json",
+		},
+		{
+			// A public IP literal, so the private-IP pre-flight check needs no DNS.
+			name:         "trusted proxy, IP literal target",
+			trustedProxy: true,
+			target:       "https://93.184.215.14/jwks.json",
+		},
+		{
+			// With ProxyResolvesTargets the hostname is not resolved here, so
+			// a name this host cannot resolve is still routed to the proxy.
+			name:                 "trusted proxy, hostname left to the proxy",
+			trustedProxy:         true,
+			proxyResolvesTargets: true,
+			target:               "https://idp.unresolvable.invalid/jwks.json",
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client, err := newHTTPClient(nil, httpClientOptions{
+				trustedProxy:         tt.trustedProxy,
+				proxyResolvesTargets: tt.proxyResolvesTargets,
+				redirects:            RedirectsSameHost,
+			})
+			require.NoError(t, err)
+			capped, ok := client.Transport.(limitedTransport)
+			require.True(t, ok)
+			validating, ok := capped.base.(*networking.ValidatingTransport)
+			require.True(t, ok)
+			transport, ok := validating.Transport.(*http.Transport)
+			require.True(t, ok)
+			if !tt.trustedProxy {
+				assert.Nil(t, transport.Proxy, "without TrustedProxy the proxy environment must be ignored")
+				return
+			}
+			require.NotNil(t, transport.Proxy, "with TrustedProxy the default client must honour proxy environment variables")
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.target, nil)
+			require.NoError(t, err)
+			proxyURL, err := transport.Proxy(req)
+			require.NoError(t, err)
+			require.NotNil(t, proxyURL, "a JWKS fetch must be routed through HTTPS_PROXY")
+			assert.Equal(t, "http://egress-proxy.example:3128", proxyURL.String())
+		})
+	}
+}
+
+// TestNewValidatorThroughTrustedProxy drives NewValidator through a local
+// forward proxy with an issuer this host cannot resolve, so the Config fields
+// are pinned through the public constructor rather than newHTTPClient. It
+// cannot run in parallel because it sets process environment variables.
+func TestNewValidatorThroughTrustedProxy(t *testing.T) {
+	const issuer = "http://idp.unresolvable.invalid"
+	var jwksHits, proxyHits atomic.Int32
+	discovery := serveDiscovery(issuer, issuer+"/jwks.json", &jwksHits)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		discovery(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	t.Setenv("HTTP_PROXY", proxy.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+
+	tests := []struct {
+		name                 string
+		trustedProxy         bool
+		proxyResolvesTargets bool
+		wantErr              bool
+	}{
+		{name: "trusted proxy resolving targets: discovery and JWKS go through the proxy", trustedProxy: true, proxyResolvesTargets: true},
+		{
+			// The issuer is not resolved locally, so the pre-flight check fails
+			// closed before the proxy is contacted.
+			name:         "trusted proxy, targets resolved locally: refused",
+			trustedProxy: true,
+			wantErr:      true,
+		},
+		{
+			// The proxy variables are ignored, so the issuer is dialed directly
+			// and the proxy is never contacted.
+			name:    "proxy not trusted: proxy ignored",
+			wantErr: true,
+		},
+	}
+	//nolint:paralleltest // the parent sets process environment variables
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			jwksHits.Store(0)
+			proxyHits.Store(0)
+			cfg := validConfig()
+			cfg.Issuer = issuer
+			cfg.InsecureAllowHTTP = true
+			cfg.TrustedProxy = tt.trustedProxy
+			cfg.ProxyResolvesTargets = tt.proxyResolvesTargets
+
+			v, err := NewValidator(t.Context(), cfg)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Zero(t, proxyHits.Load(), "the proxy must not be contacted")
+				return
+			}
+			require.NoError(t, err)
+			t.Cleanup(v.Close)
+			assert.Positive(t, jwksHits.Load(), "the JWKS must be fetched through the proxy")
+		})
+	}
 }
 
 // TestFailedConstructionDoesNotLeakGoroutines pins a property a consumer depends

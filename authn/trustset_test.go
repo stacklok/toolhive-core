@@ -6,12 +6,15 @@ package authn
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,6 +78,7 @@ func TestTrustSetRouting(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, TrustRef{ID: "a", Issuer: a.url(), Tag: "tag-a"}, p.Trust)
 	assert.Equal(t, testSubject, p.Subject)
+	assert.Equal(t, MethodBearerJWT, p.Method())
 
 	p, err = s.Verify(ctx, b.mint(t))
 	require.NoError(t, err)
@@ -137,14 +141,125 @@ func TestTrustSetPerTrustPolicy(t *testing.T) {
 	}
 }
 
+func TestTrustSetPerTrustTokenTypes(t *testing.T) {
+	t.Parallel()
+
+	a, b := newTSIssuer(t), newTSIssuer(t)
+	ta, tb := a.trust("a"), b.trust("b")
+	ta.Config.AcceptedTokenTypes = []string{typAccessToken}
+	ta.Config.AllowMissingTokenType = true
+	tb.Config.AcceptedTokenTypes = []string{typAccessToken}
+	tb.Config.DeniedTokenTypes = []string{typExtraDenied}
+	s := newSet(t, []Trust{ta, tb})
+
+	tests := []struct {
+		name   string
+		issuer tsIssuer
+		header string
+		want   Reason
+		wantID string
+	}{
+		{"a missing typ", a, testHeaderWithoutTyp, "", "a"},
+		{"b missing typ", b, testHeaderWithoutTyp, ReasonTokenType, ""},
+		{"a extra typ", a, testHeaderExtraDeniedTyp, ReasonTokenType, ""},
+		{"b extra typ", b, testHeaderExtraDeniedTyp, ReasonTokenKind, ""},
+		{"a listed typ", a, testHeaderAccessTokenTyp, "", "a"},
+		{"b listed typ", b, testHeaderAccessTokenTyp, "", "b"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			payload, err := json.Marshal(defaultClaims(tt.issuer.url()))
+			require.NoError(t, err)
+			token := signRaw(t, jwt.SigningMethodRS256, tt.issuer.key.priv, []byte(tt.header), payload)
+			p, err := s.Verify(context.Background(), token)
+			if tt.want != "" {
+				requireAuthnError(t, err, CodeInvalidToken, tt.want)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantID, p.Trust.ID)
+			assert.Equal(t, testSubject, p.Subject)
+		})
+	}
+}
+
+func TestTrustSetStrictHeader(t *testing.T) {
+	t.Parallel()
+
+	a := newTSIssuer(t)
+	s := newSet(t, []Trust{a.trust("a")})
+	payload, err := json.Marshal(defaultClaims(a.url()))
+	require.NoError(t, err)
+	header := []byte(`{"alg":"RS256","kid":"k1","kid":"k1"}`)
+
+	token := signRaw(t, jwt.SigningMethodRS256, a.key.priv, header, payload)
+	_, err = s.Verify(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+	assert.False(t, PossiblyOpaque(err), "a repeated header member is JWT-shaped")
+}
+
+// TestTrustSetStrictPayload checks that a payload the strict check refuses is
+// refused before routing. Two trusts are installed, so a repeated `iss` would
+// route to one of them if the peek read it. None of the rows is routed: the
+// error is ReasonMalformed, not ReasonUnknownIssuer, and no JWKS server is
+// contacted.
+func TestTrustSetStrictPayload(t *testing.T) {
+	t.Parallel()
+
+	a, b := newTSIssuer(t), newTSIssuer(t)
+	s := newSet(t, []Trust{a.trust("a"), b.trust("b")})
+	a.js.settle(t)
+	b.js.settle(t)
+	ctx := context.Background()
+
+	// A control: a well-formed token from a verifies, so the rows below fail
+	// on their payload and not on the signing path.
+	_, err := s.Verify(ctx, a.mint(t))
+	require.NoError(t, err)
+
+	header := []byte(`{"alg":"RS256","kid":"k1"}`)
+	signPayload := func(payload string) string {
+		return signRaw(t, jwt.SigningMethodRS256, a.key.priv, header, []byte(payload))
+	}
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{"iss A then iss B", fmt.Sprintf(`{%q:%q,%q:%q}`, claimIss, a.url(), claimIss, b.url())},
+		{"iss B then iss A", fmt.Sprintf(`{%q:%q,%q:%q}`, claimIss, b.url(), claimIss, a.url())},
+		{"sub twice", fmt.Sprintf(`{%q:%q,%q:"x",%q:"y"}`, claimIss, a.url(), claimSub, claimSub)},
+		{"invalid UTF-8 in a string claim", fmt.Sprintf(`{%q:%q,%q:"`, claimIss, a.url(), claimSub) + "\xff" + `"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			token := signPayload(tt.payload)
+			// The routing peek itself refuses the token: it yields no issuer
+			// to route on. Verify alone cannot show this, because a routed
+			// validator refuses the same payload with the same error.
+			iss, peekErr := unverifiedIssuer(token)
+			requireAuthnError(t, peekErr, CodeInvalidToken, ReasonMalformed)
+			assert.Empty(t, iss)
+
+			before := a.js.hits.Load() + b.js.hits.Load()
+			_, err := s.Verify(ctx, token)
+			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.False(t, PossiblyOpaque(err), "a repeated name or invalid UTF-8 is JWT-shaped")
+			assert.Equal(t, before, a.js.hits.Load()+b.js.hits.Load(),
+				"a refused payload is not routed, so no JWKS server is contacted")
+		})
+	}
+}
+
 func TestTrustSetUnroutableTokens(t *testing.T) {
 	t.Parallel()
 
 	a := newTSIssuer(t)
 	s := newSet(t, []Trust{a.trust("a")})
-	payload := func(json string) string {
+	payload := func(body string) string {
 		enc := base64.RawURLEncoding
-		return enc.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`)) + "." + enc.EncodeToString([]byte(json)) + ".sig"
+		return enc.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`)) + "." + enc.EncodeToString([]byte(body)) + ".sig"
 	}
 	tests := []struct {
 		name  string
@@ -183,21 +298,26 @@ func TestNewTrustSetRefusesTrusts(t *testing.T) {
 		name   string
 		trusts []Trust
 		bad    []string
+		// code and reason are what Verify must answer for a token from issuer a.
+		code   Code
+		reason Reason
 	}{
-		{"empty ID", []Trust{mod(func(t *Trust) { t.ID = "" })}, []string{""}},
-		{"control character in ID", []Trust{mod(func(t *Trust) { t.ID = "a\nb" })}, []string{"a\nb"}},
+		{"empty ID", []Trust{mod(func(t *Trust) { t.ID = "" })}, []string{""}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"control character in ID", []Trust{mod(func(t *Trust) { t.ID = "a\nb" })}, []string{"a\nb"}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"long ID", []Trust{mod(func(t *Trust) { t.ID = strings.Repeat("a", maxTrustIDLength+1) })},
-			[]string{strings.Repeat("a", maxTrustIDLength+1)}},
-		{"no issuer", []Trust{mod(func(t *Trust) { t.Config.Issuer = "" })}, []string{bad}},
+			[]string{strings.Repeat("a", maxTrustIDLength+1)}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"no issuer", []Trust{mod(func(t *Trust) { t.Config.Issuer = "" })}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"templated issuer", []Trust{mod(func(t *Trust) {
 			t.Config.Issuer = templatedIssuer
-		})}, []string{bad}},
-		{"invalid config", []Trust{mod(func(t *Trust) { t.Config.Audiences = nil })}, []string{bad}},
-		{"unreachable keys", []Trust{mod(func(t *Trust) { t.Config.JWKSURL = unreachableJWKSURL })}, []string{bad}},
-		{"shared ID refuses both", []Trust{a.trust("x"), b.trust("x")}, []string{"x", "x"}},
+		})}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
+		{"invalid config", []Trust{mod(func(t *Trust) { t.Config.Audiences = nil })}, []string{bad}, CodeInvalidToken, ReasonUnknownIssuer},
+		// A transient build failure keeps a placeholder that answers unavailable.
+		{"unreachable keys", []Trust{mod(func(t *Trust) { t.Config.JWKSURL = unreachableJWKSURL })}, []string{bad},
+			CodeUnavailable, ReasonKeysUnavailable},
+		{"shared ID refuses both", []Trust{a.trust("x"), b.trust("x")}, []string{"x", "x"}, CodeInvalidToken, ReasonUnknownIssuer},
 		{"shared issuer refuses both, ignoring trailing slashes", []Trust{
 			a.trust("one"), mod(func(t *Trust) { t.ID = "two"; t.Config.Issuer = a.url() + "/" }),
-		}, []string{"one", "two"}},
+		}, []string{"one", "two"}, CodeInvalidToken, ReasonUnknownIssuer},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -215,7 +335,7 @@ func TestNewTrustSetRefusesTrusts(t *testing.T) {
 			}
 			assert.Equal(t, tt.bad, ids)
 			_, err := s.Verify(context.Background(), a.mint(t))
-			requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+			requireAuthnError(t, err, tt.code, tt.reason)
 			_, err = s.Verify(context.Background(), other.mint(t))
 			require.NoError(t, err, "the valid trust is installed")
 		})
@@ -346,8 +466,9 @@ func TestNewTrustSetCanceledContext(t *testing.T) {
 	s, errs := NewTrustSet(ctx, []Trust{a.trust("a")})
 	t.Cleanup(s.Close)
 	require.Len(t, errs, 1)
+	// A cancelled build ctx leaves the trust as a placeholder that answers unavailable.
 	_, err := s.Verify(context.Background(), a.mint(t))
-	requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+	requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
 }
 
 func TestTrustSetClose(t *testing.T) {
@@ -426,12 +547,35 @@ func TestTrustSetConcurrentVerify(t *testing.T) {
 	wg.Wait()
 }
 
-func TestQuoteUntrusted(t *testing.T) {
+// TestTrustSetRejectsLineBreaksBeforeRouting checks that CR/LF inside a compact
+// JWT segment fails as malformed (PossiblyOpaque=true) instead of being ignored
+// by Go's base64 decoder and routed by iss.
+func TestTrustSetRejectsLineBreaksBeforeRouting(t *testing.T) {
 	t.Parallel()
 
-	assert.Equal(t, `"a\nb"`, quoteUntrusted("a\nb"))
-	long := strings.Repeat("é", maxQuoted)
-	got := quoteUntrusted(long)
-	assert.True(t, strings.HasSuffix(got, "...(truncated)"))
-	assert.LessOrEqual(t, len(got), maxQuoted+len(`""...(truncated)`))
+	stale := newTSIssuer(t)
+	tr := stale.trust("stale")
+	tr.NotAfter = time.Now().Add(-time.Minute)
+	s := newSet(t, []Trust{tr})
+
+	for _, tc := range []struct {
+		name string
+		iss  string
+		brk  string
+	}{
+		{name: "unknown issuer with LF in payload", iss: "https://unknown.example.com", brk: "\n"},
+		{name: "unknown issuer with CR in payload", iss: "https://unknown.example.com", brk: "\r"},
+		{name: "stale trust with LF in payload", iss: stale.url(), brk: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","kid":"k1"}`))
+			pay := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"iss":%q}`, tc.iss)))
+			tok := hdr + "." + pay[:4] + tc.brk + pay[4:] + ".sig"
+
+			_, err := s.Verify(context.Background(), tok)
+			requireAuthnError(t, err, CodeInvalidToken, ReasonMalformed)
+			assert.True(t, PossiblyOpaque(err))
+		})
+	}
 }
