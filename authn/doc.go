@@ -115,7 +115,7 @@
 //     (Principal.Claims and Principal.RawClaim are never modified). A sub claim
 //     is unique only within one issuer, and some issuers need another claim.
 //     When Config.SubjectFallbackClaims is set, fallback claims must be
-//     issuer-controlled and must share a disjoint namespace with sub, or
+//     issuer-controlled and must use a namespace disjoint from sub, or
 //     callers must distinguish the identity source (for example by checking
 //     whether sub is present in Principal.Claims or Principal.RawClaim) when
 //     authorizing requests and matching operations in ExpiredTokenAdmission.

@@ -260,7 +260,8 @@ type Config struct {
 	//
 	// [ValidateConfig] rejects lists with more than 16 entries and entries that are
 	// empty, longer than 256 bytes, invalid UTF-8, contain whitespace or control
-	// characters, equal "sub", or repeat an earlier entry.
+	// characters, repeat an earlier entry, or name reserved non-fallback claims
+	// ("sub", "iss", "aud", "exp", "nbf", "iat", "jti", "scope", "scp", "cnf").
 	SubjectFallbackClaims []string
 
 	// Algs restricts the accepted signature algorithms to a subset of
@@ -945,6 +946,15 @@ func (c *Config) validateAcceptance() error {
 	return c.validateSubjectFallbackClaims()
 }
 
+// disallowedSubjectFallbackClaims are registered JWT / OAuth2 claims that are
+// never valid subject fallbacks: `sub` is always checked first, `iss`/`aud`
+// would collapse distinct clients into one principal, `jti` changes per token,
+// `exp`/`nbf`/`iat` are numeric timestamps, `scope`/`scp` are authorizations,
+// and `cnf` is proof-of-possession key binding.
+var disallowedSubjectFallbackClaims = []string{
+	claimSub, "iss", "aud", "exp", "nbf", "iat", "jti", claimScope, claimSCP, claimCNF,
+}
+
 // validateSubjectFallbackClaims checks Config.SubjectFallbackClaims entries.
 func (c *Config) validateSubjectFallbackClaims() error {
 	if len(c.SubjectFallbackClaims) > maxSubjectFallbackClaims {
@@ -967,6 +977,9 @@ func (c *Config) validateSubjectFallbackClaims() error {
 			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must not contain whitespace", i, name)
 		case name == claimSub:
 			return fmt.Errorf("authn: subject_fallback_claims[%d] must not be %q (sub is always checked first)", i, claimSub)
+		case slices.Contains(disallowedSubjectFallbackClaims, name):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q is a reserved claim and cannot be used as a subject fallback",
+				i, name)
 		}
 		if _, dup := seen[name]; dup {
 			return fmt.Errorf("authn: subject_fallback_claims[%d] repeats earlier entry %q", i, name)

@@ -3465,13 +3465,13 @@ func TestSubjectFallback(t *testing.T) {
 		cfg.SubjectFallbackClaims = fallbackOrder
 		exp := time.Unix(admissionExpiryUnix, 0)
 
-		var observedSubject string
+		var observedSubject atomic.Value
 		var admitCalls atomic.Int32
 		cfg.ExpiredTokenAdmission = &ExpiredTokenAdmission{
 			MaxAge: admissionMaxAge,
 			Admit: func(_ context.Context, p Principal) bool {
 				admitCalls.Add(1)
-				observedSubject = p.Subject
+				observedSubject.Store(p.Subject)
 				return true
 			},
 		}
@@ -3483,7 +3483,7 @@ func TestSubjectFallback(t *testing.T) {
 		tok := mintExpiringToken(t, key, cfg.Issuer, exp, withoutClaim(claimSub), withClaim(clientAZP, "expired-svc"))
 		p, err := v.validateAt(context.Background(), tok, exp.Add(time.Minute))
 		require.NoError(t, err)
-		assert.Equal(t, "expired-svc", observedSubject)
+		assert.Equal(t, "expired-svc", observedSubject.Load())
 		assert.Equal(t, "expired-svc", p.Subject)
 		assert.False(t, p.AdmittedAfterExpiry.IsZero())
 		assert.Equal(t, int32(1), admitCalls.Load())
@@ -3492,6 +3492,16 @@ func TestSubjectFallback(t *testing.T) {
 		noSubTok := mintExpiringToken(t, key, cfg.Issuer, exp, withoutClaim(claimSub))
 		_, err = v.validateAt(context.Background(), noSubTok, exp.Add(time.Minute))
 		requireAuthnError(t, err, CodeInvalidToken, ReasonExpired)
+		assert.Equal(t, int32(1), admitCalls.Load())
+
+		// Expired token with present invalid/empty sub and valid fallback keeps original ReasonExpired without calling Admit.
+		for _, badSub := range []any{"", nil, 123} {
+			badSubTok := mintExpiringToken(t, key, cfg.Issuer, exp,
+				withClaim(claimSub, badSub),
+				withClaim(clientAZP, "expired-svc"))
+			_, err = v.validateAt(context.Background(), badSubTok, exp.Add(time.Minute))
+			requireAuthnError(t, err, CodeInvalidToken, ReasonExpired)
+		}
 		assert.Equal(t, int32(1), admitCalls.Load())
 	})
 }

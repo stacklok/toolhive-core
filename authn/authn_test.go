@@ -434,6 +434,7 @@ func TestValidateConfigSubjectFallbackClaims(t *testing.T) {
 	const (
 		wantErrWhitespace  = "must not contain whitespace"
 		wantErrControlChar = "must not contain control characters"
+		wantErrReserved    = "is a reserved claim"
 	)
 
 	tooMany := make([]string, maxSubjectFallbackClaims+1)
@@ -471,6 +472,15 @@ func TestValidateConfigSubjectFallbackClaims(t *testing.T) {
 		{name: "invalid UTF-8 rejected", claims: []string{"azp\xff"}, wantErr: "must be valid UTF-8"},
 		{name: "sub rejected", claims: []string{claimSub}, wantErr: `must not be "sub"`},
 		{name: "sub in later position rejected", claims: []string{clientAZP, claimSub}, wantErr: `subject_fallback_claims[1] must not be "sub"`},
+		{name: "reserved iss rejected", claims: []string{claimIss}, wantErr: wantErrReserved},
+		{name: "reserved aud rejected", claims: []string{claimAud}, wantErr: wantErrReserved},
+		{name: "reserved exp rejected", claims: []string{claimExp}, wantErr: wantErrReserved},
+		{name: "reserved nbf rejected", claims: []string{"nbf"}, wantErr: wantErrReserved},
+		{name: "reserved iat rejected", claims: []string{claimIat}, wantErr: wantErrReserved},
+		{name: "reserved jti rejected", claims: []string{"jti"}, wantErr: wantErrReserved},
+		{name: "reserved scope rejected", claims: []string{claimScope}, wantErr: wantErrReserved},
+		{name: "reserved scp rejected", claims: []string{claimSCP}, wantErr: wantErrReserved},
+		{name: "reserved cnf rejected", claims: []string{claimCNF}, wantErr: wantErrReserved},
 		{name: "duplicate rejected", claims: []string{clientAZP, clientCIDClaim, clientAZP}, wantErr: `subject_fallback_claims[2] repeats earlier entry "azp"`},
 	}
 
