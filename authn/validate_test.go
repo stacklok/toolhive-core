@@ -3190,6 +3190,7 @@ func TestSubjectFallback(t *testing.T) {
 		p, err := v.Validate(context.Background(), tok)
 		require.NoError(t, err)
 		assert.Equal(t, "user-123", p.Subject)
+		assert.Equal(t, claimSub, p.SubjectClaim)
 	})
 
 	t.Run("whitespace-only and padded sub preserved verbatim regardless of fallback", func(t *testing.T) {
@@ -3211,6 +3212,7 @@ func TestSubjectFallback(t *testing.T) {
 					p, err := v.Validate(context.Background(), tok)
 					require.NoError(t, err)
 					assert.Equal(t, subVal, p.Subject)
+					assert.Equal(t, claimSub, p.SubjectClaim)
 				}
 			})
 		}
@@ -3257,6 +3259,7 @@ func TestSubjectFallback(t *testing.T) {
 			name        string
 			opts        []mintOption
 			wantSubject string
+			wantClaim   string
 		}{
 			{
 				name: "first fallback azp wins",
@@ -3266,6 +3269,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientIDClaim, idSvc),
 				},
 				wantSubject: azpSvc,
+				wantClaim:   clientAZP,
 			},
 			{
 				name: "second fallback cid wins when azp absent",
@@ -3274,6 +3278,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientIDClaim, idSvc),
 				},
 				wantSubject: cidSvc,
+				wantClaim:   clientCIDClaim,
 			},
 			{
 				name: "third fallback client_id wins when earlier absent",
@@ -3281,6 +3286,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientIDClaim, idSvc),
 				},
 				wantSubject: idSvc,
+				wantClaim:   clientIDClaim,
 			},
 			{
 				name: "empty earlier fallback skipped",
@@ -3289,6 +3295,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientCIDClaim, cidSvc),
 				},
 				wantSubject: cidSvc,
+				wantClaim:   clientCIDClaim,
 			},
 			{
 				name: "whitespace-only earlier fallback skipped",
@@ -3297,6 +3304,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientCIDClaim, cidSvc),
 				},
 				wantSubject: cidSvc,
+				wantClaim:   clientCIDClaim,
 			},
 			{
 				name: "null earlier fallback skipped",
@@ -3305,6 +3313,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientIDClaim, idSvc),
 				},
 				wantSubject: idSvc,
+				wantClaim:   clientIDClaim,
 			},
 			{
 				name: "non-string earlier fallbacks skipped",
@@ -3314,6 +3323,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientIDClaim, idSvc),
 				},
 				wantSubject: idSvc,
+				wantClaim:   clientIDClaim,
 			},
 			{
 				name: "non-blank fallback with surrounding spaces kept verbatim",
@@ -3321,6 +3331,7 @@ func TestSubjectFallback(t *testing.T) {
 					withClaim(clientAZP, " svc-padded "),
 				},
 				wantSubject: " svc-padded ",
+				wantClaim:   clientAZP,
 			},
 			{
 				name: "all fallback claims absent rejected",
@@ -3363,6 +3374,7 @@ func TestSubjectFallback(t *testing.T) {
 				}
 				require.NoError(t, err)
 				assert.Equal(t, tc.wantSubject, p.Subject)
+				assert.Equal(t, tc.wantClaim, p.SubjectClaim)
 				assert.Equal(t, MethodBearerJWT, p.Method())
 				assert.Equal(t, Verification{KeySource: KeySourceJWKS, Audience: testAPIAud, IssuerEnforced: true}, p.Verification)
 				// Original verified claims and RawClaim must remain untouched (no synthetic "sub").
@@ -3455,6 +3467,7 @@ func TestSubjectFallback(t *testing.T) {
 		p, err := v.Validate(context.Background(), tok)
 		require.NoError(t, err)
 		assert.Equal(t, "provider-client", p.Subject)
+		assert.Equal(t, clientCIDClaim, p.SubjectClaim)
 		assert.Equal(t, KeySourceProvider, p.Verification.KeySource)
 	})
 
@@ -3465,13 +3478,14 @@ func TestSubjectFallback(t *testing.T) {
 		cfg.SubjectFallbackClaims = fallbackOrder
 		exp := time.Unix(admissionExpiryUnix, 0)
 
-		var observedSubject atomic.Value
+		var observedSubject, observedSubjectClaim atomic.Value
 		var admitCalls atomic.Int32
 		cfg.ExpiredTokenAdmission = &ExpiredTokenAdmission{
 			MaxAge: admissionMaxAge,
 			Admit: func(_ context.Context, p Principal) bool {
 				admitCalls.Add(1)
 				observedSubject.Store(p.Subject)
+				observedSubjectClaim.Store(p.SubjectClaim)
 				return true
 			},
 		}
@@ -3479,12 +3493,14 @@ func TestSubjectFallback(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(v.Close)
 
-		// Expired token with missing sub and valid fallback is admitted with resolved Subject.
+		// Expired token with missing sub and valid fallback is admitted with resolved Subject and SubjectClaim.
 		tok := mintExpiringToken(t, key, cfg.Issuer, exp, withoutClaim(claimSub), withClaim(clientAZP, "expired-svc"))
 		p, err := v.validateAt(context.Background(), tok, exp.Add(time.Minute))
 		require.NoError(t, err)
 		assert.Equal(t, "expired-svc", observedSubject.Load())
+		assert.Equal(t, clientAZP, observedSubjectClaim.Load())
 		assert.Equal(t, "expired-svc", p.Subject)
+		assert.Equal(t, clientAZP, p.SubjectClaim)
 		assert.False(t, p.AdmittedAfterExpiry.IsZero())
 		assert.Equal(t, int32(1), admitCalls.Load())
 

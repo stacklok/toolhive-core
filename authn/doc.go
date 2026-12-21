@@ -112,14 +112,15 @@
 //     with no scopes fails every RequireScopes call that names a scope.
 //   - Choose your own identity claim. Principal.Subject is the sub claim, or
 //     the first matching Config.SubjectFallbackClaims value when sub is absent
-//     (Principal.Claims and Principal.RawClaim are never modified). A sub claim
-//     is unique only within one issuer, and some issuers need another claim.
+//     (Principal.Claims and Principal.RawClaim are never modified), and
+//     Principal.SubjectClaim records which claim supplied it. A sub claim is
+//     unique only within one issuer, and some issuers need another claim.
 //     When Config.SubjectFallbackClaims is set, fallback claims must be
 //     issuer-controlled and must use a namespace disjoint from sub, or
-//     callers must distinguish the identity source (for example by checking
-//     whether sub is present in Principal.Claims or Principal.RawClaim) when
-//     authorizing requests and matching operations in ExpiredTokenAdmission.
-//     RequireClient alone does not separate sub from fallback sources.
+//     callers must distinguish the identity source via Principal.SubjectClaim
+//     (keying on Issuer, SubjectClaim, and Subject) when authorizing requests
+//     and matching operations in ExpiredTokenAdmission. RequireClient alone
+//     does not separate sub from fallback sources.
 //   - Check the client when the audience cannot identify it. Some issuers
 //     give every client the same aud. Add the ClientCheck that RequireClient
 //     returns to Config.Checks to allow only named clients. Read the client

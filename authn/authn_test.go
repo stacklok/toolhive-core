@@ -434,6 +434,7 @@ func TestValidateConfigSubjectFallbackClaims(t *testing.T) {
 	const (
 		wantErrWhitespace  = "must not contain whitespace"
 		wantErrControlChar = "must not contain control characters"
+		wantErrPrintable   = "must contain only printable characters"
 		wantErrReserved    = "is a reserved claim"
 	)
 
@@ -470,6 +471,9 @@ func TestValidateConfigSubjectFallbackClaims(t *testing.T) {
 		{name: "newline control char rejected", claims: []string{"azp\n"}, wantErr: wantErrControlChar},
 		{name: "nul control char rejected", claims: []string{"azp\x00"}, wantErr: wantErrControlChar},
 		{name: "invalid UTF-8 rejected", claims: []string{"azp\xff"}, wantErr: "must be valid UTF-8"},
+		{name: "zero-width space Cf rejected", claims: []string{"azp\u200b"}, wantErr: wantErrPrintable},
+		{name: "bidi override Cf rejected", claims: []string{"azp\u202e"}, wantErr: wantErrPrintable},
+		{name: "BOM Cf rejected", claims: []string{"\ufeffazp"}, wantErr: wantErrPrintable},
 		{name: "sub rejected", claims: []string{claimSub}, wantErr: `must not be "sub"`},
 		{name: "sub in later position rejected", claims: []string{clientAZP, claimSub}, wantErr: `subject_fallback_claims[1] must not be "sub"`},
 		{name: "reserved iss rejected", claims: []string{claimIss}, wantErr: wantErrReserved},

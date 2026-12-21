@@ -604,13 +604,23 @@ func TestTrustSetSubjectFallbackPerTrust(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "with-fallback", p.Trust.ID)
 	assert.Equal(t, "svc-a", p.Subject)
+	assert.Equal(t, clientCIDClaim, p.SubjectClaim)
 	_, hasSub := p.Claims[claimSub]
 	assert.False(t, hasSub)
 
-	// Trust A still prefers sub when present.
-	p, err = s.Verify(ctx, a.mint(t, withClaim(claimSub, "user-a"), withClaim(clientAZP, "svc-a")))
+	// Trust A still prefers sub when present, and SubjectClaim distinguishes a
+	// user sub from a fallback claim carrying the same string value.
+	userP, err := s.Verify(ctx, a.mint(t, withClaim(claimSub, "shared-id"), withClaim(clientAZP, "other-client")))
 	require.NoError(t, err)
-	assert.Equal(t, "user-a", p.Subject)
+	assert.Equal(t, "shared-id", userP.Subject)
+	assert.Equal(t, claimSub, userP.SubjectClaim)
+
+	machineP, err := s.Verify(ctx, a.mint(t, withoutClaim(claimSub), withClaim(clientAZP, "shared-id")))
+	require.NoError(t, err)
+	assert.Equal(t, userP.Issuer, machineP.Issuer)
+	assert.Equal(t, userP.Subject, machineP.Subject)
+	assert.Equal(t, clientAZP, machineP.SubjectClaim)
+	assert.NotEqual(t, userP.SubjectClaim, machineP.SubjectClaim)
 
 	// Trust A still refuses empty sub even when azp is present.
 	_, err = s.Verify(ctx, a.mint(t, withClaim(claimSub, ""), withClaim(clientAZP, "svc-a")))

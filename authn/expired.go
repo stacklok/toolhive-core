@@ -45,10 +45,10 @@ type ExpiredTokenAdmission struct {
 	// continuation, or a lookup fails. Match the existing operation by Trust
 	// or Issuer together with Subject, and by jti if you track it. If
 	// [Config.SubjectFallbackClaims] is set and fallback claims are not
-	// guaranteed disjoint from `sub`, also distinguish the identity source
-	// (e.g. whether `sub` is present via [Principal.RawClaim]) so a fallback
-	// token cannot match a `sub` operation with the same string. Returning
-	// false or panicking rejects the token with [ReasonExpired].
+	// guaranteed disjoint from `sub`, also include [Principal.SubjectClaim] in
+	// the match key so a fallback token cannot match a `sub` operation with
+	// the same string. Returning false or panicking rejects the token with
+	// [ReasonExpired].
 	Admit func(ctx context.Context, p Principal) bool
 }
 
@@ -95,7 +95,7 @@ func (v *Validator) admitExpired(
 	if err := jwt.NewValidator(v.claimValidatorOptions(now, false)...).Validate(claimsWithoutExp); err != nil {
 		return Principal{}, origErr
 	}
-	subject, err := v.checkVerifiedClaims(claims)
+	subject, subjectClaim, err := v.checkVerifiedClaims(claims)
 	if err != nil {
 		return Principal{}, origErr
 	}
@@ -104,7 +104,7 @@ func (v *Validator) admitExpired(
 	}
 
 	ver := v.verification(claims, source)
-	candidate := buildPrincipal(claims, subject, payload, v.trustRef, ver, expTime)
+	candidate := buildPrincipal(claims, subject, subjectClaim, payload, v.trustRef, ver, expTime)
 	admitted, panicked := callAdmit(ctx, admission.Admit, candidate)
 	if panicked {
 		var ae *Error
@@ -119,7 +119,7 @@ func (v *Validator) admitExpired(
 		return Principal{}, origErr
 	}
 	// Give the caller fresh claims and scopes, independent of the callback.
-	return buildPrincipal(claims, subject, payload, v.trustRef, ver, expTime), nil
+	return buildPrincipal(claims, subject, subjectClaim, payload, v.trustRef, ver, expTime), nil
 }
 
 func callAdmit(ctx context.Context, admit func(context.Context, Principal) bool, p Principal) (admitted, panicked bool) {
