@@ -37,7 +37,6 @@ const (
 	testHeaderAccessTokenTyp = `{"alg":"RS256","kid":"k1","typ":"` + typAccessToken + `"}`
 
 	claimIss = "iss"
-	claimSub = "sub"
 	claimAud = "aud"
 	claimIat = "iat"
 	claimExp = "exp"
@@ -3129,4 +3128,380 @@ func TestValidateSurvivesCloseRace(t *testing.T) {
 			assert.Equal(t, ReasonKeysUnavailable, authnErr.Reason)
 		}
 	}
+}
+
+func TestSubjectFallback(t *testing.T) {
+	t.Parallel()
+
+	fallbackOrder := []string{clientAZP, clientCIDClaim, clientIDClaim}
+
+	newFallbackValidator := func(t *testing.T, fallbacks []string, mutate ...func(*Config)) (rsaPair, *jwksServer, *Validator) {
+		t.Helper()
+		key := mintRSA(t, "rsa-1")
+		js := newJWKSServer(t, key.jwk)
+		cfg := js.configFor()
+		cfg.SubjectFallbackClaims = fallbacks
+		for _, fn := range mutate {
+			fn(&cfg)
+		}
+		v, err := NewValidator(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+		return key, js, v
+	}
+
+	t.Run("default rejects missing or invalid sub even when client claims are present", func(t *testing.T) {
+		t.Parallel()
+		key, js, v := newFallbackValidator(t, nil)
+
+		cases := []struct {
+			name string
+			opt  mintOption
+		}{
+			{name: "missing sub", opt: withoutClaim(claimSub)},
+			{name: "empty sub", opt: withClaim(claimSub, "")},
+			{name: "null sub", opt: withClaim(claimSub, nil)},
+			{name: "numeric sub", opt: withClaim(claimSub, 123)},
+			{name: "boolean sub", opt: withClaim(claimSub, true)},
+			{name: "array sub", opt: withClaim(claimSub, []any{"alice"})},
+			{name: "object sub", opt: withClaim(claimSub, map[string]any{"id": "alice"})},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				tok := key.mint(t, js.srv.URL, tc.opt,
+					withClaim(clientAZP, "azp-client"),
+					withClaim(clientCIDClaim, "cid-client"),
+					withClaim(clientIDClaim, "id-client"))
+				_, err := v.Validate(context.Background(), tok)
+				requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+			})
+		}
+	})
+
+	t.Run("sub wins over fallback claims", func(t *testing.T) {
+		t.Parallel()
+		key, js, v := newFallbackValidator(t, fallbackOrder)
+		tok := key.mint(t, js.srv.URL,
+			withClaim(claimSub, "user-123"),
+			withClaim(clientAZP, "azp-client"),
+			withClaim(clientCIDClaim, "cid-client"),
+			withClaim(clientIDClaim, "id-client"))
+		p, err := v.Validate(context.Background(), tok)
+		require.NoError(t, err)
+		assert.Equal(t, "user-123", p.Subject)
+	})
+
+	t.Run("whitespace-only and padded sub preserved verbatim regardless of fallback", func(t *testing.T) {
+		t.Parallel()
+		for _, mode := range []struct {
+			name      string
+			fallbacks []string
+		}{
+			{name: "default without fallback", fallbacks: nil},
+			{name: "with fallback enabled", fallbacks: fallbackOrder},
+		} {
+			t.Run(mode.name, func(t *testing.T) {
+				t.Parallel()
+				key, js, v := newFallbackValidator(t, mode.fallbacks)
+				for _, subVal := range []string{"   ", " user-1 "} {
+					tok := key.mint(t, js.srv.URL,
+						withClaim(claimSub, subVal),
+						withClaim(clientAZP, "azp-client"))
+					p, err := v.Validate(context.Background(), tok)
+					require.NoError(t, err)
+					assert.Equal(t, subVal, p.Subject)
+				}
+			})
+		}
+	})
+
+	t.Run("present invalid or empty sub fails closed without falling back", func(t *testing.T) {
+		t.Parallel()
+		key, js, v := newFallbackValidator(t, fallbackOrder)
+
+		cases := []struct {
+			name string
+			val  any
+		}{
+			{name: "empty string", val: ""},
+			{name: "null value", val: nil},
+			{name: "number", val: 42},
+			{name: "boolean", val: false},
+			{name: "array", val: []any{"user-1"}},
+			{name: "object", val: map[string]any{"id": "user-1"}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				tok := key.mint(t, js.srv.URL,
+					withClaim(claimSub, tc.val),
+					withClaim(clientAZP, "azp-client"),
+					withClaim(clientIDClaim, "id-client"))
+				_, err := v.Validate(context.Background(), tok)
+				requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+			})
+		}
+	})
+
+	t.Run("fallback precedence and malformed fallback handling", func(t *testing.T) {
+		t.Parallel()
+		const (
+			azpSvc = "azp-svc"
+			cidSvc = "cid-svc"
+			idSvc  = "id-svc"
+		)
+		key, js, v := newFallbackValidator(t, fallbackOrder)
+
+		cases := []struct {
+			name        string
+			opts        []mintOption
+			wantSubject string
+		}{
+			{
+				name: "first fallback azp wins",
+				opts: []mintOption{
+					withClaim(clientAZP, azpSvc),
+					withClaim(clientCIDClaim, cidSvc),
+					withClaim(clientIDClaim, idSvc),
+				},
+				wantSubject: azpSvc,
+			},
+			{
+				name: "second fallback cid wins when azp absent",
+				opts: []mintOption{
+					withClaim(clientCIDClaim, cidSvc),
+					withClaim(clientIDClaim, idSvc),
+				},
+				wantSubject: cidSvc,
+			},
+			{
+				name: "third fallback client_id wins when earlier absent",
+				opts: []mintOption{
+					withClaim(clientIDClaim, idSvc),
+				},
+				wantSubject: idSvc,
+			},
+			{
+				name: "empty earlier fallback skipped",
+				opts: []mintOption{
+					withClaim(clientAZP, ""),
+					withClaim(clientCIDClaim, cidSvc),
+				},
+				wantSubject: cidSvc,
+			},
+			{
+				name: "whitespace-only earlier fallback skipped",
+				opts: []mintOption{
+					withClaim(clientAZP, "   \t\n "),
+					withClaim(clientCIDClaim, cidSvc),
+				},
+				wantSubject: cidSvc,
+			},
+			{
+				name: "null earlier fallback skipped",
+				opts: []mintOption{
+					withClaim(clientAZP, nil),
+					withClaim(clientIDClaim, idSvc),
+				},
+				wantSubject: idSvc,
+			},
+			{
+				name: "non-string earlier fallbacks skipped",
+				opts: []mintOption{
+					withClaim(clientAZP, 123),
+					withClaim(clientCIDClaim, []any{cidSvc}),
+					withClaim(clientIDClaim, idSvc),
+				},
+				wantSubject: idSvc,
+			},
+			{
+				name: "non-blank fallback with surrounding spaces kept verbatim",
+				opts: []mintOption{
+					withClaim(clientAZP, " svc-padded "),
+				},
+				wantSubject: " svc-padded ",
+			},
+			{
+				name: "all fallback claims absent rejected",
+				opts: nil,
+			},
+			{
+				name: "only empty fallback rejected",
+				opts: []mintOption{withClaim(clientAZP, "")},
+			},
+			{
+				name: "only whitespace fallback rejected",
+				opts: []mintOption{withClaim(clientAZP, "   "), withClaim(clientCIDClaim, "\t\n")},
+			},
+			{
+				name: "only null fallback rejected",
+				opts: []mintOption{withClaim(clientAZP, nil)},
+			},
+			{
+				name: "only non-string fallbacks rejected",
+				opts: []mintOption{
+					withClaim(clientAZP, true),
+					withClaim(clientCIDClaim, 99),
+					withClaim(clientIDClaim, map[string]any{"k": "v"}),
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				opts := append([]mintOption{withoutClaim(claimSub)}, tc.opts...)
+				tok := key.mint(t, js.srv.URL, opts...)
+				p, err := v.Validate(context.Background(), tok)
+				if tc.wantSubject == "" {
+					requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+					assert.Contains(t, err.Error(), `"azp"`)
+					assert.Contains(t, err.Error(), `"cid"`)
+					assert.Contains(t, err.Error(), `"client_id"`)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantSubject, p.Subject)
+				assert.Equal(t, MethodBearerJWT, p.Method())
+				assert.Equal(t, Verification{KeySource: KeySourceJWKS, Audience: testAPIAud, IssuerEnforced: true}, p.Verification)
+				// Original verified claims and RawClaim must remain untouched (no synthetic "sub").
+				_, hasSub := p.Claims[claimSub]
+				assert.False(t, hasSub, "Principal.Claims must not synthesize sub")
+				_, hasRawSub := p.RawClaim(claimSub)
+				assert.False(t, hasRawSub, "Principal.RawClaim must report sub absent")
+			})
+		}
+	})
+
+	t.Run("configured fallback order is respected", func(t *testing.T) {
+		t.Parallel()
+		key, js, v := newFallbackValidator(t, []string{clientIDClaim, clientAZP})
+		tok := key.mint(t, js.srv.URL, withoutClaim(claimSub),
+			withClaim(clientAZP, "azp-svc"),
+			withClaim(clientIDClaim, "id-svc"))
+		p, err := v.Validate(context.Background(), tok)
+		require.NoError(t, err)
+		assert.Equal(t, "id-svc", p.Subject)
+		raw, found := p.RawClaim(clientIDClaim)
+		require.True(t, found)
+		assert.Equal(t, `"id-svc"`, string(raw))
+	})
+
+	t.Run("works with Checks and RequireClient", func(t *testing.T) {
+		t.Parallel()
+		clientCheck, err := RequireClient([]string{"allowed-svc"}, clientAZP, clientCIDClaim, clientIDClaim)
+		require.NoError(t, err)
+
+		var sawSub bool
+		var checkCalls atomic.Int32
+		// Placed BEFORE clientCheck so checkCalls proves whether any Check ran.
+		inspectCheck := CheckFunc(func(claims map[string]any, _ time.Time) error {
+			checkCalls.Add(1)
+			_, sawSub = claims[claimSub]
+			return nil
+		})
+
+		key, js, v := newFallbackValidator(t, fallbackOrder, func(c *Config) {
+			c.Checks = []Check{inspectCheck, clientCheck}
+		})
+
+		// Allowed machine token without sub passes both subject fallback and RequireClient.
+		okTok := key.mint(t, js.srv.URL, withoutClaim(claimSub), withClaim(clientIDClaim, "allowed-svc"))
+		p, err := v.Validate(context.Background(), okTok)
+		require.NoError(t, err)
+		assert.Equal(t, "allowed-svc", p.Subject)
+		assert.False(t, sawSub, "Check must see original claims without synthesized sub")
+		assert.Equal(t, int32(1), checkCalls.Load())
+		gotClient, err := clientCheck.ClientID(p.Claims)
+		require.NoError(t, err)
+		assert.Equal(t, "allowed-svc", gotClient)
+
+		// Unallowed client fails with ReasonCheck wrapping ErrClientNotAllowed.
+		deniedTok := key.mint(t, js.srv.URL, withoutClaim(claimSub), withClaim(clientIDClaim, "other-svc"))
+		_, err = v.Validate(context.Background(), deniedTok)
+		requireAuthnError(t, err, CodeInvalidToken, ReasonCheck)
+		require.ErrorIs(t, err, ErrClientNotAllowed)
+		assert.Equal(t, int32(2), checkCalls.Load())
+
+		// Conflicting azp and client_id passes ordered subject fallback, then
+		// RequireClient rejects the disagreement with ReasonCheck / ErrClientConflict.
+		conflictTok := key.mint(t, js.srv.URL, withoutClaim(claimSub),
+			withClaim(clientAZP, "allowed-svc"),
+			withClaim(clientIDClaim, "other-svc"))
+		_, err = v.Validate(context.Background(), conflictTok)
+		requireAuthnError(t, err, CodeInvalidToken, ReasonCheck)
+		require.ErrorIs(t, err, ErrClientConflict)
+		assert.Equal(t, int32(3), checkCalls.Load())
+
+		// Missing both sub and fallback fails with ReasonSubject before ANY Check runs.
+		before := checkCalls.Load()
+		noSubTok := key.mint(t, js.srv.URL, withoutClaim(claimSub))
+		_, err = v.Validate(context.Background(), noSubTok)
+		requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+		assert.Equal(t, before, checkCalls.Load(), "Checks must not run when subject resolution fails")
+	})
+
+	t.Run("works with ProviderOnly", func(t *testing.T) {
+		t.Parallel()
+		key := mintRSA(t, "k1")
+		cfg := providerTrust("p", validConfig().Issuer, key).Config
+		cfg.SubjectFallbackClaims = fallbackOrder
+		v, err := NewValidator(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+
+		tok := key.mint(t, cfg.Issuer, withoutClaim(claimSub), withClaim(clientCIDClaim, "provider-client"))
+		p, err := v.Validate(context.Background(), tok)
+		require.NoError(t, err)
+		assert.Equal(t, "provider-client", p.Subject)
+		assert.Equal(t, KeySourceProvider, p.Verification.KeySource)
+	})
+
+	t.Run("works with ExpiredTokenAdmission", func(t *testing.T) {
+		t.Parallel()
+		key := mintRSA(t, "k1")
+		cfg := providerTrust("p", validConfig().Issuer, key).Config
+		cfg.SubjectFallbackClaims = fallbackOrder
+		exp := time.Unix(admissionExpiryUnix, 0)
+
+		var observedSubject atomic.Value
+		var admitCalls atomic.Int32
+		cfg.ExpiredTokenAdmission = &ExpiredTokenAdmission{
+			MaxAge: admissionMaxAge,
+			Admit: func(_ context.Context, p Principal) bool {
+				admitCalls.Add(1)
+				observedSubject.Store(p.Subject)
+				return true
+			},
+		}
+		v, err := NewValidator(context.Background(), cfg)
+		require.NoError(t, err)
+		t.Cleanup(v.Close)
+
+		// Expired token with missing sub and valid fallback is admitted with resolved Subject.
+		tok := mintExpiringToken(t, key, cfg.Issuer, exp, withoutClaim(claimSub), withClaim(clientAZP, "expired-svc"))
+		p, err := v.validateAt(context.Background(), tok, exp.Add(time.Minute))
+		require.NoError(t, err)
+		assert.Equal(t, "expired-svc", observedSubject.Load())
+		assert.Equal(t, "expired-svc", p.Subject)
+		assert.False(t, p.AdmittedAfterExpiry.IsZero())
+		assert.Equal(t, int32(1), admitCalls.Load())
+
+		// Expired token with neither sub nor fallback keeps original ReasonExpired without calling Admit.
+		noSubTok := mintExpiringToken(t, key, cfg.Issuer, exp, withoutClaim(claimSub))
+		_, err = v.validateAt(context.Background(), noSubTok, exp.Add(time.Minute))
+		requireAuthnError(t, err, CodeInvalidToken, ReasonExpired)
+		assert.Equal(t, int32(1), admitCalls.Load())
+
+		// Expired token with present invalid/empty sub and valid fallback keeps original ReasonExpired without calling Admit.
+		for _, badSub := range []any{"", nil, 123} {
+			badSubTok := mintExpiringToken(t, key, cfg.Issuer, exp,
+				withClaim(claimSub, badSub),
+				withClaim(clientAZP, "expired-svc"))
+			_, err = v.validateAt(context.Background(), badSubTok, exp.Add(time.Minute))
+			requireAuthnError(t, err, CodeInvalidToken, ReasonExpired)
+		}
+		assert.Equal(t, int32(1), admitCalls.Load())
+	})
 }

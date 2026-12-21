@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
@@ -35,6 +36,12 @@ const (
 	// maxAudienceLength bounds a single Config.Audiences entry. Audiences are
 	// identifiers, not documents; 1 KiB is far above any real value.
 	maxAudienceLength = 1 << 10
+	// maxSubjectFallbackClaims bounds Config.SubjectFallbackClaims.
+	maxSubjectFallbackClaims = 16
+	// maxSubjectFallbackClaimLength bounds a single Config.SubjectFallbackClaims
+	// entry. Claim names are short identifiers (or URI-namespaced keys); 256
+	// bytes matches maxTrustIDLength.
+	maxSubjectFallbackClaimLength = 256
 	// maxResponseBody caps discovery and JWKS response bodies. jwx reads the
 	// body itself (up to ~1GB); 1 MiB is generous for any legitimate JWKS or
 	// discovery document.
@@ -222,6 +229,40 @@ type Config struct {
 	// refused with ReasonTokenKind: they are bound to a key this package does
 	// not verify.
 	AllowCNF bool
+
+	// SubjectFallbackClaims lists top-level claim names tried in order when a
+	// token omits `sub`, for example machine or client_credentials tokens that
+	// carry `azp`, `cid`, or `client_id` instead of `sub`. Empty (the default)
+	// requires a non-empty string `sub` claim.
+	//
+	// When configured, `sub` always wins if it is present as a non-empty string.
+	// A present `sub` that is empty (""), null, or not a string is refused with
+	// ReasonSubject and never falls back: a malformed or empty `sub` is not an
+	// omitted `sub`. Only when `sub` is absent are the fallback claims consulted,
+	// in configured order, selecting the first string value that is neither empty
+	// nor whitespace-only. The selected value is copied verbatim (without trimming)
+	// into Principal.Subject. Absent, null, non-string, empty, and whitespace-only
+	// fallback values are skipped and never converted to strings; if none yields a
+	// subject, validation fails with CodeInvalidToken and ReasonSubject.
+	//
+	// Principal.Claims and Principal.RawClaim are not modified: no synthetic `sub`
+	// claim is inserted, and Config.Checks see the original verified claims.
+	//
+	// Security note: fallback claims must be issuer-controlled. Because fallback
+	// places values from another claim into Principal.Subject, a token omitting
+	// `sub` with e.g. azp="alice" produces the same (Issuer, Subject) pair as a
+	// user token with sub="alice". Only enable this when the issuer guarantees
+	// disjoint namespaces between `sub` and the fallback claims, or distinguish
+	// the identity source (for example by checking whether `sub` is present in
+	// Principal.Claims / Principal.RawClaim) when authorizing requests and when
+	// matching existing operations in [ExpiredTokenAdmission.Admit]; RequireClient
+	// alone does not separate `sub` from fallback sources.
+	//
+	// [ValidateConfig] rejects lists with more than 16 entries and entries that are
+	// empty, longer than 256 bytes, invalid UTF-8, contain whitespace or control
+	// characters, repeat an earlier entry, or name reserved non-fallback claims
+	// ("sub", "iss", "aud", "exp", "nbf", "iat", "jti", "scope", "scp", "cnf").
+	SubjectFallbackClaims []string
 
 	// Algs restricts the accepted signature algorithms to a subset of
 	// DefaultAlgs: RS/PS/ES 256/384/512 and "EdDSA", without repeats. Empty
@@ -583,6 +624,9 @@ func validateConfig(cfg Config, skipIssuer bool) (Config, error) {
 	if skipIssuer && cfg.ExpiredTokenAdmission != nil {
 		return Config{}, errors.New("authn: issuerless validation does not allow expired_token_admission")
 	}
+	if skipIssuer && len(cfg.SubjectFallbackClaims) > 0 {
+		return Config{}, errors.New("authn: issuerless validation does not allow subject_fallback_claims")
+	}
 	// Clone BEFORE validating so the returned Config owns its policy outright.
 	// Assigning caller-owned slices or pointers through would let a caller that
 	// mutates one afterwards silently rewrite trusted policy — and race Validate
@@ -592,6 +636,7 @@ func validateConfig(cfg Config, skipIssuer bool) (Config, error) {
 	cfg.Audiences = slices.Clone(cfg.Audiences)
 	cfg.AcceptedTokenTypes = slices.Clone(cfg.AcceptedTokenTypes)
 	cfg.DeniedTokenTypes = slices.Clone(cfg.DeniedTokenTypes)
+	cfg.SubjectFallbackClaims = slices.Clone(cfg.SubjectFallbackClaims)
 	cfg.Checks = slices.Clone(cfg.Checks)
 	cfg.Algs = slices.Clone(cfg.Algs)
 	if cfg.ExpiredTokenAdmission != nil {
@@ -897,6 +942,49 @@ func (c *Config) validateAcceptance() error {
 		if matchesType(denied, c.AcceptedTokenTypes) {
 			return fmt.Errorf("authn: denied_token_types[%d] overlaps with accepted_token_types", i)
 		}
+	}
+	return c.validateSubjectFallbackClaims()
+}
+
+// disallowedSubjectFallbackClaims are registered JWT / OAuth2 claims that are
+// never valid subject fallbacks: `sub` is always checked first, `iss`/`aud`
+// would collapse distinct clients into one principal, `jti` changes per token,
+// `exp`/`nbf`/`iat` are numeric timestamps, `scope`/`scp` are authorizations,
+// and `cnf` is proof-of-possession key binding.
+var disallowedSubjectFallbackClaims = []string{
+	claimSub, "iss", "aud", "exp", "nbf", "iat", "jti", claimScope, claimSCP, claimCNF,
+}
+
+// validateSubjectFallbackClaims checks Config.SubjectFallbackClaims entries.
+func (c *Config) validateSubjectFallbackClaims() error {
+	if len(c.SubjectFallbackClaims) > maxSubjectFallbackClaims {
+		return fmt.Errorf("authn: subject_fallback_claims has %d entries, exceeding maximum %d",
+			len(c.SubjectFallbackClaims), maxSubjectFallbackClaims)
+	}
+	seen := make(map[string]struct{}, len(c.SubjectFallbackClaims))
+	for i, name := range c.SubjectFallbackClaims {
+		switch {
+		case name == "":
+			return fmt.Errorf("authn: subject_fallback_claims[%d] must not be empty", i)
+		case len(name) > maxSubjectFallbackClaimLength:
+			return fmt.Errorf("authn: subject_fallback_claims[%d] length %d exceeds %d byte limit",
+				i, len(name), maxSubjectFallbackClaimLength)
+		case !utf8.ValidString(name):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must be valid UTF-8", i, name)
+		case strings.ContainsFunc(name, unicode.IsControl):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must not contain control characters", i, name)
+		case strings.ContainsFunc(name, unicode.IsSpace):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must not contain whitespace", i, name)
+		case name == claimSub:
+			return fmt.Errorf("authn: subject_fallback_claims[%d] must not be %q (sub is always checked first)", i, claimSub)
+		case slices.Contains(disallowedSubjectFallbackClaims, name):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q is a reserved claim and cannot be used as a subject fallback",
+				i, name)
+		}
+		if _, dup := seen[name]; dup {
+			return fmt.Errorf("authn: subject_fallback_claims[%d] repeats earlier entry %q", i, name)
+		}
+		seen[name] = struct{}{}
 	}
 	return nil
 }

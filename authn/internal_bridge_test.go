@@ -42,6 +42,9 @@ func TestIssuerlessValidatorConfig(t *testing.T) {
 				Admit:  func(context.Context, Principal) bool { return true },
 			}
 		}},
+		{"subject fallback claims", "does not allow subject_fallback_claims", func(c *Config) {
+			c.SubjectFallbackClaims = []string{clientAZP}
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()

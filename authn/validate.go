@@ -108,6 +108,9 @@ func (r keyRejection) String() string {
 // algEdDSA is the JWS alg for EdDSA (RFC 8037).
 const algEdDSA = "EdDSA"
 
+// claimSub is the standard JWT subject claim name (RFC 7519 §4.1.2).
+const claimSub = "sub"
+
 // allowedAlgs is the hardcoded signature-algorithm allowlist. `none` and all
 // HMAC algs are excluded (RFC 8725 §3.1/§3.2 — HMAC with a public JWKS is the
 // algorithm-confusion attack). EdDSA is verified with Ed25519 keys only, so an
@@ -141,7 +144,9 @@ func DefaultAlgs() []string {
 type Principal struct {
 	// Issuer is the verified `iss` claim.
 	Issuer string
-	// Subject is the verified `sub` claim, guaranteed non-empty.
+	// Subject is the verified `sub` claim, or the first non-blank string value
+	// from Config.SubjectFallbackClaims when `sub` is absent. Guaranteed
+	// non-empty.
 	Subject string
 	// Name is the `name` claim, may be empty.
 	Name string
@@ -283,13 +288,14 @@ func (v *Validator) validateAt(ctx context.Context, token string, now time.Time)
 		}
 		return Principal{}, origErr
 	}
-	if err := v.checkVerifiedClaims(claims); err != nil {
+	subject, err := v.checkVerifiedClaims(claims)
+	if err != nil {
 		return Principal{}, err
 	}
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims, payload, v.trustRef, v.verification(claims, source), time.Time{}), nil
+	return buildPrincipal(claims, subject, payload, v.trustRef, v.verification(claims, source), time.Time{}), nil
 }
 
 // verification reports how claims that passed accept were verified, given the
@@ -393,17 +399,44 @@ func (v *Validator) verifySignature(
 	return claims, header, payload, source, nil
 }
 
-// checkVerifiedClaims applies additional checks to the original verified claims.
-func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) error {
+// checkVerifiedClaims applies additional checks to the original verified claims
+// and returns the resolved non-empty subject.
+func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) (string, error) {
 	if err := v.checkLifetime(claims); err != nil {
-		return err
+		return "", err
 	}
-	sub, err := claims.GetSubject()
-	if err != nil || sub == "" {
-		return &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+	return v.resolveSubject(claims)
+}
+
+// resolveSubject extracts the token's subject from `sub`, or from
+// Config.SubjectFallbackClaims in configured order when `sub` is absent.
+// A present `sub` that is empty, null, or non-string always fails closed and
+// never falls back.
+func (v *Validator) resolveSubject(claims jwt.MapClaims) (string, error) {
+	if raw, present := claims[claimSub]; present {
+		sub, ok := raw.(string)
+		if !ok {
+			return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+				err: fmt.Errorf("sub claim has unsupported type %T", raw)}
+		}
+		if sub == "" {
+			return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+				err: errors.New("missing or empty sub claim")}
+		}
+		return sub, nil
+	}
+	if len(v.cfg.SubjectFallbackClaims) == 0 {
+		return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 			err: errors.New("missing or empty sub claim")}
 	}
-	return nil
+	for _, name := range v.cfg.SubjectFallbackClaims {
+		if s, ok := claims[name].(string); ok && strings.TrimSpace(s) != "" {
+			return s, nil
+		}
+	}
+	return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+		err: fmt.Errorf("missing sub claim and no usable subject in fallback claims: %s",
+			strings.Join(quotedNames(v.cfg.SubjectFallbackClaims), ", "))}
 }
 
 // buildPrincipal builds the Principal from verified, accepted claims.
@@ -412,11 +445,11 @@ func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) error {
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
 func buildPrincipal(
-	claims jwt.MapClaims, payload []byte, trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
+	claims jwt.MapClaims, subject string, payload []byte, trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
 ) Principal {
 	p := Principal{
 		Issuer:              stringClaim(claims, "iss"),
-		Subject:             stringClaim(claims, "sub"),
+		Subject:             subject,
 		Name:                stringClaim(claims, "name"),
 		Claims:              deepCopy(map[string]any(claims)).(map[string]any),
 		Scopes:              parseScopes(claims),
