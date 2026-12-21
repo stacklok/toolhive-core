@@ -579,3 +579,48 @@ func TestTrustSetRejectsLineBreaksBeforeRouting(t *testing.T) {
 		})
 	}
 }
+
+func TestTrustSetSubjectFallbackPerTrust(t *testing.T) {
+	t.Parallel()
+
+	a, b, bad := newTSIssuer(t), newTSIssuer(t), newTSIssuer(t)
+	ta := a.trust("with-fallback")
+	ta.Config.SubjectFallbackClaims = []string{clientAZP, clientCIDClaim, clientIDClaim}
+	tb := b.trust("strict-sub")
+	tBad := bad.trust("invalid-fallback")
+	tBad.Config.SubjectFallbackClaims = []string{claimSub}
+
+	s, trustErrs := NewTrustSet(context.Background(), []Trust{ta, tb, tBad})
+	t.Cleanup(s.Close)
+
+	require.Len(t, trustErrs, 1)
+	assert.Equal(t, "invalid-fallback", trustErrs[0].ID)
+	assert.NotErrorIs(t, &trustErrs[0], ErrTrustUnavailable, "invalid SubjectFallbackClaims must fail permanently, not as a placeholder")
+
+	ctx := context.Background()
+
+	// Trust A accepts token without sub via configured fallback order.
+	p, err := s.Verify(ctx, a.mint(t, withoutClaim(claimSub), withClaim(clientCIDClaim, "svc-a"), withClaim(clientIDClaim, "svc-a-id")))
+	require.NoError(t, err)
+	assert.Equal(t, "with-fallback", p.Trust.ID)
+	assert.Equal(t, "svc-a", p.Subject)
+	_, hasSub := p.Claims[claimSub]
+	assert.False(t, hasSub)
+
+	// Trust A still prefers sub when present.
+	p, err = s.Verify(ctx, a.mint(t, withClaim(claimSub, "user-a"), withClaim(clientAZP, "svc-a")))
+	require.NoError(t, err)
+	assert.Equal(t, "user-a", p.Subject)
+
+	// Trust A still refuses empty sub even when azp is present.
+	_, err = s.Verify(ctx, a.mint(t, withClaim(claimSub, ""), withClaim(clientAZP, "svc-a")))
+	requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+
+	// Trust B (default) still rejects missing sub even when client claims are present.
+	_, err = s.Verify(ctx, b.mint(t, withoutClaim(claimSub), withClaim(clientAZP, "svc-b"), withClaim(clientIDClaim, "svc-b")))
+	requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+
+	// Rejected invalid trust is not installed in the set.
+	_, err = s.Verify(ctx, bad.mint(t))
+	requireAuthnError(t, err, CodeInvalidToken, ReasonUnknownIssuer)
+}

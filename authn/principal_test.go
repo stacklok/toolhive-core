@@ -64,7 +64,7 @@ func TestBuildPrincipalCopiesClaims(t *testing.T) {
 	t.Parallel()
 
 	claims := jwt.MapClaims{"sub": "a", claimScope: "x", "nested": map[string]any{"k": "v"}, "list": []any{"i"}}
-	p := buildPrincipal(claims, nil, TrustRef{}, Verification{}, time.Time{})
+	p := buildPrincipal(claims, "a", nil, TrustRef{}, Verification{}, time.Time{})
 	p.Claims["nested"].(map[string]any)["k"] = testChanged
 	p.Claims["list"].([]any)[0] = testChanged
 	assert.Equal(t, "v", claims["nested"].(map[string]any)["k"])

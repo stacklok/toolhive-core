@@ -136,8 +136,9 @@ const (
 	// custom parser option). It is deliberately NOT ReasonMalformed so it
 	// does not trigger the introspection fallback.
 	ReasonMissingClaim Reason = "missing_claim"
-	// ReasonSubject indicates the "sub" claim is missing or rejected by
-	// policy.
+	// ReasonSubject indicates the "sub" claim is missing, empty, invalid, or
+	// rejected by policy (including when Config.SubjectFallbackClaims is set
+	// and no configured fallback claim yields a subject).
 	ReasonSubject Reason = "subject"
 	// ReasonKeysUnavailable indicates the key material source (e.g. JWKS
 	// endpoint) could not be fetched; paired with CodeUnavailable.

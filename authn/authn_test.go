@@ -428,6 +428,104 @@ func TestValidateConfigDeniedTokenTypesCloned(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestValidateConfigSubjectFallbackClaims(t *testing.T) {
+	t.Parallel()
+
+	const (
+		wantErrWhitespace  = "must not contain whitespace"
+		wantErrControlChar = "must not contain control characters"
+	)
+
+	tooMany := make([]string, maxSubjectFallbackClaims+1)
+	maxAllowed := make([]string, maxSubjectFallbackClaims)
+	for i := range maxAllowed {
+		maxAllowed[i] = fmt.Sprintf("claim_%d", i)
+		tooMany[i] = maxAllowed[i]
+	}
+	tooMany[maxSubjectFallbackClaims] = fmt.Sprintf("claim_%d", maxSubjectFallbackClaims)
+
+	tests := []struct {
+		name    string
+		claims  []string
+		wantErr string
+	}{
+		{name: "nil list", claims: nil},
+		{name: "empty list", claims: []string{}},
+		{name: "single valid claim", claims: []string{clientAZP}},
+		{name: "ordered client claims", claims: []string{clientAZP, clientCIDClaim, clientIDClaim}},
+		{name: "URI namespaced claim", claims: []string{"https://example.com/claims/client_id"}},
+		{name: "max count accepted", claims: maxAllowed},
+		{name: "over max count rejected", claims: tooMany, wantErr: "exceeding maximum"},
+		{name: "max length accepted", claims: []string{strings.Repeat("a", maxSubjectFallbackClaimLength)}},
+		{name: "over max length rejected", claims: []string{strings.Repeat("a", maxSubjectFallbackClaimLength+1)}, wantErr: wantErrExceeds},
+		{name: "empty entry rejected", claims: []string{""}, wantErr: "subject_fallback_claims[0] must not be empty"},
+		{name: "second entry empty rejected", claims: []string{clientAZP, ""}, wantErr: "subject_fallback_claims[1] must not be empty"},
+		{name: "leading whitespace rejected", claims: []string{" " + clientAZP}, wantErr: wantErrWhitespace},
+		{name: "trailing whitespace rejected", claims: []string{clientAZP + " "}, wantErr: wantErrWhitespace},
+		{name: "internal whitespace rejected", claims: []string{"client id"}, wantErr: wantErrWhitespace},
+		{name: "nbsp whitespace rejected", claims: []string{"client\u00a0id"}, wantErr: wantErrWhitespace},
+		{name: "whitespace only rejected", claims: []string{"   "}, wantErr: wantErrWhitespace},
+		{name: "tab control char rejected", claims: []string{"azp\t"}, wantErr: wantErrControlChar},
+		{name: "newline control char rejected", claims: []string{"azp\n"}, wantErr: wantErrControlChar},
+		{name: "nul control char rejected", claims: []string{"azp\x00"}, wantErr: wantErrControlChar},
+		{name: "invalid UTF-8 rejected", claims: []string{"azp\xff"}, wantErr: "must be valid UTF-8"},
+		{name: "sub rejected", claims: []string{claimSub}, wantErr: `must not be "sub"`},
+		{name: "sub in later position rejected", claims: []string{clientAZP, claimSub}, wantErr: `subject_fallback_claims[1] must not be "sub"`},
+		{name: "duplicate rejected", claims: []string{clientAZP, clientCIDClaim, clientAZP}, wantErr: `subject_fallback_claims[2] repeats earlier entry "azp"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := validConfig()
+			cfg.SubjectFallbackClaims = tt.claims
+
+			got, err := ValidateConfig(cfg)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.Zero(t, got)
+				_, nvErr := NewValidator(context.Background(), cfg)
+				require.ErrorContains(t, nvErr, tt.wantErr, "NewValidator must agree with ValidateConfig")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.claims, got.SubjectFallbackClaims)
+			again, err := ValidateConfig(got)
+			require.NoError(t, err)
+			assert.Equal(t, got, again, "normalization must be idempotent")
+		})
+	}
+}
+
+func TestValidateConfigSubjectFallbackClaimsCloned(t *testing.T) {
+	t.Parallel()
+
+	rsaKey := mintRSA(t, "rsa-1")
+	js := newJWKSServer(t, rsaKey.jwk)
+	cfg := js.configFor()
+	cfg.SubjectFallbackClaims = []string{clientAZP}
+	got, err := ValidateConfig(cfg)
+	require.NoError(t, err)
+	v, err := NewValidator(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	cfg.SubjectFallbackClaims[0] = clientIDClaim
+	assert.Equal(t, []string{clientAZP}, got.SubjectFallbackClaims)
+	got.SubjectFallbackClaims[0] = clientCIDClaim
+	assert.Equal(t, []string{clientIDClaim}, cfg.SubjectFallbackClaims)
+
+	// Validator must still use the original "azp" fallback and not the mutated "client_id".
+	token := rsaKey.mint(t, js.srv.URL, withoutClaim(claimSub), withClaim(clientAZP, "svc-azp"))
+	p, err := v.Validate(context.Background(), token)
+	require.NoError(t, err)
+	assert.Equal(t, "svc-azp", p.Subject)
+
+	token = rsaKey.mint(t, js.srv.URL, withoutClaim(claimSub), withClaim(clientIDClaim, "svc-cid"))
+	_, err = v.Validate(context.Background(), token)
+	requireAuthnError(t, err, CodeInvalidToken, ReasonSubject)
+}
+
 // TestValidateConfigNormalizesWithoutTouchingTheCaller covers the two promises a
 // caller relies on when holding a validated Config: the defaults are actually
 // applied, and neither the caller's struct nor its slice backing arrays are
