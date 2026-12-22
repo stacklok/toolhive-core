@@ -38,8 +38,8 @@ github.com/klauspost/cpuid/v2 v2.4.0 h1:S6Hrbc7+ywsr0r+RLapfGBHfyefhCTwEh3A0tV91
 github.com/klauspost/cpuid/v2 v2.4.0/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=
 github.com/redis/go-redis/v9 v9.24.1 h1:WZ9a1QO2mkLFLYyQ1IPFvS4xBuCuZy9eXtIxppdj/Z0=
 github.com/redis/go-redis/v9 v9.24.1/go.mod h1:ted97kpLnB4S2KJkTkw+7GzRjgkFnU909IIrksu+ut4=
-github.com/stacklok/toolhive-core/redisconn v0.0.68 h1:WZ6D3CE0SFzHOwX4a4S9aTfbPlrHlhjoAeTiewmv9HU=
-github.com/stacklok/toolhive-core/redisconn v0.0.68/go.mod h1:mHM94jMHXKM9fkxE/vxmEIqT53txLRxKKQmzFNj4y4Q=
+github.com/stacklok/toolhive-core/redisconn v0.0.69 h1:tpnO8WY2W0CDgBk398wg0mK1X0rquqnNSrpdXCZuIaY=
+github.com/stacklok/toolhive-core/redisconn v0.0.69/go.mod h1:mHM94jMHXKM9fkxE/vxmEIqT53txLRxKKQmzFNj4y4Q=
 github.com/stretchr/testify v1.12.1 h1:EuwCh5fleGS7H32xRwO3wRGT7DxrDhLAT6FF8MpWDWE=
 github.com/stretchr/testify v1.12.1/go.mod h1:MDEgiDPPsNp5cuIrHPPCyornHKgEVbtFUmoNlxoYthg=
 github.com/yuin/gopher-lua v1.1.2 h1:yF/FjE3hD65tBbt0VXLE13HWS9h34fdzJmrWRXwobGA=
