@@ -148,6 +148,11 @@ type Principal struct {
 	// from Config.SubjectFallbackClaims when `sub` is absent. Guaranteed
 	// non-empty.
 	Subject string
+	// SubjectClaim names the verified top-level claim that supplied Subject
+	// ("sub", or the matched entry of Config.SubjectFallbackClaims). It is
+	// omitted from JSON when empty (such as on a zero value or an X.509-SVID
+	// principal).
+	SubjectClaim string `json:",omitzero"`
 	// Name is the `name` claim, may be empty.
 	Name string
 	// Claims is a deep copy of the verified claim set, holding only
@@ -288,14 +293,16 @@ func (v *Validator) validateAt(ctx context.Context, token string, now time.Time)
 		}
 		return Principal{}, origErr
 	}
-	subject, err := v.checkVerifiedClaims(claims)
+	subject, subjectClaim, err := v.checkVerifiedClaims(claims)
 	if err != nil {
 		return Principal{}, err
 	}
 	if err := accept(&v.policy, claims, header, now); err != nil {
 		return Principal{}, err
 	}
-	return buildPrincipal(claims, subject, payload, v.trustRef, v.verification(claims, source), time.Time{}), nil
+	return buildPrincipal(
+		claims, subject, subjectClaim, payload, v.trustRef, v.verification(claims, source), time.Time{},
+	), nil
 }
 
 // verification reports how claims that passed accept were verified, given the
@@ -400,41 +407,42 @@ func (v *Validator) verifySignature(
 }
 
 // checkVerifiedClaims applies additional checks to the original verified claims
-// and returns the resolved non-empty subject.
-func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) (string, error) {
+// and returns the resolved non-empty subject and the claim name that supplied it.
+func (v *Validator) checkVerifiedClaims(claims jwt.MapClaims) (string, string, error) {
 	if err := v.checkLifetime(claims); err != nil {
-		return "", err
+		return "", "", err
 	}
 	return v.resolveSubject(claims)
 }
 
 // resolveSubject extracts the token's subject from `sub`, or from
-// Config.SubjectFallbackClaims in configured order when `sub` is absent.
+// Config.SubjectFallbackClaims in configured order when `sub` is absent,
+// returning both the subject value and the claim name that supplied it.
 // A present `sub` that is empty, null, or non-string always fails closed and
 // never falls back.
-func (v *Validator) resolveSubject(claims jwt.MapClaims) (string, error) {
+func (v *Validator) resolveSubject(claims jwt.MapClaims) (string, string, error) {
 	if raw, present := claims[claimSub]; present {
 		sub, ok := raw.(string)
 		if !ok {
-			return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+			return "", "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 				err: fmt.Errorf("sub claim has unsupported type %T", raw)}
 		}
 		if sub == "" {
-			return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+			return "", "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 				err: errors.New("missing or empty sub claim")}
 		}
-		return sub, nil
+		return sub, claimSub, nil
 	}
 	if len(v.cfg.SubjectFallbackClaims) == 0 {
-		return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+		return "", "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 			err: errors.New("missing or empty sub claim")}
 	}
 	for _, name := range v.cfg.SubjectFallbackClaims {
 		if s, ok := claims[name].(string); ok && strings.TrimSpace(s) != "" {
-			return s, nil
+			return s, name, nil
 		}
 	}
-	return "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
+	return "", "", &Error{Code: CodeInvalidToken, Reason: ReasonSubject,
 		err: fmt.Errorf("missing sub claim and no usable subject in fallback claims: %s",
 			strings.Join(quotedNames(v.cfg.SubjectFallbackClaims), ", "))}
 }
@@ -445,11 +453,13 @@ func (v *Validator) resolveSubject(claims jwt.MapClaims) (string, error) {
 // Config.Issuer is empty (JWKSURL-only, iss verification disabled) the claim is
 // the only thing that reports who actually issued the token.
 func buildPrincipal(
-	claims jwt.MapClaims, subject string, payload []byte, trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
+	claims jwt.MapClaims, subject, subjectClaim string, payload []byte,
+	trust TrustRef, ver Verification, admittedAfterExpiry time.Time,
 ) Principal {
 	p := Principal{
 		Issuer:              stringClaim(claims, "iss"),
 		Subject:             subject,
+		SubjectClaim:        subjectClaim,
 		Name:                stringClaim(claims, "name"),
 		Claims:              deepCopy(map[string]any(claims)).(map[string]any),
 		Scopes:              parseScopes(claims),

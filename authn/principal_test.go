@@ -64,7 +64,8 @@ func TestBuildPrincipalCopiesClaims(t *testing.T) {
 	t.Parallel()
 
 	claims := jwt.MapClaims{"sub": "a", claimScope: "x", "nested": map[string]any{"k": "v"}, "list": []any{"i"}}
-	p := buildPrincipal(claims, "a", nil, TrustRef{}, Verification{}, time.Time{})
+	p := buildPrincipal(claims, "a", claimSub, nil, TrustRef{}, Verification{}, time.Time{})
+	assert.Equal(t, claimSub, p.SubjectClaim)
 	p.Claims["nested"].(map[string]any)["k"] = testChanged
 	p.Claims["list"].([]any)[0] = testChanged
 	assert.Equal(t, "v", claims["nested"].(map[string]any)["k"])
@@ -102,6 +103,25 @@ func TestTrustRefJSONOmitsEmptyTrustDomain(t *testing.T) {
 			data, err := json.Marshal(tt.ref)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, strings.Contains(string(data), "TrustDomain"))
+		})
+	}
+}
+
+func TestPrincipalJSONOmitsEmptySubjectClaim(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name string
+		p    Principal
+		want bool
+	}{
+		{name: "empty subject claim is omitted", p: Principal{Subject: "a"}},
+		{name: "subject claim is kept", p: Principal{Subject: "a", SubjectClaim: claimSub}, want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			data, err := json.Marshal(tt.p)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, strings.Contains(string(data), `"SubjectClaim"`))
 		})
 	}
 }

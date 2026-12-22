@@ -247,21 +247,24 @@ type Config struct {
 	//
 	// Principal.Claims and Principal.RawClaim are not modified: no synthetic `sub`
 	// claim is inserted, and Config.Checks see the original verified claims.
+	// Principal.SubjectClaim records which claim supplied Principal.Subject ("sub"
+	// or the matched fallback claim name).
 	//
 	// Security note: fallback claims must be issuer-controlled. Because fallback
 	// places values from another claim into Principal.Subject, a token omitting
 	// `sub` with e.g. azp="alice" produces the same (Issuer, Subject) pair as a
 	// user token with sub="alice". Only enable this when the issuer guarantees
 	// disjoint namespaces between `sub` and the fallback claims, or distinguish
-	// the identity source (for example by checking whether `sub` is present in
-	// Principal.Claims / Principal.RawClaim) when authorizing requests and when
-	// matching existing operations in [ExpiredTokenAdmission.Admit]; RequireClient
-	// alone does not separate `sub` from fallback sources.
+	// the identity source via Principal.SubjectClaim (keying on Issuer,
+	// SubjectClaim, and Subject) when authorizing requests and when matching
+	// existing operations in [ExpiredTokenAdmission.Admit]; RequireClient alone
+	// does not separate `sub` from fallback sources.
 	//
 	// [ValidateConfig] rejects lists with more than 16 entries and entries that are
-	// empty, longer than 256 bytes, invalid UTF-8, contain whitespace or control
-	// characters, repeat an earlier entry, or name reserved non-fallback claims
-	// ("sub", "iss", "aud", "exp", "nbf", "iat", "jti", "scope", "scp", "cnf").
+	// empty, longer than 256 bytes, invalid UTF-8, contain whitespace, control, or
+	// non-printable characters (such as Unicode format characters), repeat an
+	// earlier entry, or name reserved non-fallback claims ("sub", "iss", "aud",
+	// "exp", "nbf", "iat", "jti", "scope", "scp", "cnf").
 	SubjectFallbackClaims []string
 
 	// Algs restricts the accepted signature algorithms to a subset of
@@ -975,6 +978,8 @@ func (c *Config) validateSubjectFallbackClaims() error {
 			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must not contain control characters", i, name)
 		case strings.ContainsFunc(name, unicode.IsSpace):
 			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must not contain whitespace", i, name)
+		case strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) }):
+			return fmt.Errorf("authn: subject_fallback_claims[%d] %q must contain only printable characters", i, name)
 		case name == claimSub:
 			return fmt.Errorf("authn: subject_fallback_claims[%d] must not be %q (sub is always checked first)", i, claimSub)
 		case slices.Contains(disallowedSubjectFallbackClaims, name):
