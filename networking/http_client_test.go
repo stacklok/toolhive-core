@@ -1155,3 +1155,32 @@ func TestHttpClientBuilder_Build_TokenFileSetsRedirectPolicy(t *testing.T) {
 		assert.Empty(t, gotAuthHeader)
 	})
 }
+
+type closeIdleSpyTransport struct {
+	closed bool
+}
+
+func (*closeIdleSpyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func (s *closeIdleSpyTransport) CloseIdleConnections() {
+	s.closed = true
+}
+
+func TestValidatingTransportCloseIdleConnectionsAndTimeout(t *testing.T) {
+	t.Parallel()
+
+	spy := &closeIdleSpyTransport{}
+	vt := &ValidatingTransport{Transport: spy}
+	vt.CloseIdleConnections()
+	assert.True(t, spy.closed, "ValidatingTransport must forward CloseIdleConnections")
+
+	client, err := NewHttpClientBuilder().WithPrivateIPs(true).Build()
+	require.NoError(t, err)
+	builtVT, ok := client.Transport.(*ValidatingTransport)
+	require.True(t, ok)
+	baseTr, ok := builtVT.Transport.(*http.Transport)
+	require.True(t, ok)
+	assert.Equal(t, defaultIdleConnTimeout, baseTr.IdleConnTimeout)
+}

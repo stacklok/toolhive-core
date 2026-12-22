@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestPossiblyOpaque(t *testing.T) {
@@ -172,4 +175,93 @@ func TestErrorMissingCredentialsAndHTTPStatus(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, tt.err.HTTPStatus())
 		})
 	}
+}
+
+func TestInsufficientScopeError(t *testing.T) {
+	t.Parallel()
+
+	ch := Challenge{Realm: "r", Scopes: []string{testScopeOpenID}}
+
+	tests := []struct {
+		name       string
+		scopes     []string
+		wantScopes []string
+		wantHeader string
+	}{
+		{
+			name:       "single scope",
+			scopes:     []string{testScopeToolsCall},
+			wantScopes: []string{testScopeToolsCall},
+			wantHeader: `Bearer realm="r", scope="tools:call", error="insufficient_scope", ` +
+				`error_description="the access token lacks a required scope", reason="scope"`,
+		},
+		{
+			name:       "multiple scopes",
+			scopes:     []string{testScopeToolsCall, "files:read"},
+			wantScopes: []string{testScopeToolsCall, "files:read"},
+			wantHeader: `Bearer realm="r", scope="tools:call files:read", error="insufficient_scope", ` +
+				`error_description="the access token lacks a required scope", reason="scope"`,
+		},
+		{
+			name:       "no scopes",
+			scopes:     nil,
+			wantScopes: nil,
+			wantHeader: `Bearer realm="r", error="insufficient_scope", ` +
+				`error_description="the access token lacks a required scope", reason="scope"`,
+		},
+		{
+			name:       "empty slice normalized to nil",
+			scopes:     []string{},
+			wantScopes: nil,
+			wantHeader: `Bearer realm="r", error="insufficient_scope", ` +
+				`error_description="the access token lacks a required scope", reason="scope"`,
+		},
+		{
+			name:       "invalid scope token omitted from challenge",
+			scopes:     []string{testScopeToolsCall, "invalid scope"},
+			wantScopes: []string{testScopeToolsCall, "invalid scope"},
+			wantHeader: `Bearer realm="r", error="insufficient_scope", ` +
+				`error_description="the access token lacks a required scope", reason="scope"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			input := slices.Clone(tt.scopes)
+			err := InsufficientScopeError(input...)
+			require.NotNil(t, err)
+			if len(input) > 0 {
+				input[0] = testChanged
+			}
+
+			assert.Equal(t, CodeInsufficientScope, err.Code)
+			assert.Equal(t, ReasonScope, err.Reason)
+			assert.Equal(t, http.StatusForbidden, err.HTTPStatus())
+			assert.False(t, err.MissingCredentials())
+			assert.False(t, PossiblyOpaque(err))
+			assert.Zero(t, err.RetryAfter())
+			assert.Equal(t, tt.wantScopes, err.RequiredScopes())
+
+			if got := err.RequiredScopes(); len(got) > 0 {
+				got[0] = testChanged
+				assert.Equal(t, tt.wantScopes, err.RequiredScopes())
+			}
+
+			assert.Equal(t, tt.wantHeader, ch.Header(err))
+
+			rec := httptest.NewRecorder()
+			ch.WriteError(rec, err)
+			assert.Equal(t, http.StatusForbidden, rec.Code)
+			assert.Equal(t, tt.wantHeader, rec.Header().Get("WWW-Authenticate"))
+		})
+	}
+
+	t.Run("log output escapes control characters", func(t *testing.T) {
+		t.Parallel()
+		err := InsufficientScopeError("bad\r\nscope")
+		assert.NotContains(t, err.Error(), "\r")
+		assert.NotContains(t, err.Error(), "\n")
+	})
 }

@@ -238,7 +238,7 @@ func TestTrustSetStrictPayload(t *testing.T) {
 			// The routing peek itself refuses the token: it yields no issuer
 			// to route on. Verify alone cannot show this, because a routed
 			// validator refuses the same payload with the same error.
-			iss, peekErr := unverifiedIssuer(token)
+			iss, _, peekErr := unverifiedIssuer(token)
 			requireAuthnError(t, peekErr, CodeInvalidToken, ReasonMalformed)
 			assert.Empty(t, iss)
 
@@ -451,7 +451,7 @@ func TestTrustSetProviderOnly(t *testing.T) {
 	s, errs := NewTrustSet(ctx, []Trust{providerTrust("w", iss, key)})
 	require.Empty(t, errs)
 
-	assert.Nil(t, s.routes[iss].v.jwksCache, "a ProviderOnly trust has no JWKS cache and no refresh goroutines")
+	assert.Nil(t, s.routes[iss].v.Load().jwksCache, "a ProviderOnly trust has no JWKS cache and no refresh goroutines")
 	p, err := s.Verify(context.Background(), key.mint(t, iss))
 	require.NoError(t, err)
 	assert.Equal(t, "w", p.Trust.ID)

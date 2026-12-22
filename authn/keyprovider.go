@@ -11,6 +11,7 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 )
 
@@ -130,54 +131,66 @@ func providerKeyMatchesKID(keyID, tokenKID string, exactKID bool) bool {
 func providerKeyTypeMatchesAlg(key crypto.PublicKey, alg string) keyRejection {
 	switch {
 	case alg == algEdDSA:
-		pub, ok := key.(ed25519.PublicKey)
-		if !ok {
-			return rejectKeyType
-		}
-		if len(pub) != ed25519.PublicKeySize {
-			return rejectExport
-		}
-		return rejectNone
+		return checkEd25519PublicKey(key)
 	case strings.HasPrefix(alg, "RS"), strings.HasPrefix(alg, "PS"):
-		pub, ok := key.(*rsa.PublicKey)
-		// Guard the dereferences: a nil pointer or nil modulus panics in
-		// big.Int.BitLen, and PublicKeys is called per validation, so a buggy
-		// provider would crash the request path rather than fail a token.
-		if !ok || pub == nil {
-			return rejectKeyType
-		}
-		if pub.N == nil {
-			return rejectExport
-		}
-		// Same RFC 7518 §3.3 strength floor as the JWKS path: an in-process key
-		// source is trusted, but not trusted to be correctly configured.
-		if pub.N.BitLen() < minRSAKeyBits {
-			return rejectWeakRSA
-		}
-		return rejectNone
+		return checkRSAPublicKey(key)
 	case strings.HasPrefix(alg, "ES"):
-		pub, ok := key.(*ecdsa.PublicKey)
-		// Same reasoning as the RSA branch: guard against a nil pointer or a
-		// nil/unset Curve before calling Params(), which would otherwise panic
-		// on the nil interface method call.
-		if !ok || pub == nil {
-			return rejectKeyType
-		}
-		if pub.Curve == nil {
-			return rejectExport
-		}
-		params := pub.Params()
-		if params == nil {
-			return rejectExport
-		}
-		if !curveMatchesAlg(params.Name, alg) {
-			return rejectCurve
-		}
-		return rejectNone
+		return checkECDSAPublicKey(key, alg)
 	default:
 		// Unreachable via Validate: the alg gate admits only the allow-listed algs.
 		return rejectKeyType
 	}
+}
+
+func checkEd25519PublicKey(key crypto.PublicKey) keyRejection {
+	pub, ok := key.(ed25519.PublicKey)
+	if !ok {
+		return rejectKeyType
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return rejectExport
+	}
+	return rejectNone
+}
+
+func checkRSAPublicKey(key crypto.PublicKey) keyRejection {
+	pub, ok := key.(*rsa.PublicKey)
+	// Guard the dereferences: a nil pointer or nil modulus panics in
+	// big.Int.BitLen, and PublicKeys is called per validation, so a buggy
+	// provider would crash the request path rather than fail a token.
+	if !ok || pub == nil {
+		return rejectKeyType
+	}
+	if pub.N == nil || pub.N.Sign() <= 0 || pub.N.Bit(0) == 0 ||
+		pub.E < 3 || pub.E > math.MaxInt32 || pub.E%2 == 0 {
+		return rejectExport
+	}
+	// Same RFC 7518 §3.3 strength floor as the JWKS path: an in-process key
+	// source is trusted, but not trusted to be correctly configured.
+	if pub.N.BitLen() < minRSAKeyBits {
+		return rejectWeakRSA
+	}
+	return rejectNone
+}
+
+func checkECDSAPublicKey(key crypto.PublicKey, alg string) keyRejection {
+	pub, ok := key.(*ecdsa.PublicKey)
+	// Guard against a nil pointer or a nil/unset Curve before calling
+	// Params(), which would otherwise panic on the nil interface method call.
+	if !ok || pub == nil {
+		return rejectKeyType
+	}
+	if pub.Curve == nil {
+		return rejectExport
+	}
+	params := pub.Params()
+	if params == nil {
+		return rejectExport
+	}
+	if !curveMatchesAlg(params.Name, alg) {
+		return rejectCurve
+	}
+	return rejectNone
 }
 
 // keysFromProvider asks the provider for keys. A provider error is reported

@@ -105,8 +105,14 @@ func (r keyRejection) String() string {
 	}
 }
 
-// algEdDSA is the JWS alg for EdDSA (RFC 8037).
-const algEdDSA = "EdDSA"
+// JWS algorithm names referenced by key-selection and curve checks.
+const (
+	algRS256 = "RS256"
+	algES256 = "ES256"
+	algES384 = "ES384"
+	algES512 = "ES512"
+	algEdDSA = "EdDSA"
+)
 
 // claimSub is the standard JWT subject claim name (RFC 7519 §4.1.2).
 const claimSub = "sub"
@@ -116,9 +122,9 @@ const claimSub = "sub"
 // algorithm-confusion attack). EdDSA is verified with Ed25519 keys only, so an
 // EdDSA token cannot verify unless the issuer publishes an Ed25519 key.
 var allowedAlgs = []string{
-	"RS256", "RS384", "RS512",
+	algRS256, "RS384", "RS512",
 	"PS256", "PS384", "PS512",
-	"ES256", "ES384", "ES512",
+	algES256, algES384, algES512,
 	algEdDSA,
 }
 
@@ -713,7 +719,7 @@ func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error
 	if !v.jwksFresh() {
 		return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysStale,
 			err: fmt.Errorf("cached JWKS for %s is %s old, exceeding the %s bound, and a refresh did not succeed",
-				v.jwksURL, v.staleness().Round(time.Second), v.cfg.MaxJWKSStaleness)}
+				v.activeJWKSURL(), v.staleness().Round(time.Second), v.cfg.MaxJWKSStaleness)}
 	}
 
 	set, keys, err := v.lookupCandidates(ctx, kid, alg, "")
@@ -793,8 +799,21 @@ func (v *Validator) providerKeySet(ctx context.Context, kid, alg string) (any, b
 			err: fmt.Errorf("key provider offered no usable key for alg %q: %s", alg, why)}
 	}
 	// Provider miss. When there is no JWKS to fall back to (ProviderOnly, or an
-	// embedded issuer with no reachable endpoint), settle the miss here.
-	if v.jwksCache != nil {
+	// embedded issuer with no reachable endpoint), settle the miss here. If a
+	// hybrid KeyProvider validator deferred JWKS setup on a canceled build
+	// context, initialize the JWKS cache lazily now. Checking v.jwks
+	// unconditionally after the jwksDeferred load handles the race where a
+	// concurrent goroutine published v.jwks and cleared jwksDeferred between
+	// our first v.jwks check and our jwksDeferred check.
+	if v.jwks.Load() != nil {
+		return nil, false, nil
+	}
+	if v.jwksDeferred.Load() {
+		if err := v.initDeferredJWKS(ctx); err != nil {
+			return nil, true, err
+		}
+	}
+	if v.jwks.Load() != nil {
 		return nil, false, nil
 	}
 	if kid != "" && v.cfg.UnknownKIDFallback {
@@ -846,16 +865,17 @@ func verificationKeySet(keys []crypto.PublicKey) jwt.VerificationKeySet {
 // stage is appended to the detail message ("" or " after refresh") so the two
 // call sites stay distinguishable in a log.
 func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string) (jwk.Set, []crypto.PublicKey, error) {
+	jwksURL := v.activeJWKSURL()
 	set, err := v.lookupJWKS(ctx)
 	if err != nil {
 		// "Registered but first fetch pending" is reported distinctly; any
 		// other lookup failure also means key material is unreachable.
 		if errors.Is(err, httprc.ErrNotReady()) {
 			return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-				err: fmt.Errorf("JWKS fetch pending for %s: %w", v.jwksURL, err)}
+				err: fmt.Errorf("JWKS fetch pending for %s: %w", jwksURL, err)}
 		}
 		return nil, nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
-			err: fmt.Errorf("JWKS unavailable for %s%s: %w", v.jwksURL, stage, err)}
+			err: fmt.Errorf("JWKS unavailable for %s%s: %w", jwksURL, stage, err)}
 	}
 
 	keys, why := candidateKeys(set, kid, alg, maxKeyCandidates)
@@ -866,21 +886,36 @@ func (v *Validator) lookupCandidates(ctx context.Context, kid, alg, stage string
 	return set, keys, nil
 }
 
+func (v *Validator) activeJWKSURL() string {
+	if st := v.jwks.Load(); st != nil {
+		return st.url
+	}
+	return v.jwksURL
+}
+
 // lookupJWKS reads the cached JWKS. The jwkfetch cache type-asserts the
 // resource its controller returns, and a controller stopped by Close can hand
 // back a nil one, so a Close that lands while a lookup is in flight panics
 // inside the library. That panic is reported as an error; a panic on a
 // validator that is still open is not this race and is re-raised.
-func (v *Validator) lookupJWKS(ctx context.Context) (set jwk.Set, err error) {
+func (v *Validator) lookupJWKS(ctx context.Context) (jwk.Set, error) {
+	return v.lookupJWKSState(ctx, v.jwks.Load())
+}
+
+func (v *Validator) lookupJWKSState(ctx context.Context, st *jwksState) (set jwk.Set, err error) {
 	defer v.recoverClosed(&err)
-	return v.jwksCache.Lookup(ctx, v.jwksURL)
+	return st.cache.Lookup(ctx, st.url)
 }
 
 // refreshJWKS refetches the JWKS. Cache.Refresh ends in the same lookup as
 // lookupJWKS and has the same Close race, so it is guarded the same way.
-func (v *Validator) refreshJWKS(ctx context.Context) (err error) {
+func (v *Validator) refreshJWKS(ctx context.Context) error {
+	return v.refreshJWKSState(ctx, v.jwks.Load())
+}
+
+func (v *Validator) refreshJWKSState(ctx context.Context, st *jwksState) (err error) {
 	defer v.recoverClosed(&err)
-	_, err = v.jwksCache.Refresh(ctx, v.jwksURL)
+	_, err = st.cache.Refresh(ctx, st.url)
 	return err
 }
 
@@ -1014,11 +1049,11 @@ func ed25519KeyEligible(key jwk.Key) keyRejection {
 // curveMatchesAlg maps the ES* alg to its required NIST curve.
 func curveMatchesAlg(curveName, alg string) bool {
 	switch alg {
-	case "ES256":
+	case algES256:
 		return curveName == "P-256"
-	case "ES384":
+	case algES384:
 		return curveName == "P-384"
-	case "ES512":
+	case algES512:
 		return curveName == "P-521"
 	default:
 		return false
