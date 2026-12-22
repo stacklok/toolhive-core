@@ -420,7 +420,7 @@ func (c *Client) ListTools(ctx context.Context, request mcp.ListToolsRequest) (*
 	if err != nil {
 		return nil, mapCallError(ctx, err)
 	}
-	return convertResult[mcp.ListToolsResult](res)
+	return convertTools(ctx, res)
 }
 
 // CallTool invokes a tool.
@@ -584,7 +584,7 @@ func (c *Client) ListResources(ctx context.Context, request mcp.ListResourcesReq
 	if err != nil {
 		return nil, mapCallError(ctx, err)
 	}
-	return convertResult[mcp.ListResourcesResult](res)
+	return convertResources(ctx, res)
 }
 
 // ListPrompts lists the server's prompts.
@@ -602,7 +602,7 @@ func (c *Client) ListPrompts(ctx context.Context, request mcp.ListPromptsRequest
 	if err != nil {
 		return nil, mapCallError(ctx, err)
 	}
-	return convertResult[mcp.ListPromptsResult](res)
+	return convertPrompts(ctx, res)
 }
 
 // ListResourceTemplates lists the server's resource templates.
@@ -622,7 +622,7 @@ func (c *Client) ListResourceTemplates(
 	if err != nil {
 		return nil, mapCallError(ctx, err)
 	}
-	return convertResult[mcp.ListResourceTemplatesResult](res)
+	return convertResourceTemplates(ctx, res)
 }
 
 // Complete requests argument-completion options from the server
