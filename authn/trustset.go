@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,16 +49,23 @@ type Trust struct {
 
 // ErrTrustUnavailable marks a TrustError for a trust that failed to build for
 // a reason that may pass, such as its issuer or key set being unreachable.
-// Unlike any other TrustError, such a trust is in the set, as a placeholder:
-// Verify answers its tokens with CodeUnavailable and ReasonKeysUnavailable,
-// not ReasonUnknownIssuer. The set never retries a placeholder; build a new
-// set to try again. For a TrustError te returned by NewTrustSet, use
+// In NewTrustSet, unlike any other TrustError, such a trust is installed in
+// the set as a placeholder: Verify answers its tokens with CodeUnavailable and
+// ReasonKeysUnavailable, not ReasonUnknownIssuer. In RetryUnavailable, a
+// failed trust remains a placeholder regardless of whether its TrustError
+// wraps ErrTrustUnavailable. By default the set never retries a placeholder;
+// call [TrustSet.RetryUnavailable] to retry placeholders without rebuilding
+// healthy trusts, pass [WithUnavailableRetry] to retry a matched placeholder
+// on Verify after a cooldown, or build a new set later. For a TrustError te
+// returned by NewTrustSet or RetryUnavailable, use
 // errors.Is(&te, ErrTrustUnavailable).
 var ErrTrustUnavailable = errors.New("authn: trust unavailable")
 
-// TrustError reports a trust that failed to build, and why. A TrustError that
-// wraps ErrTrustUnavailable is installed in the set as a placeholder; any other
-// is not installed.
+// TrustError reports a trust that failed to build, and why. In NewTrustSet, a
+// TrustError that wraps ErrTrustUnavailable is installed in the set as a
+// placeholder and any other is not installed; in RetryUnavailable, a failed
+// trust remains a placeholder regardless of whether its error wraps
+// ErrTrustUnavailable.
 type TrustError struct {
 	ID  string
 	Err error
@@ -73,38 +81,55 @@ func (e *TrustError) Unwrap() error { return e.Err }
 // accepts it with that trust's Config alone. There is no fallthrough to
 // another trust.
 //
-// A TrustSet is immutable. To change the trusts, build a new set and swap it
-// in (for example with atomic.Pointer), then Close the old one. Verify is
-// safe for concurrent use.
+// A TrustSet's trust list and healthy validators do not change. To add, remove
+// or reconfigure trusts, build a new set and swap it in (for example with
+// atomic.Pointer), then Close the old one. Unavailable placeholder trusts can
+// be promoted in place via [TrustSet.RetryUnavailable] or [WithUnavailableRetry]
+// without disturbing healthy trusts. Verify and RetryUnavailable are safe for
+// concurrent use.
 type TrustSet struct {
-	clock  func() time.Time
-	routes map[string]*trustEntry
-	cancel context.CancelFunc
-	closed atomic.Bool
-	once   sync.Once
+	clock         func() time.Time
+	routes        map[string]*trustEntry
+	placeholders  []*trustEntry
+	lifetime      context.Context
+	cancel        context.CancelFunc
+	closed        atomic.Bool
+	once          sync.Once
+	retryCooldown time.Duration
 }
 
 type trustEntry struct {
 	ref      TrustRef
-	v        *Validator
+	v        atomic.Pointer[Validator]
 	notAfter time.Time
-	// unavailable marks a placeholder: the trust failed to build for a
-	// transient reason and has no validator. Verify answers its tokens with
-	// CodeUnavailable and ReasonKeysUnavailable and makes no request.
-	unavailable bool
+	// algs is the effective algorithm allowlist for placeholder entries so
+	// Verify enforces the algorithm gate before initiating recovery.
+	algs []string
+
+	// retrySem is a 1-buffered channel acting as a context-aware lock guarding
+	// cfg and lastAttempt for entries installed as unavailable placeholders.
+	// Once v is populated these fields are no longer used.
+	retrySem    chan struct{}
+	cfg         Config
+	lastAttempt time.Time
 }
 
 // SetOption configures a TrustSet.
 type SetOption func(*setConfig)
 
 type setConfig struct {
-	clock        func() time.Time
-	reserved     map[string]bool
-	providerOnly bool
+	clock         func() time.Time
+	reserved      map[string]bool
+	providerOnly  bool
+	retryCooldown time.Duration
 }
 
-// WithClock sets the clock Verify reads once per token. The default is
-// time.Now.
+// WithClock sets the clock Verify reads for temporal checks (once per token on
+// the normal path, and again after an automatic placeholder rebuild). The
+// default is time.Now. Internal TrustSet workers serialize calls to a custom
+// clock, so callers only need to synchronize mutations to state that clock
+// reads if they race with Verify, RetryUnavailable, or [WithUnavailableRetry]
+// background rebuilds.
 func WithClock(clock func() time.Time) SetOption {
 	return func(c *setConfig) { c.clock = clock }
 }
@@ -132,6 +157,33 @@ func WithProviderOnly() SetOption {
 	return func(c *setConfig) { c.providerOnly = true }
 }
 
+// WithUnavailableRetry lets Verify attempt to build an unavailable placeholder
+// trust when a token routes to it and at least cooldown has elapsed since that
+// trust's previous build attempt. A non-positive cooldown disables automatic
+// retries (the default).
+//
+// At most one rebuild runs at a time per placeholder: concurrent Verify calls
+// for the same placeholder fail fast with CodeUnavailable rather than queuing
+// behind the rebuild. The rebuild runs against the TrustSet's lifetime context
+// so an early client disconnect cannot abort it or exhaust the cooldown, while
+// the triggering Verify stops waiting if its own ctx is canceled. If the
+// rebuild succeeds, the validator is installed without disturbing healthy
+// trusts and Verify validates the token with it. If the rebuild fails, the
+// entry remains a placeholder and its cooldown resets.
+//
+// Because routing uses the unverified `iss` claim before signature
+// verification, choose a cooldown long enough to bound upstream discovery and
+// JWKS requests under untrusted traffic.
+func WithUnavailableRetry(cooldown time.Duration) SetOption {
+	return func(c *setConfig) {
+		if cooldown > 0 {
+			c.retryCooldown = cooldown
+		} else {
+			c.retryCooldown = 0
+		}
+	}
+}
+
 // NewTrustSet validates the trusts, builds a validator for each valid one and
 // returns a set holding every trust that built. Each trust that failed is
 // reported in the returned errors, in input order, so a caller that needs every
@@ -145,10 +197,12 @@ func WithProviderOnly() SetOption {
 // and ReasonKeysUnavailable, which carries the default retry hint, so it is a
 // 503 with Retry-After. Its TrustError wraps ErrTrustUnavailable and the cause.
 // A caller that wants to start while an issuer is down checks
-// errors.Is(&te, ErrTrustUnavailable) on each TrustError and builds a new set
-// later. Callers should alert on placeholders that persist across rebuilds
-// (for example, a typo in a hostname that keeps failing DNS). The set never
-// retries a placeholder, and a placeholder makes no request when Verify runs.
+// errors.Is(&te, ErrTrustUnavailable) on each TrustError and either retries
+// placeholders via [TrustSet.RetryUnavailable] or [WithUnavailableRetry], or
+// builds a new set later. Callers should alert on placeholders that persist
+// across retries (for example, a typo in a hostname that keeps failing DNS).
+// By default the set never retries a placeholder, and a placeholder makes no
+// request when Verify runs.
 //
 // Every other failure leaves the trust out of the set, so its tokens get
 // ReasonUnknownIssuer from Verify. These are the refusals below, a bad
@@ -182,15 +236,33 @@ func WithProviderOnly() SetOption {
 // background JWKS refresh lives until Close. A set whose trusts are all
 // ProviderOnly holds no goroutines and needs no Close.
 func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*TrustSet, []TrustError) {
-	sc := setConfig{clock: time.Now}
+	var sc setConfig
 	for _, o := range opts {
 		o(&sc)
+	}
+	clock := time.Now
+	if sc.clock != nil {
+		var clockMu sync.Mutex
+		custom := sc.clock
+		clock = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return custom()
+		}
 	}
 	// The lifetime context does not derive from ctx: ctx bounds construction
 	// only, and a set built per poll must not register a child on a
 	// long-lived caller context each time.
 	lifetime, cancel := context.WithCancel(context.Background())
-	s := &TrustSet{clock: sc.clock, routes: map[string]*trustEntry{}, cancel: cancel}
+	s := &TrustSet{
+		clock:         clock,
+		routes:        map[string]*trustEntry{},
+		lifetime:      lifetime,
+		cancel:        cancel,
+		retryCooldown: sc.retryCooldown,
+	}
+
+	preCanceled := ctx.Err() != nil
 
 	errs := make([]error, len(trusts))
 	cfgs := make([]Config, len(trusts))
@@ -203,24 +275,11 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 	refuseShared(trusts, errs, "ID", func(t Trust) string { return t.ID })
 	refuseShared(trusts, errs, "issuer", func(t Trust) string { return strings.TrimRight(t.Config.Issuer, "/") })
 
-	built := make([]*Validator, len(trusts))
-	buildFailed := make([]bool, len(trusts))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, maxParallelBuilds)
-	for i := range trusts {
-		if errs[i] != nil {
-			continue
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i], false)
-			buildFailed[i] = errs[i] != nil
-		}()
+	var buildClock func() time.Time
+	if s.retryCooldown > 0 {
+		buildClock = s.clock
 	}
-	wg.Wait()
+	built, buildFailed, attemptedAt := buildTrustValidators(lifetime, ctx, cfgs, errs, buildClock)
 
 	var report []TrustError
 	for i, t := range trusts {
@@ -235,23 +294,83 @@ func NewTrustSet(ctx context.Context, trusts []Trust, opts ...SetOption) (*Trust
 			}
 			report = append(report, TrustError{ID: t.ID, Err: err})
 			if placeholder {
-				s.routes[t.Config.Issuer] = &trustEntry{
-					ref:         ref,
-					unavailable: true,
-					notAfter:    t.NotAfter,
+				entry := newPlaceholderEntry(ref, t.NotAfter, cfgs[i])
+				if !preCanceled {
+					entry.lastAttempt = attemptedAt[i]
 				}
+				s.routes[t.Config.Issuer] = entry
+				s.placeholders = append(s.placeholders, entry)
 			}
 			continue
 		}
 		built[i].policy.trustID = t.ID
 		built[i].trustRef = ref
-		s.routes[t.Config.Issuer] = &trustEntry{
+		entry := &trustEntry{
 			ref:      ref,
-			v:        built[i],
 			notAfter: t.NotAfter,
 		}
+		entry.v.Store(built[i])
+		s.routes[t.Config.Issuer] = entry
 	}
 	return s, report
+}
+
+// buildTrustValidators builds a validator for each statically valid trust in
+// parallel with bounded concurrency. Trusts that require network construction
+// I/O are short-circuited synchronously when ctx is already done so no
+// transport is touched. Each failed build records its own completion time via
+// clock so an unrelated slow trust cannot delay a fast-failing placeholder's
+// retry cooldown.
+func buildTrustValidators(
+	lifetime, ctx context.Context, cfgs []Config, errs []error, clock func() time.Time,
+) (built []*Validator, buildFailed []bool, attemptedAt []time.Time) {
+	built = make([]*Validator, len(cfgs))
+	buildFailed = make([]bool, len(cfgs))
+	attemptedAt = make([]time.Time, len(cfgs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxParallelBuilds)
+	for i := range cfgs {
+		if errs[i] != nil {
+			continue
+		}
+		if !cfgs[i].ProviderOnly && cfgs[i].KeyProvider == nil {
+			if err := acquireSem(ctx, sem); err != nil {
+				errs[i] = err
+				buildFailed[i] = true
+				continue
+			}
+		} else {
+			sem <- struct{}{}
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			built[i], errs[i] = newValidator(lifetime, ctx, cfgs[i], false)
+			if errs[i] != nil {
+				buildFailed[i] = true
+				if clock != nil {
+					attemptedAt[i] = clock()
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return built, buildFailed, attemptedAt
+}
+
+func newPlaceholderEntry(ref TrustRef, notAfter time.Time, cfg Config) *trustEntry {
+	algs := slices.Clone(cfg.Algs)
+	if len(algs) == 0 {
+		algs = DefaultAlgs()
+	}
+	return &trustEntry{
+		ref:      ref,
+		notAfter: notAfter,
+		algs:     algs,
+		retrySem: make(chan struct{}, 1),
+		cfg:      cfg,
+	}
 }
 
 // refuse applies the set's own rules to a trust that passed validateTrust.
@@ -304,6 +423,11 @@ func (s *TrustSet) Close() {
 	s.once.Do(func() {
 		s.closed.Store(true)
 		s.cancel()
+		for _, e := range s.routes {
+			if v := e.v.Load(); v != nil {
+				v.Close()
+			}
+		}
 	})
 }
 
@@ -319,9 +443,14 @@ func (s *TrustSet) Close() {
 // ReasonMalformed from Verify, while Validator.Validate reports
 // ReasonUnsupportedAlg for it. No key material is used before either check. A
 // trust past its NotAfter is CodeUnavailable with ReasonTrustStale, also when
-// it is a placeholder. A token for a placeholder trust is CodeUnavailable with
-// ReasonKeysUnavailable. Otherwise the result is what the trust's Validator
-// would return. One clock reading serves every temporal check.
+// it is a placeholder. For a placeholder trust, tokens whose `alg` is not in
+// the trust's allowlist are rejected with ReasonUnsupportedAlg without
+// attempting recovery; other tokens fail with CodeUnavailable and
+// ReasonKeysUnavailable unless [WithUnavailableRetry] rebuilds the trust.
+// Otherwise the result is what the trust's Validator would return. One clock
+// reading serves every temporal check on the normal path; when
+// [WithUnavailableRetry] rebuilds a placeholder, Verify takes a fresh reading
+// after recovery to recheck NotAfter and validate the token's temporal claims.
 //
 // Verify uses only the selected trust's [Config.ExpiredTokenAdmission]. If
 // it calls [ExpiredTokenAdmission.Admit], the callback receives a principal
@@ -336,7 +465,7 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
 			err: errors.New("trust set is closed")}
 	}
-	iss, err := unverifiedIssuer(raw)
+	iss, alg, err := unverifiedIssuer(raw)
 	if err != nil {
 		return Principal{}, err
 	}
@@ -346,50 +475,273 @@ func (s *TrustSet) Verify(ctx context.Context, raw string) (Principal, error) {
 			err: fmt.Errorf("no trust for issuer %s", quoteUntrusted(iss))}
 	}
 	now := s.clock()
-	if !e.notAfter.IsZero() && !now.Before(e.notAfter) {
-		return Principal{}, &Error{Code: CodeUnavailable, Reason: ReasonTrustStale,
-			err: fmt.Errorf("trust %q is past its NotAfter %s", e.ref.ID, e.notAfter.UTC().Format(time.RFC3339))}
+	if err := e.checkFresh(now); err != nil {
+		return Principal{}, err
 	}
-	if e.unavailable {
-		return Principal{}, unavailableError(e.ref.ID)
+	v := e.v.Load()
+	if v == nil {
+		v, now, err = s.resolvePlaceholder(ctx, e, alg, now)
+		if err != nil {
+			return Principal{}, err
+		}
 	}
-	return e.v.validateAt(ctx, raw, now)
+	return v.validateAt(ctx, raw, now)
 }
 
-// unverifiedIssuer reads the `iss` claim from the unverified token, as a string
-// only. The header and payload pass the same strict checks Validate applies
+func (e *trustEntry) checkFresh(now time.Time) error {
+	if !e.notAfter.IsZero() && !now.Before(e.notAfter) {
+		return &Error{Code: CodeUnavailable, Reason: ReasonTrustStale,
+			err: fmt.Errorf("trust %q is past its NotAfter %s", e.ref.ID, e.notAfter.UTC().Format(time.RFC3339))}
+	}
+	return nil
+}
+
+// resolvePlaceholder enforces the placeholder's algorithm gate before any
+// automatic recovery, and rechecks NotAfter with a fresh clock reading if a
+// rebuild succeeds.
+func (s *TrustSet) resolvePlaceholder(
+	ctx context.Context, e *trustEntry, alg string, now time.Time,
+) (*Validator, time.Time, error) {
+	if !slices.Contains(e.algs, alg) {
+		return nil, time.Time{}, &Error{Code: CodeInvalidToken, Reason: ReasonUnsupportedAlg,
+			err: errors.New("token alg is not in the allow-list")}
+	}
+	if s.retryCooldown <= 0 {
+		return nil, time.Time{}, unavailableError(e.ref.ID)
+	}
+	v := s.tryRebuildOnVerify(ctx, e, now)
+	if v == nil {
+		return nil, time.Time{}, unavailableError(e.ref.ID)
+	}
+	now = s.clock()
+	if err := e.checkFresh(now); err != nil {
+		return nil, time.Time{}, err
+	}
+	return v, now, nil
+}
+
+// RetryUnavailable attempts to build every placeholder trust in the set that
+// is still unavailable, without disturbing healthy trusts. It ignores any
+// [WithUnavailableRetry] cooldown and returns a []TrustError (in input order)
+// for placeholders that remain unavailable.
+//
+// Each successful build installs its validator into the set and ties its
+// background JWKS refresh to the set's lifetime (stopped by Close). A
+// placeholder whose retry fails stays a placeholder so its tokens continue to
+// return CodeUnavailable rather than ReasonUnknownIssuer; its TrustError wraps
+// [ErrTrustUnavailable] only when the failure is transient, so callers can
+// alert on permanent errors. A placeholder already past its NotAfter is not
+// built and is reported as a non-transient error.
+//
+// ctx bounds the retry attempts, not the promoted validators' lifetimes.
+func (s *TrustSet) RetryUnavailable(ctx context.Context) []TrustError {
+	if len(s.placeholders) == 0 {
+		return nil
+	}
+
+	errs := make([]error, len(s.placeholders))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, maxParallelBuilds)
+	for i, e := range s.placeholders {
+		if e.v.Load() != nil {
+			continue
+		}
+		if err := acquireSem(ctx, sem); err != nil {
+			errs[i] = fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			errs[i] = s.retryPlaceholder(ctx, e)
+		}()
+	}
+	wg.Wait()
+
+	var report []TrustError
+	for i, err := range errs {
+		if err != nil {
+			report = append(report, TrustError{ID: s.placeholders[i].ref.ID, Err: err})
+		}
+	}
+	return report
+}
+
+// acquireSem acquires one slot from sem or returns ctx.Err() if ctx is already
+// done or cancels while waiting.
+func acquireSem(ctx context.Context, sem chan struct{}) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (e *trustEntry) tryAcquireRetry() bool {
+	select {
+	case e.retrySem <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (e *trustEntry) releaseRetry() {
+	<-e.retrySem
+}
+
+// retryPlaceholder serializes a single explicit rebuild of placeholder e while
+// respecting ctx cancellation both while waiting for an in-flight rebuild and
+// during construction.
+func (s *TrustSet) retryPlaceholder(ctx context.Context, e *trustEntry) error {
+	if e.v.Load() != nil {
+		return nil
+	}
+	if err := s.placeholderRetryPreflight(ctx, e); err != nil {
+		return err
+	}
+	if err := acquireSem(ctx, e.retrySem); err != nil {
+		return fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+	}
+	defer e.releaseRetry()
+
+	if e.v.Load() != nil {
+		return nil
+	}
+	if err := s.placeholderRetryPreflight(ctx, e); err != nil {
+		return err
+	}
+
+	v, err := newValidator(s.lifetime, ctx, e.cfg, false)
+	if err != nil {
+		if s.retryCooldown > 0 {
+			e.lastAttempt = s.clock()
+		}
+		if isTransientBuild(err) {
+			return fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+		}
+		return err
+	}
+	if !s.installPlaceholder(e, v) {
+		return fmt.Errorf("%w: trust set is closed", ErrTrustUnavailable)
+	}
+	return nil
+}
+
+func (s *TrustSet) placeholderRetryPreflight(ctx context.Context, e *trustEntry) error {
+	if s.closed.Load() {
+		return fmt.Errorf("%w: trust set is closed", ErrTrustUnavailable)
+	}
+	if !e.notAfter.IsZero() && !s.clock().Before(e.notAfter) {
+		return fmt.Errorf("authn: trust is past its NotAfter %s", e.notAfter.UTC().Format(time.RFC3339))
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrTrustUnavailable, err)
+	}
+	return nil
+}
+
+// tryRebuildOnVerify attempts one non-blocking cooldown-gated rebuild of
+// placeholder e on behalf of Verify. Concurrent callers fail fast while a
+// rebuild is already running; the rebuild itself runs on s.lifetime so a
+// client disconnect cannot abort it or poison the cooldown.
+func (s *TrustSet) tryRebuildOnVerify(ctx context.Context, e *trustEntry, now time.Time) *Validator {
+	if !e.tryAcquireRetry() {
+		return e.v.Load()
+	}
+	if v := e.v.Load(); v != nil {
+		e.releaseRetry()
+		return v
+	}
+	if s.closed.Load() || (!e.lastAttempt.IsZero() && now.Sub(e.lastAttempt) < s.retryCooldown) {
+		e.releaseRetry()
+		return nil
+	}
+
+	cfg := e.cfg
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer e.releaseRetry()
+
+		buildCtx, cancel := context.WithTimeout(s.lifetime, constructionTimeout)
+		defer cancel()
+
+		v, err := newValidator(s.lifetime, buildCtx, cfg, false)
+		if err != nil {
+			e.lastAttempt = s.clock()
+			return
+		}
+		s.installPlaceholder(e, v)
+	}()
+
+	select {
+	case <-done:
+		return e.v.Load()
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// installPlaceholder promotes v into placeholder e while e.retrySem is held.
+// Returns false (and closes v) if the TrustSet was closed concurrently.
+func (s *TrustSet) installPlaceholder(e *trustEntry, v *Validator) bool {
+	if s.closed.Load() {
+		v.Close()
+		return false
+	}
+	v.policy.trustID = e.ref.ID
+	v.trustRef = e.ref
+	e.v.Store(v)
+	e.cfg = Config{}
+	if s.closed.Load() {
+		v.Close()
+		return false
+	}
+	return true
+}
+
+// unverifiedIssuer reads the `iss` claim and `alg` header from the unverified
+// token. The header and payload pass the same strict checks Validate applies
 // (unverifiedAlg and unverifiedPayload), so a repeated `iss`, or any other
-// repeated name, is refused before routing and no trust is chosen. The value
-// is not trusted: it only picks the trust whose validator then verifies the
-// token, including that the verified `iss` equals the trust's issuer. A
-// missing or non-string `iss` returns "", which no trust routes.
-func unverifiedIssuer(token string) (string, error) {
+// repeated name, is refused before routing and no trust is chosen. Neither
+// value is trusted: `iss` only picks the trust whose validator then verifies
+// the token (including that the verified `iss` equals the trust's issuer), and
+// `alg` lets placeholder trusts reject disallowed algorithms before initiating
+// recovery. A missing or non-string `iss` returns "", which no trust routes.
+func unverifiedIssuer(token string) (string, string, error) {
 	malformed := func(err error) error {
 		return &Error{Code: CodeInvalidToken, Reason: ReasonMalformed, err: err}
 	}
 	hdrB64, payB64, err := jwtpeek.SplitCompact(token, maxTokenLength)
 	if err != nil {
-		return "", malformed(err)
+		return "", "", malformed(err)
 	}
-	if _, hdrErr := unverifiedAlg(hdrB64); hdrErr != nil {
-		return "", hdrErr
+	alg, hdrErr := unverifiedAlg(hdrB64)
+	if hdrErr != nil {
+		return "", "", hdrErr
 	}
 	raw, payErr := unverifiedPayload(payB64)
 	if payErr != nil {
-		return "", payErr
+		return "", "", payErr
 	}
 	// A map keeps the match on "iss" exact: decoding into a struct would also
 	// match "ISS" and let it override "iss". Preserve null as a missing issuer
 	// for bearer routing, rather than rejecting it as a malformed segment.
 	var claims map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &claims); err != nil {
-		return "", malformed(errors.New("token payload is not a JSON object"))
+		return "", "", malformed(errors.New("token payload is not a JSON object"))
 	}
 	var iss string
 	if json.Unmarshal(claims["iss"], &iss) != nil {
-		return "", nil
+		return "", alg, nil
 	}
-	return iss, nil
+	return iss, alg, nil
 }
 
 // retryableStatus reports whether an HTTP status means "try again later".

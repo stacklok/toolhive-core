@@ -35,7 +35,8 @@ const (
 	// OAuth2 error= parameter.
 	CodeUnavailable Code = "unavailable" // 503 — key material unreachable
 	// CodeInsufficientScope is the OAuth2 "insufficient_scope" code (HTTP 403).
-	// Validate never returns it.
+	// Validate never returns it; Principal.RequireScopes and
+	// InsufficientScopeError return it.
 	CodeInsufficientScope Code = "insufficient_scope" // 403
 )
 
@@ -284,6 +285,30 @@ func (e *Error) RequiredScopes() []string {
 		return nil
 	}
 	return slices.Clone(e.scopes)
+}
+
+// InsufficientScopeError returns an *Error with [CodeInsufficientScope] (HTTP
+// 403) and [ReasonScope], carrying a copy of scopes for [Error.RequiredScopes]
+// and [Challenge.Header].
+//
+// Use it when scope requirements are checked outside [Principal.RequireScopes].
+// Calling it with no scopes returns an *Error whose RequiredScopes is nil, so
+// [Challenge.Header] omits the scope parameter.
+func InsufficientScopeError(scopes ...string) *Error {
+	cloned := slices.Clone(scopes)
+	if len(cloned) == 0 {
+		cloned = nil
+	}
+	err := errors.New("token lacks required scope")
+	if len(cloned) > 0 {
+		err = fmt.Errorf("token lacks required scope(s) %q", cloned)
+	}
+	return &Error{
+		Code:   CodeInsufficientScope,
+		Reason: ReasonScope,
+		err:    err,
+		scopes: cloned,
+	}
 }
 
 // Error returns a human-readable message that combines the Reason with the

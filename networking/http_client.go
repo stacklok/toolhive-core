@@ -33,6 +33,10 @@ var privateIPBlocks []*net.IPNet
 // HttpTimeout is the timeout for outgoing HTTP requests
 const HttpTimeout = 30 * time.Second
 
+// defaultIdleConnTimeout bounds idle keep-alive connections on transports
+// created by HttpClientBuilder, matching http.DefaultTransport.
+const defaultIdleConnTimeout = 90 * time.Second
+
 // HttpsScheme is the HTTPS scheme
 const HttpsScheme = "https"
 
@@ -144,6 +148,15 @@ func (t *ValidatingTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	}
 
 	return t.Transport.RoundTrip(req)
+}
+
+// CloseIdleConnections forwards idle-connection cleanup to Transport when it
+// supports it.
+func (t *ValidatingTransport) CloseIdleConnections() {
+	type closeIdler interface{ CloseIdleConnections() }
+	if ci, ok := t.Transport.(closeIdler); ok {
+		ci.CloseIdleConnections()
+	}
 }
 
 // fileTokenSource reopens the path on each request so token rotation is observed.
@@ -419,6 +432,7 @@ func (b *HttpClientBuilder) build(
 	transport := &http.Transport{
 		TLSHandshakeTimeout:   b.tlsHandshakeTimeout,
 		ResponseHeaderTimeout: b.responseHeaderTimeout,
+		IdleConnTimeout:       defaultIdleConnTimeout,
 	}
 
 	switch {

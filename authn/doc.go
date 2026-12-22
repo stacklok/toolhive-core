@@ -64,7 +64,8 @@
 //     suppressed by the one-second refresh limit return the same failure.
 //   - Construction fails if discovery or the first JWKS fetch fails. With a
 //     KeyProvider, a failed fetch is not fatal. With ProviderOnly, nothing is
-//     fetched.
+//     fetched. Use ParseKeySet to parse a JWKS document into []PublicKey for a
+//     KeyProvider under the same acceptance rules as fetched JWKS.
 //   - Background JWKS refresh runs every 15 minutes by default, ignoring the
 //     issuer's Cache-Control and Expires headers. Set Config.JWKSRefreshInterval
 //     to a value from 30 seconds to 24 hours, inclusive. Leave it unset with
@@ -109,7 +110,9 @@
 //     DisableLeeway: true to apply the policy right at exp.
 //   - Check scopes. Call Principal.RequireScopes. It checks only the scope
 //     claim, or scp when scope is absent. It does not read roles. A token
-//     with no scopes fails every RequireScopes call that names a scope.
+//     with no scopes fails every RequireScopes call that names a scope. For
+//     scope checks performed outside RequireScopes, build the 403 error with
+//     InsufficientScopeError.
 //   - Choose your own identity claim. Principal.Subject is the sub claim, or
 //     the first matching Config.SubjectFallbackClaims value when sub is absent
 //     (Principal.Claims and Principal.RawClaim are never modified), and
@@ -168,15 +171,19 @@
 // is unique in the set. Two trusts that differ only by a trailing slash in the
 // issuer are both refused. Trust.Tag comes back unchanged in Principal.Trust.
 //
-// A TrustSet cannot change. To change the trusts, build a new set, swap it in
-// with an atomic.Pointer, and call Close on the old set. NewTrustSet returns
-// the set and a []TrustError. The set holds every trust that built. A trust
-// that failed to build for a reason that may pass, such as an issuer that is
-// down, is kept as a placeholder. Its TrustError wraps ErrTrustUnavailable, and
-// its tokens fail with CodeUnavailable and ReasonKeysUnavailable. The set does
-// not retry it; build a new set later. Any other trust that failed to build is
-// not in the set, and its tokens fail with ReasonUnknownIssuer. Pass a token to
-// another verifier only on ReasonUnknownIssuer, never on CodeUnavailable.
+// A TrustSet's trust list and healthy validators do not change. To add, remove
+// or reconfigure trusts, build a new set, swap it in with an atomic.Pointer,
+// and call Close on the old set. NewTrustSet returns the set and a
+// []TrustError. The set holds every trust that built. A trust that failed to
+// build for a reason that may pass, such as an issuer that is down, is kept as
+// a placeholder. Its TrustError wraps ErrTrustUnavailable, and its tokens fail
+// with CodeUnavailable and ReasonKeysUnavailable. By default the set does not
+// retry placeholders; call TrustSet.RetryUnavailable to retry only
+// placeholders without disturbing healthy trusts, pass WithUnavailableRetry to
+// retry a matched placeholder on Verify after a cooldown, or build a new set
+// later. Any other trust that failed to build is not in the set, and its
+// tokens fail with ReasonUnknownIssuer. Pass a token to another verifier only
+// on ReasonUnknownIssuer, never on CodeUnavailable.
 //
 // Set Trust.NotAfter to the time when the data of a trust goes stale. After
 // that time, its tokens fail with CodeUnavailable and ReasonTrustStale.

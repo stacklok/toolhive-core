@@ -21,6 +21,7 @@ import (
 	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
 	"github.com/lestrrat-go/jwx/v4/jwk"
+	"golang.org/x/oauth2"
 
 	"github.com/stacklok/toolhive-core/networking"
 	httpvalidation "github.com/stacklok/toolhive-core/validation/http"
@@ -533,6 +534,13 @@ const (
 	CACertsAppend
 )
 
+// jwksState is the atomically published JWKS cache and URL used by Validate.
+type jwksState struct {
+	cache  *jwkfetch.Cache
+	url    string
+	cancel context.CancelFunc
+}
+
 // Validator verifies inbound JWT bearer tokens against the configured issuer
 // and audience policy and the issuer's JWKS key material.
 //
@@ -550,7 +558,11 @@ type Validator struct {
 	algs []string
 	// httpClient is used for discovery and JWKS fetches. Its Transport is a
 	// limitedTransport, so every response body is capped at maxResponseBody.
-	httpClient *http.Client
+	// ownsHTTPClient is true only when httpClient was built internally (not
+	// supplied via Config.HTTPClient), so failed construction and Close release
+	// its idle connections without affecting caller-owned shared transports.
+	httpClient     *http.Client
+	ownsHTTPClient bool
 
 	// ctx owns the background JWKS refresh goroutines started by the jwx
 	// cache: it is derived from the ctx passed to NewValidator and is
@@ -560,15 +572,28 @@ type Validator struct {
 	// closeOnce makes Close idempotent and safe for concurrent use.
 	closeOnce sync.Once
 
-	// jwksCache refreshes the registered JWKS URL in the background and
-	// serves key sets to Validate. Read by Validate in Step 4.
-	jwksCache *jwkfetch.Cache
-	// jwksWhitelist restricts the URLs the cache's httprc client will fetch to
-	// the resolved JWKS URL (defense-in-depth on top of the https scheme check).
+	// jwks is the atomically published JWKS cache and resolved URL read by
+	// Validate. Populated eagerly during construction or lazily on the first
+	// KeyProvider miss when construction skipped network I/O on a canceled
+	// buildCtx.
+	jwks atomic.Pointer[jwksState]
+	// jwksDeferred is true when a hybrid KeyProvider validator deferred JWKS
+	// setup because its construction buildCtx was already canceled.
+	jwksDeferred atomic.Bool
+	// jwksInitSem is a 1-buffered channel serializing deferred JWKS setup while
+	// honoring caller context cancellation.
+	jwksInitSem chan struct{}
+	// deferredJWKSURL, lastDeferredDisc, and lastDeferredDiscErr are guarded by
+	// jwksInitSem.
+	deferredJWKSURL     string
+	lastDeferredDisc    time.Time
+	lastDeferredDiscErr error
+
+	// jwksCache, jwksWhitelist, and jwksURL hold the construction-time JWKS
+	// objects for internal tests; runtime validation reads v.jwks atomically.
+	jwksCache     *jwkfetch.Cache
 	jwksWhitelist httprc.MapWhitelist
-	// jwksURL is the resolved JWKS endpoint (Config.JWKSURL if set, else the
-	// jwks_uri discovered from the issuer metadata).
-	jwksURL string
+	jwksURL       string
 
 	// refreshMu serializes the unknown-kid recovery refresh so concurrent
 	// unknown-kid validations trigger at most one fetch (H1); lastRefresh is
@@ -714,10 +739,12 @@ func newValidatorInternal(
 	}
 
 	v := &Validator{
-		cfg:        cfg,
-		policy:     newAcceptPolicy(cfg),
-		algs:       slices.Clone(cfg.Algs),
-		httpClient: httpClient,
+		cfg:            cfg,
+		policy:         newAcceptPolicy(cfg),
+		algs:           slices.Clone(cfg.Algs),
+		httpClient:     httpClient,
+		ownsHTTPClient: cfg.HTTPClient == nil && httpClient != nil,
+		jwksInitSem:    make(chan struct{}, 1),
 	}
 	// Deriving the lifetime context before any construction I/O guarantees a
 	// validator that can fail construction never leaks refresh goroutines:
@@ -736,6 +763,9 @@ func newValidatorInternal(
 	// constructionTimeout inside init; that bound must NOT reach NewCache.
 	if err := v.init(v.ctx, buildCtx); err != nil {
 		v.cancel()
+		if v.ownsHTTPClient {
+			v.httpClient.CloseIdleConnections()
+		}
 		return nil, err
 	}
 
@@ -751,7 +781,15 @@ func newValidatorInternal(
 // Validate is also safe: cache operations are bound to the validator lifetime,
 // so they unblock instead of waiting on a controller that has stopped.
 func (v *Validator) Close() {
-	v.closeOnce.Do(v.cancel)
+	v.closeOnce.Do(func() {
+		v.cancel()
+		if st := v.jwks.Load(); st != nil && st.cancel != nil {
+			st.cancel()
+		}
+		if v.ownsHTTPClient {
+			v.httpClient.CloseIdleConnections()
+		}
+	})
 }
 
 // withLifetime derives a context that is canceled when EITHER the request
@@ -1117,20 +1155,21 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	}
 	// Construction I/O also stops when buildCtx is done. Only the lifetime ctx
 	// reaches jwkfetch.NewCache.
-	ioCtx := ctx
-	if buildCtx != nil {
-		var cancel context.CancelFunc
-		ioCtx, cancel = context.WithCancel(ctx)
-		stop := context.AfterFunc(buildCtx, cancel)
-		defer func() {
-			stop()
-			cancel()
-		}()
+	ioCtx, stopIO := constructionIOContext(ctx, buildCtx)
+	defer stopIO()
+
+	// Stop synchronously if construction is already canceled before touching
+	// any transport or starting jwkfetch's background worker. A hybrid
+	// KeyProvider trust still builds cleanly and defers JWKS setup to the first
+	// provider miss so JWKS fallback remains available without startup I/O.
+	if done, err := v.handleCanceledInit(ctx, ioCtx, ""); done {
+		return err
 	}
+
 	// Resolve the JWKS URL first: either the explicit Config.JWKSURL or the
 	// jwks_uri discovered from the issuer's OIDC metadata.
-	v.jwksURL = v.cfg.JWKSURL
-	if v.jwksURL == "" {
+	jwksURL := v.cfg.JWKSURL
+	if jwksURL == "" {
 		// Config.validate guarantees a non-empty Issuer whenever JWKSURL is
 		// empty, so discovery always has a base to resolve from here.
 		//
@@ -1141,7 +1180,7 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 		cancel()
 		switch {
 		case err == nil:
-			v.jwksURL = jwksURI
+			jwksURL = jwksURI
 		case v.cfg.KeyProvider != nil && !errors.Is(err, errDiscoveryNotTransient):
 			// Startup-race tolerance is for TRANSPORT failures: an embedded
 			// issuer's discovery endpoint may not be listening yet, and that is
@@ -1153,100 +1192,36 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 			// token the provider does not offer returns unknown_kid with no
 			// evidence beyond one construction-time log line. So only a
 			// transient failure is swallowed; a rejected document stays fatal.
+			//
+			// If construction was canceled while discovery was in flight (and
+			// the validator lifetime is still live), defer JWKS initialization
+			// to the first provider miss rather than abandoning JWKS fallback.
+			if ioCtx.Err() != nil && ctx.Err() == nil {
+				v.jwksDeferred.Store(true)
+			}
 			return nil
 		default:
 			return err
 		}
 	}
-
-	// The httprc client is restricted to fetching only whitelisted URLs: by
-	// default httprc.NewClient allows ALL URLs (InsecureWhitelist{}), so we pass
-	// a MapWhitelist as defense-in-depth on top of validateHTTPSURI's https
-	// scheme check.
-	v.jwksWhitelist = httprc.NewMapWhitelist()
-	v.jwksWhitelist.Add(v.jwksURL)
-
-	httprcClient := httprc.NewClient(
-		httprc.WithHTTPClient(v.httpClient),
-		httprc.WithWhitelist(v.jwksWhitelist),
-	)
-	// NewCache starts the httprc client (and its refresh goroutines) bound
-	// to ctx; canceling v.ctx via Close stops them. Until a URL is registered
-	// the cache is running but idle.
-	//
-	// WithHTTPClient injects our body-capped, redirect-policed client at
-	// the cache level: jwkfetch.Cache.Register builds its own per-resource
-	// httprc.Resource and falls back to jwkfetch.DefaultHTTPClient() for any
-	// option not supplied here, so this must be passed to NewCache (it is no
-	// longer a Register-level option). WithStrictKeySetParsing(false)
-	// diverges from the jwx default deliberately: strict parsing fails the
-	// ENTIRE key set on the first unusable entry, so an IdP publishing one
-	// sub-2048-bit RSA key alongside good ones makes the whole JWKS
-	// unparseable. With no KeyProvider that is a CONSTRUCTION failure, not a
-	// per-request one — the fetch below is synchronous and fails closed, so
-	// NewValidator returns an error and the resource server does not start,
-	// however good the other keys in the set are. (A set that only degrades
-	// after construction instead surfaces as CodeUnavailable once the cached
-	// copy is no longer served.) Either way it contradicts how this package
-	// treats key material everywhere else: keys are filtered individually
-	// (use, key_ops, declared alg, kty/curve, RSA strength), and one bad key
-	// never disqualifies its siblings.
-	//
-	// The placeholder jwx retains for a weak RSA key passes the key-type
-	// check, but exportKey fails. keyEligible marks it rejectExport, so
-	// it is skipped and a match with no usable key reports ReasonKeyUnsupported.
-	cache, err := jwkfetch.NewCache(ctx, httprcClient,
-		jwkfetch.WithHTTPClient(v.httpClient),
-		jwkfetch.WithParseOptions(jwk.WithStrictKeySetParsing(false)),
-	)
-	if err != nil {
-		return fmt.Errorf("authn: failed to start JWKS cache: %w", err)
+	// If construction expired during discovery, stop before starting jwkfetch's
+	// background worker; a hybrid KeyProvider trust defers JWKS setup so a
+	// later provider miss can still initialize it.
+	if done, err := v.handleCanceledInit(ctx, ioCtx, jwksURL); done {
+		return err
 	}
-	v.jwksCache = cache
 
 	// The first fetch is construction I/O only; bound it so an unresponsive
 	// JWKS endpoint cannot hang NewValidator past constructionTimeout.
 	fetchCtx, cancel := context.WithTimeout(ioCtx, constructionTimeout)
 	defer cancel()
 
-	// Clear any non-200 status left behind by a discovery retry before starting
-	// the JWKS fetch so lastNonOKStatus reflects the JWKS response only.
-	if st := v.lastNonOKStatus(); st != nil {
-		st.Store(0)
-	}
-
-	// WithConstantInterval pins the refresh cadence regardless of the issuer's
-	// Cache-Control/Expires headers. httprc uses WithMinInterval instead on
-	// transport errors, so cap that retry delay at the default cadence.
-	// The HTTP client and strict-parsing policy are set once, uniformly, on
-	// the cache itself via NewCache above (jwkfetch.Register only accepts
-	// per-URL knobs). WithWaitReady(false) is deliberate: httprc's
-	// async Add path retries the first fetch until the context deadline, which
-	// would turn every unreachable-JWKS construction error into a
-	// constructionTimeout wait; the synchronous Refresh below surfaces the
-	// real error immediately instead.
-	if err := v.jwksCache.Register(fetchCtx, v.jwksURL,
-		jwkfetch.WithConstantInterval(v.cfg.JWKSRefreshInterval),
-		jwkfetch.WithMinInterval(min(v.cfg.JWKSRefreshInterval, defaultJWKSRefreshInterval)),
-		jwkfetch.WithWaitReady(false),
-	); err != nil {
-		return fmt.Errorf("authn: failed to register JWKS URL %s: %w", v.jwksURL, err)
-	}
-
-	// Attempt the first fetch regardless of whether a KeyProvider is set; only
-	// whether a FAILURE is fatal differs.
-	refreshErr := v.fetchInitialJWKS(fetchCtx)
-
-	// A successful construction fetch is the first freshness proof, regardless
-	// of whether a KeyProvider is set: staleness() has to reflect it, or
-	// MaxJWKSStaleness's self-correcting refresh (see its docs) never fires and
-	// a validator constructed with a provider starts life reporting an
-	// infinite staleness that only an actual JWKS refresh clears. This must run
-	// BEFORE the KeyProvider early return below.
-	if refreshErr == nil {
-		v.refreshMu.Lock()
-		v.lastSuccess = time.Now()
-		v.refreshMu.Unlock()
+	refreshErr, err := v.startJWKSCache(ctx, fetchCtx, fetchCtx, jwksURL, true)
+	if err != nil {
+		if done, cancelErr := v.handleCanceledInit(ctx, ioCtx, jwksURL); done {
+			return cancelErr
+		}
+		return err
 	}
 
 	// With a KeyProvider the first fetch is attempted but NOT required: an
@@ -1272,24 +1247,239 @@ func (v *Validator) init(ctx, buildCtx context.Context) error {
 	return refreshErr
 }
 
-// fetchInitialJWKS performs the synchronous construction-time JWKS fetch and
-// verifies the key set is readable from the cache.
-func (v *Validator) fetchInitialJWKS(ctx context.Context) error {
-	if err := v.refreshJWKS(ctx); err != nil {
+// handleCanceledInit reports whether construction I/O is already canceled. For
+// a hybrid KeyProvider validator whose lifetime context is still live, it
+// defers JWKS setup to the first provider miss and returns (true, nil).
+func (v *Validator) handleCanceledInit(lifetime, ioCtx context.Context, jwksURL string) (bool, error) {
+	err := ioCtx.Err()
+	if err == nil {
+		return false, nil
+	}
+	if v.cfg.KeyProvider != nil {
+		if lifetime.Err() == nil {
+			if jwksURL != "" {
+				v.deferredJWKSURL = jwksURL
+			}
+			v.jwksDeferred.Store(true)
+		}
+		return true, nil
+	}
+	return true, err
+}
+
+// startJWKSCache starts the jwkfetch cache bound to lifetime, registers
+// jwksURL under regCtx, attempts the initial synchronous fetch under fetchCtx,
+// and publishes the cache atomically for Validate. publishLegacyFields is true
+// only during single-threaded construction so tests inspecting v.jwksCache,
+// v.jwksURL, and v.jwksWhitelist see them without risking post-construction
+// data races.
+func (v *Validator) startJWKSCache(
+	lifetime, regCtx, fetchCtx context.Context, jwksURL string, publishLegacyFields bool,
+) (refreshErr, err error) {
+	// The httprc client is restricted to fetching only whitelisted URLs: by
+	// default httprc.NewClient allows ALL URLs (InsecureWhitelist{}), so we pass
+	// a MapWhitelist as defense-in-depth on top of validateHTTPSURI's https
+	// scheme check.
+	whitelist := httprc.NewMapWhitelist()
+	whitelist.Add(jwksURL)
+
+	httprcClient := httprc.NewClient(
+		httprc.WithHTTPClient(v.httpClient),
+		httprc.WithWhitelist(whitelist),
+	)
+	// NewCache starts the httprc client (and its refresh goroutines) bound
+	// to lifetime; canceling v.ctx via Close stops them. Until a URL is
+	// registered the cache is running but idle.
+	//
+	// WithHTTPClient injects our body-capped, redirect-policed client at
+	// the cache level: jwkfetch.Cache.Register builds its own per-resource
+	// httprc.Resource and falls back to jwkfetch.DefaultHTTPClient() for any
+	// option not supplied here, so this must be passed to NewCache (it is no
+	// longer a Register-level option). WithStrictKeySetParsing(false)
+	// diverges from the jwx default deliberately: strict parsing fails the
+	// ENTIRE key set on the first unusable entry, so an IdP publishing one
+	// sub-2048-bit RSA key alongside good ones makes the whole JWKS
+	// unparseable.
+	cacheCtx, cancelCache := context.WithCancel(lifetime)
+	cache, err := jwkfetch.NewCache(cacheCtx, httprcClient,
+		jwkfetch.WithHTTPClient(v.httpClient),
+		jwkfetch.WithParseOptions(jwk.WithStrictKeySetParsing(false)),
+	)
+	if err != nil {
+		cancelCache()
+		return nil, fmt.Errorf("authn: failed to start JWKS cache: %w", err)
+	}
+
+	// Clear any non-200 status left behind by a discovery retry before starting
+	// the JWKS fetch so lastNonOKStatus reflects the JWKS response only.
+	if st := v.lastNonOKStatus(); st != nil {
+		st.Store(0)
+	}
+
+	// WithConstantInterval pins the refresh cadence regardless of the issuer's
+	// Cache-Control/Expires headers. httprc uses WithMinInterval instead on
+	// transport errors, so cap that retry delay at the default cadence.
+	// WithWaitReady(false) is deliberate: httprc's async Add path retries the
+	// first fetch until the context deadline, which would turn every
+	// unreachable-JWKS construction error into a constructionTimeout wait; the
+	// synchronous Refresh below surfaces the real error immediately instead.
+	if err := cache.Register(regCtx, jwksURL,
+		jwkfetch.WithConstantInterval(v.cfg.JWKSRefreshInterval),
+		jwkfetch.WithMinInterval(min(v.cfg.JWKSRefreshInterval, defaultJWKSRefreshInterval)),
+		jwkfetch.WithWaitReady(false),
+	); err != nil {
+		cancelCache()
+		return nil, fmt.Errorf("authn: failed to register JWKS URL %s: %w", jwksURL, err)
+	}
+
+	state := &jwksState{cache: cache, url: jwksURL, cancel: cancelCache}
+	if publishLegacyFields {
+		v.jwksWhitelist = whitelist
+		v.jwksURL = jwksURL
+		v.jwksCache = cache
+	}
+
+	// Attempt the first fetch regardless of whether a KeyProvider is set; only
+	// whether a FAILURE is fatal differs.
+	refreshErr = v.fetchInitialJWKS(fetchCtx, state)
+
+	// A successful initial fetch is the first freshness proof, regardless of
+	// whether a KeyProvider is set: staleness() has to reflect it, or
+	// MaxJWKSStaleness's self-correcting refresh never fires.
+	if refreshErr == nil {
+		v.refreshMu.Lock()
+		v.lastSuccess = time.Now()
+		v.refreshMu.Unlock()
+	}
+
+	v.jwks.Store(state)
+	return refreshErr, nil
+}
+
+// initDeferredJWKS initializes the JWKS cache on the first KeyProvider miss
+// for a hybrid validator whose construction skipped network I/O on a canceled
+// buildCtx. Shared discovery and cache setup run against a bounded v.ctx so
+// repeated client disconnects cannot abort shared work or bypass refreshFloor,
+// while each caller stops waiting promptly if its own ctx is canceled.
+func (v *Validator) initDeferredJWKS(ctx context.Context) error {
+	if err := acquireSem(ctx, v.jwksInitSem); err != nil {
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+			err: fmt.Errorf("deferred JWKS initialization canceled: %w", err)}
+	}
+
+	if v.jwks.Load() != nil || !v.jwksDeferred.Load() {
+		<-v.jwksInitSem
+		return nil
+	}
+	if v.closed() {
+		<-v.jwksInitSem
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+			err: errors.New("validator is closed")}
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-v.jwksInitSem }()
+		done <- v.runDeferredJWKSInit()
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+			err: fmt.Errorf("deferred JWKS initialization canceled: %w", ctx.Err())}
+	}
+}
+
+// runDeferredJWKSInit performs one serialized deferred JWKS setup against
+// v.ctx. Caller holds v.jwksInitSem.
+func (v *Validator) runDeferredJWKSInit() error {
+	jwksURL, err := v.resolveDeferredJWKSURL()
+	if err != nil {
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable, err: err}
+	}
+
+	initCtx, cancel := context.WithTimeout(v.ctx, constructionTimeout)
+	defer cancel()
+
+	refreshErr, regErr := v.startJWKSCache(v.ctx, initCtx, initCtx, jwksURL, false)
+	if regErr != nil {
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable, err: regErr}
+	}
+	v.jwksDeferred.Store(false)
+	if refreshErr != nil {
+		// The cache is registered and published for background refresh and
+		// future requests; return CodeUnavailable now so a failing fetch does
+		// not fall into jwksFresh and trigger another synchronous refresh.
+		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable, err: refreshErr}
+	}
+	return nil
+}
+
+// resolveDeferredJWKSURL returns the configured/cached JWKS URL or performs
+// rate-limited OIDC discovery against v.ctx for a deferred hybrid validator.
+// Caller holds v.jwksInitSem.
+func (v *Validator) resolveDeferredJWKSURL() (string, error) {
+	if v.deferredJWKSURL != "" {
+		return v.deferredJWKSURL, nil
+	}
+	if v.cfg.JWKSURL != "" {
+		v.deferredJWKSURL = v.cfg.JWKSURL
+		return v.deferredJWKSURL, nil
+	}
+	if !v.lastDeferredDisc.IsZero() && time.Since(v.lastDeferredDisc) < refreshFloor {
+		return "", v.lastDeferredDiscErr
+	}
+	discCtx, cancel := context.WithTimeout(v.ctx, constructionTimeout)
+	jwksURL, err := v.discoverWithRetry(discCtx, v.cfg.Issuer)
+	cancel()
+	if err != nil {
+		v.lastDeferredDisc = time.Now()
+		v.lastDeferredDiscErr = err
+		return "", err
+	}
+	v.deferredJWKSURL = jwksURL
+	return jwksURL, nil
+}
+
+// constructionIOContext derives a context from lifetime that is also canceled
+// when buildCtx is done. If buildCtx is already done, the derived context is
+// canceled synchronously so pre-canceled construction never races AfterFunc.
+func constructionIOContext(lifetime, buildCtx context.Context) (context.Context, func()) {
+	if buildCtx == nil {
+		return lifetime, func() {}
+	}
+	ioCtx, cancel := context.WithCancel(lifetime)
+	if buildCtx.Err() != nil {
+		cancel()
+		return ioCtx, cancel
+	}
+	stop := context.AfterFunc(buildCtx, cancel)
+	return ioCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// fetchInitialJWKS performs the synchronous initial JWKS fetch and verifies
+// the key set is readable from the cache.
+func (v *Validator) fetchInitialJWKS(ctx context.Context, st *jwksState) error {
+	if err := v.refreshJWKSState(ctx, st); err != nil {
 		// httprc reports non-200 responses with ErrUnexpectedStatusCode and
 		// puts the code in the message text only; attach the observed status
 		// so isTransientBuild applies the same rule as discovery.
 		if errors.Is(err, httprc.ErrUnexpectedStatusCode()) {
-			if st := v.lastNonOKStatus(); st != nil {
-				if code := int(st.Load()); code != 0 {
+			if status := v.lastNonOKStatus(); status != nil {
+				if code := int(status.Load()); code != 0 {
 					err = &httpStatusError{code: code, err: err}
 				}
 			}
 		}
-		return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", v.jwksURL, err)
+		return fmt.Errorf("authn: failed to fetch JWKS from %s: %w", st.url, err)
 	}
-	if _, err := v.lookupJWKS(ctx); err != nil {
-		return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", v.jwksURL, err)
+	if _, err := v.lookupJWKSState(ctx, st); err != nil {
+		return fmt.Errorf("authn: JWKS from %s unavailable after fetch: %w", st.url, err)
 	}
 	return nil
 }
@@ -1445,6 +1635,28 @@ func (t limitedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 	}
 	return resp, nil
+}
+
+// CloseIdleConnections forwards idle-connection cleanup through the wrapped
+// transport chain (including *oauth2.Transport) when the underlying transport
+// supports it.
+func (t limitedTransport) CloseIdleConnections() {
+	closeIdleRoundTripper(t.base)
+}
+
+func closeIdleRoundTripper(rt http.RoundTripper) {
+	type closeIdler interface{ CloseIdleConnections() }
+	for rt != nil {
+		if ci, ok := rt.(closeIdler); ok {
+			ci.CloseIdleConnections()
+			return
+		}
+		if ot, ok := rt.(*oauth2.Transport); ok {
+			rt = ot.Base
+			continue
+		}
+		return
+	}
 }
 
 // limitedBody is a response body that fails the read with a terminal error once
