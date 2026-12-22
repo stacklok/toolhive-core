@@ -3,7 +3,8 @@
   "extends": [
     "config:recommended",
     "helpers:pinGitHubActionDigests",
-    ":semanticCommitsDisabled"
+    ":semanticCommitsDisabled",
+    "github>stacklok/.github//renovate/automerge"
   ],
   "labels": ["dependencies"],
   "postUpdateOptions": ["gomodTidy"],
@@ -28,6 +29,12 @@
       "matchPackageNames": ["go.yaml.in/yaml/v3"],
       "matchUpdateTypes": ["major"],
       "enabled": false
+    },
+    {
+      "description": "Our own modules skip the release age of the automerge preset, so fixes reach this repo right away",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/stacklok/**"],
+      "minimumReleaseAge": null
     }
   ]
 }
