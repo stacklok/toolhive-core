@@ -165,15 +165,18 @@ func WithProviderOnly() SetOption {
 // At most one rebuild runs at a time per placeholder: concurrent Verify calls
 // for the same placeholder fail fast with CodeUnavailable rather than queuing
 // behind the rebuild. The rebuild runs against the TrustSet's lifetime context
-// so an early client disconnect cannot abort it or exhaust the cooldown, while
-// the triggering Verify stops waiting if its own ctx is canceled. If the
-// rebuild succeeds, the validator is installed without disturbing healthy
-// trusts and Verify validates the token with it. If the rebuild fails, the
-// entry remains a placeholder and its cooldown resets.
+// bounded by a 30s construction timeout so an early client disconnect cannot
+// abort it or exhaust the cooldown, while the triggering Verify waits for the
+// rebuild or until its own ctx is canceled. If the rebuild succeeds, the
+// validator is installed without disturbing healthy trusts and Verify validates
+// the token with it. If the rebuild fails, the entry remains a placeholder and
+// its cooldown resets.
 //
 // Because routing uses the unverified `iss` claim before signature
 // verification, choose a cooldown long enough to bound upstream discovery and
-// JWKS requests under untrusted traffic.
+// JWKS requests under untrusted traffic, and pass a ctx with a request deadline
+// to Verify so a hung issuer cannot hold the triggering request for the full
+// 30s construction timeout.
 func WithUnavailableRetry(cooldown time.Duration) SetOption {
 	return func(c *setConfig) {
 		if cooldown > 0 {
@@ -619,7 +622,7 @@ func (s *TrustSet) retryPlaceholder(ctx context.Context, e *trustEntry) error {
 
 	v, err := newValidator(s.lifetime, ctx, e.cfg, false)
 	if err != nil {
-		if s.retryCooldown > 0 {
+		if s.retryCooldown > 0 && ctx.Err() == nil {
 			e.lastAttempt = s.clock()
 		}
 		if isTransientBuild(err) {

@@ -80,50 +80,57 @@ func providerCandidates(keys []PublicKey, kid, alg string) ([]crypto.PublicKey, 
 }
 
 // selectProviderCandidates filters by kid and algorithm, stopping at limit
-// eligible keys. With no kid it considers all keys, as on the JWKS path.
+// eligible keys. With no kid it considers all keys, as on the JWKS path. When
+// kid is non-empty and exactKID is false, exact kid matches are collected ahead
+// of empty-KeyID wildcard keys so leading kid-less keys cannot push an exact
+// match past limit.
 func selectProviderCandidates(keys []PublicKey, kid, alg string, limit int, exactKID bool) ([]crypto.PublicKey, keyRejection) {
 	var out []crypto.PublicKey
 	// why mirrors candidateKeys: the cause for a key that matched the kid filter
 	// but was then found ineligible, so an empty set stays diagnosable.
 	why := rejectNone
-	for _, pk := range keys {
-		if !providerKeyMatchesKID(pk.KeyID, kid, exactKID) {
-			continue
-		}
-		if pk.Alg != "" && pk.Alg != alg {
-			if why == rejectNone {
-				why = rejectDeclaredAlg
+
+	collect := func(match func(string) bool) {
+		for _, pk := range keys {
+			if len(out) == limit {
+				return
 			}
-			continue
-		}
-		if r := providerKeyTypeMatchesAlg(pk.Key, alg); r != rejectNone {
-			if why == rejectNone {
-				why = r
+			if !match(pk.KeyID) {
+				continue
 			}
-			continue
-		}
-		out = append(out, pk.Key)
-		if len(out) == limit {
-			break
+			if r := providerKeyRejection(pk, alg); r != rejectNone {
+				if why == rejectNone {
+					why = r
+				}
+				continue
+			}
+			out = append(out, pk.Key)
 		}
 	}
+
+	switch {
+	case kid == "":
+		collect(func(string) bool { return true })
+	case exactKID:
+		collect(func(keyID string) bool { return keyID == kid })
+	default:
+		collect(func(keyID string) bool { return keyID == kid })
+		if len(out) < limit {
+			collect(func(keyID string) bool { return keyID == "" })
+		}
+	}
+
 	if len(out) > 0 {
 		return out, rejectNone
 	}
 	return out, why
 }
 
-// providerKeyMatchesKID reports whether a provider key carrying keyID matches
-// a token carrying tokenKID. An empty tokenKID matches every key; with
-// exactKID unset, an empty keyID also matches any tokenKID.
-func providerKeyMatchesKID(keyID, tokenKID string, exactKID bool) bool {
-	if tokenKID == "" {
-		return true
+func providerKeyRejection(pk PublicKey, alg string) keyRejection {
+	if pk.Alg != "" && pk.Alg != alg {
+		return rejectDeclaredAlg
 	}
-	if keyID == tokenKID {
-		return true
-	}
-	return !exactKID && keyID == ""
+	return providerKeyTypeMatchesAlg(pk.Key, alg)
 }
 
 // providerKeyTypeMatchesAlg checks the Go key's type, curve and strength. The

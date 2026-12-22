@@ -724,7 +724,22 @@ func (v *Validator) jwksKeySet(ctx context.Context, kid, alg string) (any, error
 
 	set, keys, err := v.lookupCandidates(ctx, kid, alg, "")
 	if err != nil {
-		return nil, err
+		// If the cache was registered while the JWKS endpoint was unavailable
+		// (hybrid KeyProvider startup or deferred JWKS init), lookup fails
+		// until a fetch succeeds. Trigger a refreshFloor-gated refresh instead
+		// of waiting for the background refresh interval.
+		var authErr *Error
+		if ctx.Err() == nil && !v.closed() &&
+			errors.As(err, &authErr) && authErr.Reason == ReasonKeysUnavailable {
+			if _, refreshErr := v.refreshOnce(); refreshErr != nil {
+				return nil, &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable,
+					err: fmt.Errorf("JWKS refresh for %s failed: %w", v.activeJWKSURL(), refreshErr)}
+			}
+			set, keys, err = v.lookupCandidates(ctx, kid, alg, " after refresh")
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	if len(keys) > 0 || kid == "" {
 		return verificationKeySet(keys), nil

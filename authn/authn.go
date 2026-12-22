@@ -1345,12 +1345,18 @@ func (v *Validator) startJWKSCache(
 
 	// A successful initial fetch is the first freshness proof, regardless of
 	// whether a KeyProvider is set: staleness() has to reflect it, or
-	// MaxJWKSStaleness's self-correcting refresh never fires.
+	// MaxJWKSStaleness's self-correcting refresh never fires. When the initial
+	// fetch fails on a hybrid validator, stamp lastRefresh/lastRefreshErr so
+	// subsequent misses respect refreshFloor before retrying.
+	v.refreshMu.Lock()
+	now := time.Now()
 	if refreshErr == nil {
-		v.refreshMu.Lock()
-		v.lastSuccess = time.Now()
-		v.refreshMu.Unlock()
+		v.lastSuccess = now
+	} else {
+		v.lastRefresh = now
+		v.lastRefreshErr = refreshErr
 	}
+	v.refreshMu.Unlock()
 
 	v.jwks.Store(state)
 	return refreshErr, nil
@@ -1409,9 +1415,10 @@ func (v *Validator) runDeferredJWKSInit() error {
 	}
 	v.jwksDeferred.Store(false)
 	if refreshErr != nil {
-		// The cache is registered and published for background refresh and
-		// future requests; return CodeUnavailable now so a failing fetch does
-		// not fall into jwksFresh and trigger another synchronous refresh.
+		// The cache is registered and published with lastRefresh stamped by
+		// startJWKSCache; return CodeUnavailable now so the failing init does
+		// not immediately retry, while later misses recover via refreshOnce
+		// once refreshFloor elapses.
 		return &Error{Code: CodeUnavailable, Reason: ReasonKeysUnavailable, err: refreshErr}
 	}
 	return nil
