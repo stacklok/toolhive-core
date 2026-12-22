@@ -396,6 +396,27 @@ func TestProviderCandidatesBounded(t *testing.T) {
 	assert.Len(t, got, maxKeyCandidates)
 }
 
+// TestProviderCandidatesExactKIDPreferredOverWildcards asserts that exact kid
+// matches are collected ahead of empty-KeyID wildcard keys so leading kid-less
+// keys cannot push an exact match past maxKeyCandidates.
+func TestProviderCandidatesExactKIDPreferredOverWildcards(t *testing.T) {
+	t.Parallel()
+
+	wildcardPub := mintRSA(t, "").priv.Public()
+	exactKey := mintRSA(t, "exact-1")
+
+	keys := make([]PublicKey, 0, maxKeyCandidates+1)
+	for range maxKeyCandidates {
+		keys = append(keys, PublicKey{Key: wildcardPub})
+	}
+	keys = append(keys, PublicKey{KeyID: "exact-1", Key: exactKey.priv.Public()})
+
+	got, why := providerCandidates(keys, "exact-1", testAlgRS256)
+	assert.Equal(t, rejectNone, why)
+	require.Len(t, got, maxKeyCandidates)
+	assert.True(t, exactKey.priv.PublicKey.Equal(got[0]), "exact kid match must be selected ahead of wildcards")
+}
+
 // TestDiscoveryRetriesTransientFailure covers D5: discovery must retry a
 // transient failure. The server fails the first attempt and succeeds on the
 // second, so construction succeeds only if a retry happened.

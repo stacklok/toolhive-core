@@ -31,10 +31,11 @@ import (
 // key-selection differences remain relative to fetched JWKS because ParseKeySet
 // returns a filtered [KeyProvider] slice rather than the raw JWK Set:
 //
-//   - [KeyProvider] selection treats an empty KeyID as a wildcard matching any
-//     token by default (unless [Config.UnknownKIDFallback] is set, which tries
-//     exact kid matches first), whereas fetched JWKS requires an exact kid
-//     match whenever a token carries a non-empty kid.
+//   - [KeyProvider] selection tries exact kid matches first and then treats an
+//     empty KeyID as a wildcard matching any token by default (unless
+//     [Config.UnknownKIDFallback] is set, which restricts the primary pass to
+//     exact kid matches), whereas fetched JWKS requires an exact kid match
+//     whenever a token carries a non-empty kid.
 //   - Because ineligible keys are omitted from the returned slice, a token
 //     carrying a kid that belonged exclusively to a discarded key is treated as
 //     an unknown kid rather than [ReasonKeyUnsupported]; with

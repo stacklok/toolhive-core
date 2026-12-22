@@ -1564,6 +1564,64 @@ func TestTrustSetPreCanceledHybridRecoversJWKSFallbackOnProviderMiss(t *testing.
 		}
 		assert.Equal(t, int32(1), discHits.Load(), "failed discovery after disconnect must enforce refreshFloor")
 	})
+
+	t.Run("deferred JWKS 503 recovers after refreshFloor without MaxJWKSStaleness", func(t *testing.T) {
+		t.Parallel()
+
+		provKey := mintRSA(t, "prov-503-1")
+		jwksOnly := mintRSA(t, "jwks-503-only")
+		js := newJWKSServer(t, jwksOnly.jwk)
+
+		var down atomic.Bool
+		var hits atomic.Int32
+		down.Store(true)
+		js.setOverride(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			if down.Load() {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(marshalJWKS(t, jwksOnly.jwk))
+		})
+
+		cfg := testDiscoveryConfig(js.srv.URL)
+		cfg.JWKSURL = js.srv.URL
+		cfg.JWKSRefreshInterval = 15 * time.Minute
+		cfg.KeyProvider = staticKeyProvider{{KeyID: "prov-503-1", Key: provKey.priv.Public()}}
+		tr := Trust{ID: "hybrid-503", Config: cfg}
+
+		preCanceled, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		s, errs := NewTrustSet(preCanceled, []Trust{tr})
+		t.Cleanup(s.Close)
+		require.Empty(t, errs)
+
+		token := jwksOnly.mint(t, js.srv.URL)
+
+		// First miss runs deferred init, hits 503, and stamps lastRefresh.
+		_, err := s.Verify(context.Background(), token)
+		requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+		hitsAfterInit := hits.Load()
+		assert.Positive(t, hitsAfterInit)
+
+		// Subsequent misses within refreshFloor must be throttled without
+		// hitting the JWKS endpoint again.
+		for range 3 {
+			_, err = s.Verify(context.Background(), token)
+			requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+		}
+		assert.Equal(t, hitsAfterInit, hits.Load(), "misses inside refreshFloor must not refetch")
+
+		// Bring JWKS up: once refreshFloor elapses, Verify recovers without
+		// waiting for the 15-minute background refresh interval.
+		down.Store(false)
+		require.Eventually(t, func() bool {
+			p, verifyErr := s.Verify(context.Background(), token)
+			return verifyErr == nil && p.Verification.KeySource == KeySourceJWKS
+		}, 5*time.Second, 50*time.Millisecond)
+	})
 }
 
 func TestTrustSetWithUnavailableRetryIndependentCooldownTimestamps(t *testing.T) {
@@ -1625,4 +1683,125 @@ func TestTrustSetWithUnavailableRetryIndependentCooldownTimestamps(t *testing.T)
 	p, err := s.Verify(context.Background(), fastKey.mint(t, fastSrv.URL))
 	require.NoError(t, err)
 	assert.Equal(t, "fast", p.Trust.ID)
+}
+
+func TestTrustSetRetryUnavailableCooldownInteraction(t *testing.T) {
+	t.Parallel()
+
+	t.Run("canceled RetryUnavailable does not poison automatic retry cooldown", func(t *testing.T) {
+		t.Parallel()
+
+		const cooldown = 5 * time.Minute
+		key := mintRSA(t, "cancel-cd-1")
+		jwksBytes := marshalJWKS(t, key.jwk)
+
+		var mode atomic.Int32 // 0 = 503, 1 = block until canceled, 2 = healthy
+		started := make(chan struct{})
+		var startOnce sync.Once
+
+		srv := discoveryServer(t, func(srvURL string) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				switch mode.Load() {
+				case 0:
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				case 1:
+					startOnce.Do(func() { close(started) })
+					<-r.Context().Done()
+					return
+				}
+				if r.URL.Path == oidcDiscoveryPath {
+					serveDiscovery(srvURL, srvURL+"/jwks.json", nil)(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(jwksBytes)
+			}
+		})
+
+		now := time.Now()
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		s, errs := NewTrustSet(context.Background(), []Trust{discoveryTrust("cancel-cd", srv)},
+			WithClock(clock), WithUnavailableRetry(cooldown))
+		t.Cleanup(s.Close)
+		require.Len(t, errs, 1)
+		assert.ErrorIs(t, &errs[0], ErrTrustUnavailable)
+
+		// Advance past the initial cooldown, then cancel RetryUnavailable mid-discovery.
+		clockMu.Lock()
+		now = now.Add(cooldown + time.Second)
+		clockMu.Unlock()
+		mode.Store(1)
+
+		retryCtx, cancelRetry := context.WithCancel(context.Background())
+		retryDone := make(chan []TrustError, 1)
+		go func() {
+			retryDone <- s.RetryUnavailable(retryCtx)
+		}()
+
+		<-started
+		cancelRetry()
+		retryErrs := <-retryDone
+		require.Len(t, retryErrs, 1)
+		assert.ErrorIs(t, &retryErrs[0], ErrTrustUnavailable)
+		assert.ErrorIs(t, &retryErrs[0], context.Canceled)
+
+		// Bring the issuer up without advancing the clock: automatic retry on
+		// Verify must recover immediately because the canceled retry did not
+		// reset lastAttempt.
+		mode.Store(2)
+		p, err := s.Verify(context.Background(), key.mint(t, srv.URL))
+		require.NoError(t, err)
+		assert.Equal(t, "cancel-cd", p.Trust.ID)
+	})
+
+	t.Run("failed RetryUnavailable resets automatic retry cooldown", func(t *testing.T) {
+		t.Parallel()
+
+		const cooldown = 5 * time.Minute
+		key := mintRSA(t, "fail-cd-1")
+		srv, down, _ := switchableDiscoveryServer(t, key)
+
+		now := time.Now()
+		var clockMu sync.Mutex
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		s, errs := NewTrustSet(context.Background(), []Trust{discoveryTrust("fail-cd", srv)},
+			WithClock(clock), WithUnavailableRetry(cooldown))
+		t.Cleanup(s.Close)
+		require.Len(t, errs, 1)
+
+		// Advance past the initial cooldown and let RetryUnavailable fail with 503.
+		clockMu.Lock()
+		now = now.Add(cooldown + time.Second)
+		clockMu.Unlock()
+
+		retryErrs := s.RetryUnavailable(context.Background())
+		require.Len(t, retryErrs, 1)
+		assert.ErrorIs(t, &retryErrs[0], ErrTrustUnavailable)
+
+		// Bring issuer up: Verify must remain on cooldown until another cooldown elapses.
+		down.Store(false)
+		token := key.mint(t, srv.URL)
+		_, err := s.Verify(context.Background(), token)
+		requireAuthnError(t, err, CodeUnavailable, ReasonKeysUnavailable)
+
+		clockMu.Lock()
+		now = now.Add(cooldown + time.Second)
+		clockMu.Unlock()
+
+		p, err := s.Verify(context.Background(), token)
+		require.NoError(t, err)
+		assert.Equal(t, "fail-cd", p.Trust.ID)
+	})
 }

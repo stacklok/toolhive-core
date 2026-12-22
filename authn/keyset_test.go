@@ -282,26 +282,37 @@ func TestParseKeySetDocumentErrors(t *testing.T) {
 	bareJWK, err := json.Marshal(good.jwk)
 	require.NoError(t, err)
 
-	oversized := bytes.Repeat([]byte(" "), maxResponseBody+1)
+	validJWKS := marshalJWKS(t, good.jwk)
+	exactLimit := append(append([]byte(nil), validJWKS...), bytes.Repeat([]byte(" "), maxResponseBody-len(validJWKS))...)
+	oversized := append(append([]byte(nil), validJWKS...), bytes.Repeat([]byte(" "), maxResponseBody-len(validJWKS)+1)...)
+
+	t.Run("exact max size succeeds", func(t *testing.T) {
+		t.Parallel()
+		got, err := ParseKeySet(exactLimit)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		assert.Equal(t, "good", got[0].KeyID)
+	})
 
 	tests := []struct {
-		name string
-		doc  []byte
+		name        string
+		doc         []byte
+		errContains string
 	}{
-		{"nil input", nil},
-		{"empty input", []byte{}},
-		{"invalid JSON", []byte("{not json")},
-		{"JSON null", []byte("null")},
-		{"JSON array", []byte("[]")},
-		{"JSON string", []byte(`"hello"`)},
-		{"empty object missing keys", []byte("{}")},
-		{"bare single JWK without keys envelope", bareJWK},
-		{"keys is null", []byte(`{"keys":null}`)},
-		{"keys is object", []byte(`{"keys":{}}`)},
-		{"keys is string", []byte(`{"keys":"none"}`)},
-		{"empty keys array", []byte(emptyJWKS)},
-		{"trailing garbage", []byte(`{"keys":[]} trailing`)},
-		{"exceeds max size", oversized},
+		{"nil input", nil, ""},
+		{"empty input", []byte{}, ""},
+		{"invalid JSON", []byte("{not json"), ""},
+		{"JSON null", []byte("null"), ""},
+		{"JSON array", []byte("[]"), ""},
+		{"JSON string", []byte(`"hello"`), ""},
+		{"empty object missing keys", []byte("{}"), ""},
+		{"bare single JWK without keys envelope", bareJWK, ""},
+		{"keys is null", []byte(`{"keys":null}`), ""},
+		{"keys is object", []byte(`{"keys":{}}`), ""},
+		{"keys is string", []byte(`{"keys":"none"}`), ""},
+		{"empty keys array", []byte(emptyJWKS), ""},
+		{"trailing garbage", []byte(`{"keys":[]} trailing`), ""},
+		{"exceeds max size", oversized, "exceeds"},
 	}
 
 	for _, tt := range tests {
@@ -310,6 +321,9 @@ func TestParseKeySetDocumentErrors(t *testing.T) {
 
 			got, err := ParseKeySet(tt.doc)
 			require.Error(t, err)
+			if tt.errContains != "" {
+				assert.Contains(t, err.Error(), tt.errContains)
+			}
 			assert.Nil(t, got)
 			var authnErr *Error
 			assert.NotErrorAs(t, err, &authnErr)
@@ -411,4 +425,36 @@ func TestParseKeySetUnknownKIDFallbackAfterIneligibleKeyDropped(t *testing.T) {
 		assert.Equal(t, testSubject, p.Subject)
 		assert.Equal(t, KeySourceProvider, p.Verification.KeySource)
 	})
+}
+
+func TestParseKeySetExactKIDNotEvictedByLeadingWildcards(t *testing.T) {
+	t.Parallel()
+
+	// Build a JWKS with maxKeyCandidates (8) kid-less RSA keys followed by the
+	// exact kid match. Provider selection must prioritize the exact kid match
+	// ahead of empty-KeyID wildcards so the token still verifies.
+	jwks := make([]any, 0, maxKeyCandidates+1)
+	for range maxKeyCandidates {
+		k := mintRSA(t, "")
+		require.NoError(t, k.jwk.Remove(jwk.KeyIDKey))
+		jwks = append(jwks, k.jwk)
+	}
+	target := mintRSA(t, "exact-target")
+	jwks = append(jwks, target.jwk)
+
+	keys, err := ParseKeySet(marshalJWKS(t, jwks...))
+	require.NoError(t, err)
+	require.Len(t, keys, maxKeyCandidates+1)
+
+	cfg := validConfig()
+	cfg.ProviderOnly = true
+	cfg.KeyProvider = staticKeyProvider(keys)
+	v, err := NewValidator(context.Background(), cfg)
+	require.NoError(t, err)
+	t.Cleanup(v.Close)
+
+	p, err := v.Validate(context.Background(), target.mint(t, cfg.Issuer))
+	require.NoError(t, err)
+	assert.Equal(t, testSubject, p.Subject)
+	assert.Equal(t, KeySourceProvider, p.Verification.KeySource)
 }
