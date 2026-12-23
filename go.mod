@@ -12,7 +12,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.16
 	github.com/aws/aws-sdk-go-v2/feature/rds/auth v1.7.20
 	github.com/cyberphone/json-canonicalization v0.0.0-20261011152517-32a48195b9b2
-	github.com/go-openapi/runtime v0.35.0
+	github.com/go-openapi/runtime v0.35.1
 	github.com/go-openapi/swag/conv v0.31.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/certificate-transparency-go v1.5.0
@@ -101,9 +101,9 @@ require (
 	github.com/go-openapi/jsonpointer v1.0.4 // indirect
 	github.com/go-openapi/jsonreference v1.0.4 // indirect
 	github.com/go-openapi/loads v0.27.0 // indirect
-	github.com/go-openapi/runtime/server-middleware v0.35.0 // indirect
+	github.com/go-openapi/runtime/server-middleware v0.35.1 // indirect
 	github.com/go-openapi/spec v1.0.4 // indirect
-	github.com/go-openapi/strfmt v0.28.1 // indirect
+	github.com/go-openapi/strfmt v0.28.2 // indirect
 	github.com/go-openapi/swag/fileutils v0.31.0 // indirect
 	github.com/go-openapi/swag/jsonutils v0.31.0 // indirect
 	github.com/go-openapi/swag/loading v0.31.0 // indirect
