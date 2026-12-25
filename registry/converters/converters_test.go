@@ -256,6 +256,145 @@ func TestServerJSONToImageMetadata_WithEnvVars(t *testing.T) {
 	assert.Equal(t, "false", imageMetadata.EnvVars[1].Default)
 }
 
+func TestServerJSONToImageMetadata_PackageArguments(t *testing.T) {
+	t.Parallel()
+
+	named := func(name, value, defaultValue string) model.Argument {
+		return model.Argument{
+			Type: model.ArgumentTypeNamed,
+			Name: name,
+			InputWithVariables: model.InputWithVariables{
+				Input: model.Input{Value: value, Default: defaultValue},
+			},
+		}
+	}
+	boolean := func(name, value, defaultValue string) model.Argument {
+		arg := named(name, value, defaultValue)
+		arg.Format = model.FormatBoolean
+		return arg
+	}
+	positional := func(value, defaultValue string) model.Argument {
+		return model.Argument{
+			Type: model.ArgumentTypePositional,
+			InputWithVariables: model.InputWithVariables{
+				Input: model.Input{Value: value, Default: defaultValue},
+			},
+		}
+	}
+
+	tests := []struct {
+		name string
+		args []model.Argument
+		want []string
+	}{
+		{
+			name: "defaults are used when no value is set",
+			args: []model.Argument{named("--port", "", "8080"), positional("", "/data"), named("--mode", "ro", "")},
+			want: []string{"--port", "8080", "/data", "--mode", "ro"},
+		},
+		{
+			name: "value takes precedence over default",
+			args: []model.Argument{named("--port", "9090", "8080"), positional("/srv", "/data")},
+			want: []string{"--port", "9090", "/srv"},
+		},
+		{
+			name: "flag without value or default is kept as is",
+			args: []model.Argument{named("--verbose", "", "")},
+			want: []string{"--verbose"},
+		},
+		{
+			name: "boolean flag with default false is omitted",
+			args: []model.Argument{positional("mcp", ""), boolean("--allow-write", "", "false")},
+			want: []string{"mcp"},
+		},
+		{
+			name: "boolean flag with default true or no default has no separate value",
+			args: []model.Argument{boolean("--headless", "", envValueTrue), boolean("--dev", "", "")},
+			want: []string{"--headless", "--dev"},
+		},
+		{
+			name: "boolean flag with explicit value is unchanged",
+			args: []model.Argument{boolean("--color", "false", envValueTrue)},
+			want: []string{"--color", "false"},
+		},
+		{
+			name: "positional without value or default is skipped",
+			args: []model.Argument{positional("", "")},
+			want: nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			serverJSON := createTestServerJSON()
+			serverJSON.Packages[0].PackageArguments = tt.args
+
+			imageMetadata, err := ServerJSONToImageMetadata(serverJSON)
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, imageMetadata.Args)
+		})
+	}
+}
+
+func TestServerJSONToImageMetadata_EnvVarValue(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		input model.InputWithVariables
+		want  string
+	}{
+		{
+			name:  "fixed value",
+			input: model.InputWithVariables{Input: model.Input{Value: model.TransportTypeStdio}},
+			want:  model.TransportTypeStdio,
+		},
+		{
+			name:  "value takes precedence over default",
+			input: model.InputWithVariables{Input: model.Input{Value: model.TransportTypeStdio, Default: model.TransportTypeStreamableHTTP}},
+			want:  model.TransportTypeStdio,
+		},
+		{
+			name:  "default without value",
+			input: model.InputWithVariables{Input: model.Input{Default: model.TransportTypeStreamableHTTP}},
+			want:  model.TransportTypeStreamableHTTP,
+		},
+		{
+			name: "templated value is not used as default",
+			input: model.InputWithVariables{
+				Input:     model.Input{Value: "Bearer {token}"},
+				Variables: map[string]model.Input{valueToken: {IsRequired: true, IsSecret: true}},
+			},
+			want: "",
+		},
+		{
+			name:  "neither value nor default",
+			input: model.InputWithVariables{},
+			want:  "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			serverJSON := createTestServerJSON()
+			serverJSON.Packages[0].EnvironmentVariables = []model.KeyValueInput{
+				{Name: "MCP_TRANSPORT", InputWithVariables: tt.input},
+			}
+
+			imageMetadata, err := ServerJSONToImageMetadata(serverJSON)
+
+			require.NoError(t, err)
+			require.Len(t, imageMetadata.EnvVars, 1)
+			assert.Equal(t, tt.want, imageMetadata.EnvVars[0].Default)
+		})
+	}
+}
+
 func TestServerJSONToImageMetadata_WithTargetPort(t *testing.T) {
 	t.Parallel()
 
