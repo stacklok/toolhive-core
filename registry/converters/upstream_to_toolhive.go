@@ -115,12 +115,17 @@ func convertEnvironmentVariables(envVars []model.KeyValueInput) []*registry.EnvV
 
 	result := make([]*registry.EnvVar, 0, len(envVars))
 	for _, envVar := range envVars {
+		defaultValue := envVar.Default
+		// A value with variables is a template that still needs user input, so it is not usable as is.
+		if envVar.Value != "" && len(envVar.Variables) == 0 {
+			defaultValue = envVar.Value
+		}
 		result = append(result, &registry.EnvVar{
 			Name:        envVar.Name,
 			Description: envVar.Description,
 			Required:    envVar.IsRequired,
 			Secret:      envVar.IsSecret,
-			Default:     envVar.Default,
+			Default:     defaultValue,
 		})
 	}
 	return result
@@ -371,13 +376,23 @@ func remarshalToType[T any](data interface{}) T {
 func flattenPackageArguments(args []model.Argument) []string {
 	var result []string
 	for _, arg := range args {
+		// A boolean flag takes no separate value: its default only decides whether the flag is present
+		if arg.Type == model.ArgumentTypeNamed && arg.Format == model.FormatBoolean && arg.Value == "" {
+			if arg.Default != "false" {
+				result = append(result, arg.Name)
+			}
+			continue
+		}
 		// Add the argument name/flag if present
 		if arg.Name != "" {
 			result = append(result, arg.Name)
 		}
-		// Add the value if present (for named args with values or positional args)
+		// Add the value if present (for named args with values or positional args),
+		// falling back to the default when no value is set
 		if arg.Value != "" {
 			result = append(result, arg.Value)
+		} else if arg.Default != "" {
+			result = append(result, arg.Default)
 		}
 	}
 	return result
