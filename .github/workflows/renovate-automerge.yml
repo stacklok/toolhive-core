@@ -56,7 +56,7 @@ jobs:
           permission-pull-requests: write
 
       - name: Take the next step
-        uses: stacklok/.github/renovate/approve@61bf1f1a648c1d30ebd5351261819eccd487b6a7 # main
+        uses: stacklok/.github/renovate/approve@fbc4bde894c8789a91bbb34a4e0e8e1ae627c4b9 # main
         with:
           token: ${{ steps.app-token.outputs.token }}
           # The required checks of the main ruleset.
