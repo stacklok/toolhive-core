@@ -1431,3 +1431,312 @@ func TestGlobalTool_TypeOmittedObjectSchema_Callable(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "hi loose-user", txt.Text)
 }
+
+func TestSessionResources_RemovalReconciliation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var (
+		regSession server.ClientSession
+		regDone    = make(chan struct{})
+	)
+	hooks := &server.Hooks{}
+	hooks.AddOnRegisterSession(func(_ context.Context, s server.ClientSession) {
+		regSession = s
+		swr, ok := s.(server.SessionWithResources)
+		require.True(t, ok, "session must implement SessionWithResources")
+		swr.SetSessionResources(map[string]server.ServerResource{
+			"file:///a": {
+				Resource: mcp.Resource{URI: "file:///a", Name: "res-a"},
+				Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+					return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "a"}}, nil
+				},
+			},
+			"file:///b": {
+				Resource: mcp.Resource{URI: "file:///b", Name: "res-b"},
+				Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+					return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "b"}}, nil
+				},
+			},
+		})
+		close(regDone)
+	})
+
+	srv := server.NewMCPServer("res-removal-server", testClientVersion,
+		server.WithResourceCapabilities(true, true),
+		server.WithHooks(hooks),
+	)
+	httpSrv := server.NewStreamableHTTPServer(srv)
+	ts := httptest.NewServer(httpSrv)
+	t.Cleanup(ts.Close)
+
+	c, err := client.NewStreamableHttpClient(ts.URL, transport.WithContinuousListening())
+	require.NoError(t, err)
+	require.NoError(t, c.Start(ctx))
+	t.Cleanup(func() { _ = c.Close() })
+
+	var (
+		gotListChanged atomic.Bool
+		notified       = make(chan struct{})
+	)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		if n.Method == "notifications/resources/list_changed" && gotListChanged.CompareAndSwap(false, true) {
+			close(notified)
+		}
+	})
+
+	_, err = c.Initialize(ctx, mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: testClientName, Version: testClientVersion},
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-regDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRegisterSession")
+	}
+
+	list, err := c.ListResources(ctx, mcp.ListResourcesRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Resources, 2)
+
+	// Replace with only file:///b; file:///a must be removed and list_changed emitted.
+	swr := regSession.(server.SessionWithResources)
+	swr.SetSessionResources(map[string]server.ServerResource{
+		"file:///b": {
+			Resource: mcp.Resource{URI: "file:///b", Name: "res-b"},
+			Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+				return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "b"}}, nil
+			},
+		},
+	})
+
+	select {
+	case <-notified:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	assert.True(t, gotListChanged.Load(), "expected notifications/resources/list_changed after resource removal")
+
+	list, err = c.ListResources(ctx, mcp.ListResourcesRequest{})
+	require.NoError(t, err)
+	uris := make([]string, 0, len(list.Resources))
+	for _, r := range list.Resources {
+		uris = append(uris, r.URI)
+	}
+	assert.Equal(t, []string{"file:///b"}, uris, "removed resource must no longer appear in resources/list")
+
+	// Replace with nil/empty; all session resources must be removed.
+	swr.SetSessionResources(nil)
+	list, err = c.ListResources(ctx, mcp.ListResourcesRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, list.Resources, "clearing session resources must remove all previously synced resources")
+}
+
+func TestSessionResourceTemplates_RemovalReconciliation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var (
+		regSession server.ClientSession
+		regDone    = make(chan struct{})
+	)
+	hooks := &server.Hooks{}
+	hooks.AddOnRegisterSession(func(_ context.Context, s server.ClientSession) {
+		regSession = s
+		swrt, ok := s.(server.SessionWithResourceTemplates)
+		require.True(t, ok, "session must implement SessionWithResourceTemplates")
+		swrt.SetSessionResourceTemplates(map[string]server.ServerResourceTemplate{
+			"tmpl-a": {
+				Template: mcp.ResourceTemplate{Name: "tmpl-a", URITemplate: "file:///a/{id}"},
+				Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+					return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "a"}}, nil
+				},
+			},
+			"tmpl-b": {
+				Template: mcp.ResourceTemplate{Name: "tmpl-b", URITemplate: "file:///b/{id}"},
+				Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+					return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "b"}}, nil
+				},
+			},
+		})
+		close(regDone)
+	})
+
+	srv := server.NewMCPServer("rt-removal-server", testClientVersion,
+		server.WithResourceCapabilities(true, true),
+		server.WithHooks(hooks),
+	)
+	httpSrv := server.NewStreamableHTTPServer(srv)
+	ts := httptest.NewServer(httpSrv)
+	t.Cleanup(ts.Close)
+
+	c, err := client.NewStreamableHttpClient(ts.URL, transport.WithContinuousListening())
+	require.NoError(t, err)
+	require.NoError(t, c.Start(ctx))
+	t.Cleanup(func() { _ = c.Close() })
+
+	var (
+		gotListChanged atomic.Bool
+		notified       = make(chan struct{})
+	)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		if n.Method == "notifications/resources/list_changed" && gotListChanged.CompareAndSwap(false, true) {
+			close(notified)
+		}
+	})
+
+	_, err = c.Initialize(ctx, mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: testClientName, Version: testClientVersion},
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-regDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRegisterSession")
+	}
+
+	list, err := c.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.ResourceTemplates, 2)
+
+	// Replace with only tmpl-b; tmpl-a must be removed and list_changed emitted.
+	swrt := regSession.(server.SessionWithResourceTemplates)
+	swrt.SetSessionResourceTemplates(map[string]server.ServerResourceTemplate{
+		"tmpl-b": {
+			Template: mcp.ResourceTemplate{Name: "tmpl-b", URITemplate: "file:///b/{id}"},
+			Handler: func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+				return []mcp.ResourceContents{mcp.TextResourceContents{URI: req.Params.URI, Text: "b"}}, nil
+			},
+		},
+	})
+
+	select {
+	case <-notified:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	assert.True(t, gotListChanged.Load(), "expected notifications/resources/list_changed after template removal")
+
+	list, err = c.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	require.NoError(t, err)
+	tmplURIs := make([]string, 0, len(list.ResourceTemplates))
+	for _, rt := range list.ResourceTemplates {
+		tmplURIs = append(tmplURIs, rt.URITemplate)
+	}
+	assert.Equal(t, []string{"file:///b/{id}"}, tmplURIs, "removed template must no longer appear in resources/templates/list")
+
+	// Replace with nil/empty; all session templates must be removed.
+	swrt.SetSessionResourceTemplates(nil)
+	list, err = c.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, list.ResourceTemplates, "clearing session templates must remove all previously synced templates")
+}
+
+func TestSessionPrompts_RemovalReconciliation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	var (
+		regSession server.ClientSession
+		regDone    = make(chan struct{})
+	)
+	hooks := &server.Hooks{}
+	hooks.AddOnRegisterSession(func(_ context.Context, s server.ClientSession) {
+		regSession = s
+		swp, ok := s.(server.SessionWithPrompts)
+		require.True(t, ok, "session must implement SessionWithPrompts")
+		swp.SetSessionPrompts(map[string]server.ServerPrompt{
+			"prompt-a": {
+				Prompt: mcp.Prompt{Name: "prompt-a", Description: "a"},
+				Handler: func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+					return &mcp.GetPromptResult{}, nil
+				},
+			},
+			"prompt-b": {
+				Prompt: mcp.Prompt{Name: "prompt-b", Description: "b"},
+				Handler: func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+					return &mcp.GetPromptResult{}, nil
+				},
+			},
+		})
+		close(regDone)
+	})
+
+	srv := server.NewMCPServer("prompt-removal-server", testClientVersion,
+		server.WithPromptCapabilities(true),
+		server.WithHooks(hooks),
+	)
+	httpSrv := server.NewStreamableHTTPServer(srv)
+	ts := httptest.NewServer(httpSrv)
+	t.Cleanup(ts.Close)
+
+	c, err := client.NewStreamableHttpClient(ts.URL, transport.WithContinuousListening())
+	require.NoError(t, err)
+	require.NoError(t, c.Start(ctx))
+	t.Cleanup(func() { _ = c.Close() })
+
+	var (
+		gotListChanged atomic.Bool
+		notified       = make(chan struct{})
+	)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		if n.Method == "notifications/prompts/list_changed" && gotListChanged.CompareAndSwap(false, true) {
+			close(notified)
+		}
+	})
+
+	_, err = c.Initialize(ctx, mcp.InitializeRequest{
+		Params: mcp.InitializeParams{
+			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			ClientInfo:      mcp.Implementation{Name: testClientName, Version: testClientVersion},
+		},
+	})
+	require.NoError(t, err)
+
+	select {
+	case <-regDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnRegisterSession")
+	}
+
+	list, err := c.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.Prompts, 2)
+
+	// Replace with only prompt-b; prompt-a must be removed and list_changed emitted.
+	swp := regSession.(server.SessionWithPrompts)
+	swp.SetSessionPrompts(map[string]server.ServerPrompt{
+		"prompt-b": {
+			Prompt: mcp.Prompt{Name: "prompt-b", Description: "b"},
+			Handler: func(_ context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				return &mcp.GetPromptResult{}, nil
+			},
+		},
+	})
+
+	select {
+	case <-notified:
+	case <-time.After(1500 * time.Millisecond):
+	}
+	assert.True(t, gotListChanged.Load(), "expected notifications/prompts/list_changed after prompt removal")
+
+	list, err = c.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	require.NoError(t, err)
+	names := make([]string, 0, len(list.Prompts))
+	for _, p := range list.Prompts {
+		names = append(names, p.Name)
+	}
+	assert.Equal(t, []string{"prompt-b"}, names, "removed prompt must no longer appear in prompts/list")
+
+	// Replace with nil/empty; all session prompts must be removed.
+	swp.SetSessionPrompts(nil)
+	list, err = c.ListPrompts(ctx, mcp.ListPromptsRequest{})
+	require.NoError(t, err)
+	assert.Empty(t, list.Prompts, "clearing session prompts must remove all previously synced prompts")
+}
