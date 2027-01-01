@@ -129,9 +129,13 @@ type clientSession struct {
 	resources         map[string]ServerResource
 	resourceTemplates map[string]ServerResourceTemplate
 	prompts           map[string]ServerPrompt
-	// sdkToolNames tracks the tool names this session has added to its go-sdk
-	// server, so a later SetSessionTools can remove the ones that went away.
-	sdkToolNames map[string]struct{}
+	// sdkToolNames, sdkResourceURIs, sdkResourceTemplateURIs, and sdkPromptNames
+	// track the entries this session has added to its go-sdk server, so a later
+	// SetSession* call can remove the ones that went away.
+	sdkToolNames            map[string]struct{}
+	sdkResourceURIs         map[string]struct{}
+	sdkResourceTemplateURIs map[string]struct{}
+	sdkPromptNames          map[string]struct{}
 }
 
 func newClientSession(id string) *clientSession {
@@ -484,16 +488,19 @@ func (s *MCPServer) addSessionTool(srv *gosdk.Server, gt *gosdk.Tool, h ToolHand
 	return true
 }
 
-// syncSessionResources adds the session's resource overlay onto its go-sdk
-// server. Resources are add-only here (ToolHive sets them once at registration).
+// syncSessionResources reconciles the session's resource overlay onto its
+// go-sdk server: resources present in the overlay are added (overwriting by
+// URI) and resources that were previously added for this session but are no
+// longer present are removed.
 //
 // go-sdk's AddResource calls url.Parse on the resource URI and PANICS if it
 // fails. This path can run on the live session goroutine, so the same check is
 // run first and a resource with an unparseable URI is logged and skipped, so one
 // bad URI does not take down the session.
 func (s *MCPServer) syncSessionResources(srv *gosdk.Server, cs *clientSession) {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	newURIs := make(map[string]struct{}, len(cs.resources))
 	for uri, sr := range cs.resources {
 		gr := &gosdk.Resource{}
 		if err := jsonConvert(sr.Resource, gr); err != nil {
@@ -506,20 +513,33 @@ func (s *MCPServer) syncSessionResources(srv *gosdk.Server, cs *clientSession) {
 			continue
 		}
 		srv.AddResource(gr, s.wrapServerResource(sr))
+		newURIs[gr.URI] = struct{}{}
 	}
+	var removed []string
+	for uri := range cs.sdkResourceURIs {
+		if _, ok := newURIs[uri]; !ok {
+			removed = append(removed, uri)
+		}
+	}
+	if len(removed) > 0 {
+		srv.RemoveResources(removed...)
+	}
+	cs.sdkResourceURIs = newURIs
 }
 
-// syncSessionResourceTemplates adds the session's resource-template overlay onto
-// its go-sdk server. Templates are add-only here (ToolHive sets them once at
-// registration), mirroring syncSessionResources. Like AddResource, go-sdk's
-// AddResourceTemplate PANICS on a bad URI (here, an invalid or non-absolute URI
-// template); this path can run on the live session goroutine, so each template is
-// registered via addSessionResourceTemplate, which recovers such a panic, logs
-// it, and skips the offending template so one bad template does not take down
-// the session.
+// syncSessionResourceTemplates reconciles the session's resource-template
+// overlay onto its go-sdk server: templates present in the overlay are added
+// (overwriting by URI template) and templates that were previously added for
+// this session but are no longer present are removed. Like AddResource,
+// go-sdk's AddResourceTemplate PANICS on a bad URI (here, an invalid or
+// non-absolute URI template); this path can run on the live session goroutine,
+// so each template is registered via addSessionResourceTemplate, which recovers
+// such a panic, logs it, and skips the offending template so one bad template
+// does not take down the session.
 func (s *MCPServer) syncSessionResourceTemplates(srv *gosdk.Server, cs *clientSession) {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	newURIs := make(map[string]struct{}, len(cs.resourceTemplates))
 	for name, srt := range cs.resourceTemplates {
 		grt := &gosdk.ResourceTemplate{}
 		if err := jsonConvert(srt.Template, grt); err != nil {
@@ -534,8 +554,20 @@ func (s *MCPServer) syncSessionResourceTemplates(srv *gosdk.Server, cs *clientSe
 				s.logger.Warn("skipping per-session resource template: AddResourceTemplate rejected its URI template",
 					"template", name)
 			}
+			continue
+		}
+		newURIs[grt.URITemplate] = struct{}{}
+	}
+	var removed []string
+	for uriTemplate := range cs.sdkResourceTemplateURIs {
+		if _, ok := newURIs[uriTemplate]; !ok {
+			removed = append(removed, uriTemplate)
 		}
 	}
+	if len(removed) > 0 {
+		srv.RemoveResourceTemplates(removed...)
+	}
+	cs.sdkResourceTemplateURIs = newURIs
 }
 
 // addSessionResourceTemplate registers a resource template on a per-session
@@ -559,16 +591,18 @@ func (s *MCPServer) addSessionResourceTemplate(
 	return true
 }
 
-// syncSessionPrompts adds the session's prompt overlay onto its go-sdk server.
-// go-sdk serves both prompts/list and prompts/get from a prompt registered via
-// AddPrompt, so a per-session prompt injected here is enumerable AND gettable
-// without any shim-side dispatch. Prompts are add-only here (ToolHive sets them
-// once at registration). Unlike AddTool, go-sdk's AddPrompt performs no
-// schema/URI validation and cannot panic, so no recover wrapper is needed
-// (unlike the tool, resource and resource-template paths).
+// syncSessionPrompts reconciles the session's prompt overlay onto its go-sdk
+// server: prompts present in the overlay are added (overwriting by name) and
+// prompts that were previously added for this session but are no longer present
+// are removed. go-sdk serves both prompts/list and prompts/get from a prompt
+// registered via AddPrompt, so a per-session prompt injected here is enumerable
+// AND gettable without any shim-side dispatch. Unlike AddTool, go-sdk's
+// AddPrompt performs no schema/URI validation and cannot panic, so no recover
+// wrapper is needed (unlike the tool, resource and resource-template paths).
 func (s *MCPServer) syncSessionPrompts(srv *gosdk.Server, cs *clientSession) {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	newNames := make(map[string]struct{}, len(cs.prompts))
 	for name, sp := range cs.prompts {
 		gp := &gosdk.Prompt{}
 		if err := jsonConvert(sp.Prompt, gp); err != nil {
@@ -578,7 +612,18 @@ func (s *MCPServer) syncSessionPrompts(srv *gosdk.Server, cs *clientSession) {
 			continue
 		}
 		srv.AddPrompt(gp, s.wrapPromptHandler(sp.Handler))
+		newNames[gp.Name] = struct{}{}
 	}
+	var removed []string
+	for name := range cs.sdkPromptNames {
+		if _, ok := newNames[name]; !ok {
+			removed = append(removed, name)
+		}
+	}
+	if len(removed) > 0 {
+		srv.RemovePrompts(removed...)
+	}
+	cs.sdkPromptNames = newNames
 }
 
 // isLocalSession reports whether the session ID was initialized on this server
