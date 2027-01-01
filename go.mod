@@ -21,7 +21,7 @@ require (
 	github.com/in-toto/attestation v1.2.0
 	github.com/jackc/pgx/v5 v5.14.1
 	github.com/jwx-go/jwkfetch/v4 v4.0.4
-	github.com/lestrrat-go/httprc/v3 v3.0.6
+	github.com/lestrrat-go/httprc/v3 v3.0.7
 	github.com/lestrrat-go/jwx/v4 v4.8.0
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/modelcontextprotocol/registry v1.8.45
